@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TrendPilot AI  Calendar</title><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet"><link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<aside class="sidebar">
+ <a class="brand" href="#calendar"><span class="brand-icon"></span><span><b>TrendPilot AI</b><small>Create  Schedule  Grow</small></span></a>
+ <nav>
+  <a href="#overview"><span></span>Dashboard</a><a class="active" href="#calendar"><span></span>Calendar</a><a href="#trends"><span></span>Trending Topics</a><a href="#analytics"><span></span>Analytics</a><a href="#insights"><span></span>Insights</a><a href="#posts"><span></span>Posts</a><a href="#settings"><span></span>Settings</a><a href="#connect"><span></span>Connect Platforms</a><a href="#help"><span></span>Help & Support</a>
+ </nav>
+ <div class="upgrade"><b> Upgrade to Pro</b><p>Unlock advanced features and grow faster!</p><button type="button" onclick="runAutopilot()">Go Pro </button></div>
+ <div class="profile"><div class="avatar">VS</div><div><b>TrendPilot User</b><small>Instagram workspace</small></div><span></span></div>
+</aside>
+<main class="main">
+ <header class="topbar"><label class="search"><span></span><input id="search" placeholder="Search trends, posts..." oninput="applySearch(this.value)"></label><div class="top-actions"><button class="bell" title="Notifications"><i>2</i></button><button class="primary" onclick="runAutopilot()"> Generate Posts</button></div></header>
+ <section class="page-heading" id="overview"><div><div class="heading-title"><span class="heading-icon"></span><div><h1>Calendar</h1><p>View and manage your scheduled Instagram posts</p></div></div></div><div class="month-controls"><button class="icon-btn" onclick="changeMonth(-1)" aria-label="Previous month"></button><button class="month-select" id="month-label" onclick="goToday()">Month</button><button class="icon-btn" onclick="changeMonth(1)" aria-label="Next month"></button><button class="today-btn" onclick="goToday()"> &nbsp;Today</button></div></section>
+ <section class="workspace">
+  <div class="calendar panel"><div class="weekdays"><span>Sun</span><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span></div><div id="calendar-grid" class="calendar-grid"></div></div>
+  <aside class="post-detail panel"><div class="detail-head"><div><h2>Scheduled Post</h2><small id="detail-status" class="status pending">Pending Approval</small></div><button class="close" onclick="clearSelection()"></button></div><div id="detail-content" class="detail-content"><div class="empty-state">Select a post from the calendar to view its details.</div></div></aside>
+ </section>
+ <section class="bottom-grid">
+  <div class="panel analytics" id="analytics"><div class="section-head"><div><h2>Analytics Overview</h2><small>Publishing performance</small></div><span class="period">Last 30 Days</span></div><div class="metrics"><div><i class="metric-icon purple"></i><b id="scheduled-count"></b><small>Scheduled Posts</small></div><div><i class="metric-icon pink"></i><b id="published-count"></b><small>Published</small></div><div><i class="metric-icon blue"></i><b id="trend-count"></b><small>Trending Topics</small></div><div><i class="metric-icon green"></i><b id="pending-count"></b><small>Awaiting Approval</small></div></div><div class="chart-wrap"><div class="chart-labels"><span>Posts</span><span>Daily generation target: 10</span></div><div class="chart-bars" id="chart-bars"></div><div class="chart-axis"><span>Week 1</span><span>Week 2</span><span>Week 3</span><span>Week 4</span></div></div></div>
+  <div class="panel trends" id="trends"><div class="section-head"><div><h2>Trending Topics</h2><small>Fresh topics discovered automatically</small></div><button class="link-btn" onclick="toggleAllTrends()">View All </button></div><div id="trend-list" class="trend-list"></div></div>
+ </section>
+ <footer>TrendPilot AI <span>Automatic trend discovery  AI single-image creation  Smart scheduling  Instagram only</span></footer>
+</main>
+<script src="/static/app.js"></script>
+</body></html>
+

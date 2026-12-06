@@ -1,0 +1,87 @@
+﻿import os
+import json
+import requests
+from pathlib import Path
+GRAPH = "https://graph.facebook.com"
+def publishing_status():
+    token = os.getenv("META_ACCESS_TOKEN", "")
+    ig = os.getenv("IG_USER_ID", "")
+    auto = os.getenv("AUTO_PUBLISH", "false").lower() in ("1", "true", "yes", "on")
+    return {
+        "auto_publish": auto,
+        "targets": ["instagram"],
+        "instagram_configured": bool(token and ig),
+        "public_base_url_configured": os.getenv("PUBLIC_BASE_URL", "").startswith("https://"),
+        "api_version": os.getenv("META_API_VERSION", "v26.0"),
+    }
+def publish_post(post):
+    token = os.getenv("META_ACCESS_TOKEN", "")
+    ig = os.getenv("IG_USER_ID", "")
+    base = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
+    version = os.getenv("META_API_VERSION", "v26.0")
+    if not token:
+        raise RuntimeError("META_ACCESS_TOKEN is missing.")
+    if not ig:
+        raise RuntimeError("IG_USER_ID is missing.")
+    if not base.startswith("https://"):
+        raise RuntimeError("PUBLIC_BASE_URL must be a public HTTPS URL.")
+    caption = post.get("caption") or ""
+    tags = post.get("hashtags") or []
+    if isinstance(tags, str):
+        try:
+            tags = json.loads(tags)
+        except Exception:
+            tags = []
+    if not isinstance(tags, list):
+        tags = []
+    full_caption = caption + (
+        "\n\n" + " ".join("#" + str(tag).lstrip("#") for tag in tags)
+        if tags else ""
+    )
+    image_path = str(post.get("image_path") or "")
+    if image_path.startswith("https://"):
+        image_url = image_path
+    elif image_path.startswith("http://"):
+        raise RuntimeError("Instagram requires an HTTPS image URL.")
+    else:
+        local_path = Path(image_path)
+        if not local_path.is_file():
+            raise RuntimeError(f"Generated image file not found: {image_path}")
+        image_url = f"{base}/media/{local_path.name}"
+    try:
+        create = requests.post(
+            f"{GRAPH}/{version}/{ig}/media",
+            data={
+                "image_url": image_url,
+                "caption": full_caption,
+                "access_token": token,
+            },
+            timeout=60,
+        )
+        if not create.ok:
+            raise RuntimeError(
+                f"Instagram media creation failed ({create.status_code}): "
+                f"{create.text[:1500]}"
+            )
+        creation_id = create.json().get("id")
+        if not creation_id:
+            raise RuntimeError(f"Instagram returned no creation ID: {create.text[:1000]}")
+        publish = requests.post(
+            f"{GRAPH}/{version}/{ig}/media_publish",
+            data={
+                "creation_id": creation_id,
+                "access_token": token,
+            },
+            timeout=60,
+        )
+        if not publish.ok:
+            raise RuntimeError(
+                f"Instagram media publishing failed ({publish.status_code}): "
+                f"{publish.text[:1500]}"
+            )
+        instagram_id = publish.json().get("id")
+        if not instagram_id:
+            raise RuntimeError(f"Instagram returned no published ID: {publish.text[:1000]}")
+        return {"instagram_id": instagram_id}
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Instagram connection error: {exc}") from exc
