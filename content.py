@@ -17,7 +17,7 @@ Image prompt: create ONE original photorealistic editorial social-media image, n
       json={"model":model,"temperature":0.75,"response_format":{"type":"json_object"},
             "messages":[{"role":"system","content":"You are an expert social media strategist and visual art director."},
                         {"role":"user","content":prompt}]},timeout=90)
-    r.raise_for_status()
+    if not r.ok: raise RuntimeError(f"AI API HTTP {r.status_code}: {r.text[:2000]}")
     data=json.loads(r.json()["choices"][0]["message"]["content"])
     data["caption"]=str(data.get("caption","")).strip()
     data["hashtags"]=[str(x).lstrip("#").strip() for x in data.get("hashtags",[]) if str(x).strip()]
