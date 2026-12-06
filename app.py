@@ -11,10 +11,12 @@ from apscheduler.schedulers.background import BackgroundScheduler
 
 load_dotenv()
 BASE = Path(__file__).resolve().parent
-DATA = BASE / "data"
-OUTPUTS = BASE / "outputs"
+DATA = Path("/tmp/trendpilot-data")
+OUTPUTS = Path("/tmp/trendpilot-outputs")
 STATIC = BASE / "static"
-for p in (DATA, OUTPUTS, STATIC): p.mkdir(exist_ok=True)
+
+DATA.mkdir(parents=True, exist_ok=True)
+OUTPUTS.mkdir(parents=True, exist_ok=True)
 TZ = ZoneInfo(os.getenv("TIMEZONE", "Asia/Kolkata"))
 DB = DATA / "trendpilot.db"
 
