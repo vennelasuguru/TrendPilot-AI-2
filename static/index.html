@@ -1,4 +1,4 @@
-<!doctype html>
+﻿<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -8,13 +8,12 @@
 <aside class="sidebar">
  <a class="brand" href="#calendar"><span class="brand-icon"></span><span><b>TrendPilot AI</b><small>Create  Schedule  Grow</small></span></a>
  <nav>
-  <a href="#overview"><span></span>Dashboard</a><a class="active" href="#calendar"><span></span>Calendar</a><a href="#trends"><span></span>Trending Topics</a><a href="#analytics"><span></span>Analytics</a><a href="#insights"><span></span>Insights</a><a href="#posts"><span></span>Posts</a><a href="#settings"><span></span>Settings</a><a href="#connect"><span></span>Connect Platforms</a><a href="#help"><span></span>Help & Support</a>
+  <a href="#overview"><span></span>Dashboard</a><a class="active" href="#calendar"><span></span>Calendar</a><a href="#trends"><span></span>Trending Topics</a><a href="#analytics"><span></span>Analytics</a><a href="#posts"><span></span>Posts</a>
  </nav>
- <div class="upgrade"><b> Upgrade to Pro</b><p>Unlock advanced features and grow faster!</p><button type="button" onclick="runAutopilot()">Go Pro </button></div>
  <div class="profile"><div class="avatar">VS</div><div><b>TrendPilot User</b><small>Instagram workspace</small></div><span></span></div>
 </aside>
 <main class="main">
- <header class="topbar"><label class="search"><span></span><input id="search" placeholder="Search trends, posts..." oninput="applySearch(this.value)"></label><div class="top-actions"><button class="bell" title="Notifications"><i>2</i></button><button class="primary" onclick="runAutopilot()"> Generate Posts</button></div></header>
+ <header class="topbar"><label class="search"><span></span><input id="search" placeholder="Search trends, posts..." oninput="applySearch(this.value)"></label><div class="top-actions"><button class="bell" title="Notifications"><i>2</i></button><button class="primary" onclick="runAutopilot()"> Generate Extra Post</button></div></header>
  <section class="page-heading" id="overview"><div><div class="heading-title"><span class="heading-icon"></span><div><h1>Calendar</h1><p>View and manage your scheduled Instagram posts</p></div></div></div><div class="month-controls"><button class="icon-btn" onclick="changeMonth(-1)" aria-label="Previous month"></button><button class="month-select" id="month-label" onclick="goToday()">Month</button><button class="icon-btn" onclick="changeMonth(1)" aria-label="Next month"></button><button class="today-btn" onclick="goToday()"> &nbsp;Today</button></div></section>
  <section class="workspace">
   <div class="calendar panel"><div class="weekdays"><span>Sun</span><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span></div><div id="calendar-grid" class="calendar-grid"></div></div>
@@ -28,4 +27,7 @@
 </main>
 <script src="/static/app.js"></script>
 </body></html>
+
+
+
 
