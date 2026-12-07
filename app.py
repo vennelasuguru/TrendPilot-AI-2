@@ -23,10 +23,10 @@ load_dotenv()
 # --------------------------------------------------
 
 BASE = Path(__file__).resolve().parent
-DATA = BASE / "data"
-OUTPUTS = BASE / "outputs"
+IS_VERCEL = os.getenv("VERCEL") == "1"
+DATA = Path("/tmp/trendpilot-data") if IS_VERCEL else BASE / "data"
+OUTPUTS = Path("/tmp/trendpilot-outputs") if IS_VERCEL else BASE / "outputs"
 STATIC = BASE / "static"
-
 DATA.mkdir(parents=True, exist_ok=True)
 OUTPUTS.mkdir(parents=True, exist_ok=True)
 
@@ -71,12 +71,45 @@ def now():
 # SQLITE CONNECTION AND MULTI-PROCESS SAFETY
 # --------------------------------------------------
 
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+USE_POSTGRES = DATABASE_URL.startswith(("postgres://", "postgresql://"))
+
+
+class PostgresConnection:
+    """Small DB-API compatibility layer for the app's SQLite-style queries."""
+    def __init__(self, raw):
+        self.raw = raw
+
+    def execute(self, sql, params=()):
+        sql = sql.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
+        sql = sql.replace("?", "%s")
+        if sql.lstrip().upper().startswith("PRAGMA "):
+            return self.raw.cursor()
+        return self.raw.execute(sql, params)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is None:
+                self.raw.commit()
+            else:
+                self.raw.rollback()
+        finally:
+            self.raw.close()
+        return False
+
+
 def connect():
-    c = sqlite3.connect(
-        str(DB),
-        timeout=60,
-        isolation_level="DEFERRED"
-    )
+    if USE_POSTGRES:
+        import psycopg
+        from psycopg.rows import dict_row
+        url = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+        raw = psycopg.connect(url, connect_timeout=15, row_factory=dict_row)
+        return PostgresConnection(raw)
+
+    c = sqlite3.connect(str(DB), timeout=60, isolation_level="DEFERRED")
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA busy_timeout=60000")
     c.execute("PRAGMA foreign_keys=ON")
@@ -85,8 +118,9 @@ def connect():
 
 def init_db():
     with connect() as c:
-        c.execute("PRAGMA journal_mode=WAL")
-        c.execute("PRAGMA synchronous=NORMAL")
+        if not USE_POSTGRES:
+            c.execute("PRAGMA journal_mode=WAL")
+            c.execute("PRAGMA synchronous=NORMAL")
 
         c.execute("""
             CREATE TABLE IF NOT EXISTS trends(
@@ -694,6 +728,7 @@ def health():
     return {
         "ok": True,
         "app": "TrendPilot AI 2.0",
+        "database": "postgresql" if USE_POSTGRES else "sqlite",
         "time": now().isoformat(),
         "timezone": str(TZ),
         "publishing": publishing_status(),
