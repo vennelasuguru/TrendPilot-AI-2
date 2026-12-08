@@ -2,6 +2,7 @@
 import json
 import requests
 from pathlib import Path
+from post_utils import caption_with_hashtags
 GRAPH = "https://graph.facebook.com"
 def publishing_status():
     token = os.getenv("META_ACCESS_TOKEN", "")
@@ -34,17 +35,21 @@ def publish_post(post):
             tags = []
     if not isinstance(tags, list):
         tags = []
-    full_caption = caption + (
-        "\n\n" + " ".join("#" + str(tag).lstrip("#") for tag in tags)
-        if tags else ""
-    )
+    full_caption = caption_with_hashtags(caption, tags)
     image_path = str(post.get("image_path") or "")
     if image_path.startswith("https://"):
         image_url = image_path
     elif image_path.startswith("http://"):
         raise RuntimeError("Instagram requires an HTTPS image URL.")
+    elif image_path.startswith("/media/"):
+        filename = Path(image_path).name
+        if not filename or image_path != f"/media/{filename}":
+            raise RuntimeError("Invalid generated image reference.")
+        image_url = f"{base}/media/{filename}"
     else:
         local_path = Path(image_path)
+        if not local_path.is_file():
+            local_path = Path(os.getenv("OUTPUTS_DIR", "outputs")) / local_path.name
         if not local_path.is_file():
             raise RuntimeError(f"Generated image file not found: {image_path}")
         image_url = f"{base}/media/{local_path.name}"

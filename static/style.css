@@ -303,6 +303,12 @@ html, body {
 .post-actions .regenerate-action:hover:not(:disabled){background:#e9ddff}
 .post-actions .reject-action:hover:not(:disabled){background:#ffe5e8}
 .post-actions button:focus-visible,.calendar-post-actions button:focus-visible,.calendar-day:focus-visible{outline:3px solid #9a7af1;outline-offset:2px}
+.posts-page-generate{display:inline-flex;align-items:center;justify-content:center;min-height:40px;gap:7px}
+.calendar-post-status{display:inline-flex;align-items:center;max-width:120px;overflow:hidden;padding:4px 8px;border-radius:20px;background:#fff5df;color:#a76a08;font-size:9px;font-weight:800;text-overflow:ellipsis;text-transform:capitalize;white-space:nowrap}
+.calendar-post-status.approved{background:#eef0ff;color:#5d45ca}
+.calendar-post-status.scheduled{background:#e8f1ff;color:#315b9d}
+.calendar-post-status.published{background:#e8f8ee;color:#16843c}
+.calendar-post-status.failed,.calendar-post-status.rejected{background:#fff0f0;color:#c23b3b}
 .calendar-post-actions button{min-width:0;min-height:40px;padding:7px 6px;font-size:11px;line-height:1.2;white-space:normal;overflow-wrap:anywhere;transition:background .16s ease,color .16s ease,border-color .16s ease,transform .16s ease,box-shadow .16s ease}
 .calendar-post-actions .schedule-action:hover:not(:disabled){background:#5126c7}
 .calendar-post-actions .publish-action:hover:not(:disabled){background:#0d7448}

@@ -8,15 +8,21 @@ import sqlite3
 import threading
 import uuid
 import requests
+import hmac
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv
 from apscheduler.schedulers.background import BackgroundScheduler
+from post_utils import (
+    deduplicate_caption_hashtags,
+    hashtags_in_caption,
+    normalize_hashtags,
+)
 
 load_dotenv()
 
@@ -26,8 +32,16 @@ load_dotenv()
 
 BASE = Path(__file__).resolve().parent
 IS_VERCEL = os.getenv("VERCEL") == "1"
-DATA = Path("/tmp/trendpilot-data") if IS_VERCEL else BASE / "data"
-OUTPUTS = Path("/tmp/trendpilot-outputs") if IS_VERCEL else BASE / "outputs"
+PERSISTENT_DATA_DIR = os.getenv("TRENDPILOT_DATA_DIR", "").strip()
+if PERSISTENT_DATA_DIR:
+    DATA = Path(PERSISTENT_DATA_DIR).expanduser()
+    OUTPUTS = DATA / "outputs"
+elif IS_VERCEL:
+    DATA = Path("/tmp/trendpilot-data")
+    OUTPUTS = Path("/tmp/trendpilot-outputs")
+else:
+    DATA = BASE / "data"
+    OUTPUTS = BASE / "outputs"
 STATIC = BASE / "static"
 DATA.mkdir(parents=True, exist_ok=True)
 OUTPUTS.mkdir(parents=True, exist_ok=True)
@@ -41,7 +55,7 @@ LOCK_FILE = DATA / "autopilot.lock"
 
 from trends import discover_trends
 from content import generate_post
-from imagegen import create_post_image
+from imagegen import create_post_image, persist_image
 from publisher import publish_post, publishing_status
 
 
@@ -57,6 +71,10 @@ _thread_lock = threading.Lock()
 AUTO_PUBLISH = os.getenv(
     "AUTO_PUBLISH", "false"
 ).lower() in ("1", "true", "yes", "on")
+SCHEDULER_ENABLED = os.getenv(
+    "SCHEDULER_ENABLED", "true"
+).lower() in ("1", "true", "yes", "on")
+MEDIA_MIGRATION_TOKEN = os.getenv("MEDIA_MIGRATION_TOKEN", "")
 
 DAILY_TARGET = max(15, int(os.getenv("DAILY_POST_TARGET", "15")))
 MAX_GENERATION_ATTEMPTS = max(
@@ -112,6 +130,14 @@ class PostgresConnection:
         return False
 
 
+class SQLiteConnection(sqlite3.Connection):
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
+
 def connect():
     if USE_POSTGRES:
         import psycopg
@@ -120,7 +146,12 @@ def connect():
         raw = psycopg.connect(url, connect_timeout=15, row_factory=dict_row)
         return PostgresConnection(raw)
 
-    c = sqlite3.connect(str(DB), timeout=60, isolation_level="DEFERRED")
+    c = sqlite3.connect(
+        str(DB),
+        timeout=60,
+        isolation_level="DEFERRED",
+        factory=SQLiteConnection,
+    )
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA busy_timeout=60000")
     c.execute("PRAGMA foreign_keys=ON")
@@ -455,14 +486,16 @@ def generate_draft_assets(topic, source, excluded_images=None, exclude_post_id=N
     if not isinstance(generated, dict):
         raise RuntimeError("AI returned invalid post content.")
 
-    caption = str(generated.get("caption", "")).strip()
+    caption = deduplicate_caption_hashtags(
+        str(generated.get("caption", "")).strip()
+    )
     hashtags = generated.get("hashtags", [])
     image_prompt = str(generated.get("image_prompt", "")).strip()
     if not caption or not image_prompt:
         raise RuntimeError("AI returned incomplete post content.")
     if not isinstance(hashtags, list) or not hashtags:
         raise RuntimeError("AI returned no hashtags.")
-    hashtags = [str(tag).strip().lstrip("#") for tag in hashtags if str(tag).strip()]
+    hashtags = normalize_hashtags(hashtags)
     if not hashtags:
         raise RuntimeError("AI returned no valid hashtags.")
 
@@ -500,11 +533,17 @@ def generate_draft_assets(topic, source, excluded_images=None, exclude_post_id=N
     if image.startswith("http://"):
         raise RuntimeError("Generated image URL must use HTTPS.")
     if image.startswith("https://"):
-        pass
-    elif not Path(image).is_file():
+        image = persist_image(image)
+    if not Path(image).is_file():
         raise RuntimeError("Generated image file does not exist.")
 
-    return {"caption": caption, "hashtags": hashtags, "image_path": image}
+    included = hashtags_in_caption(caption)
+    hashtags = [tag for tag in hashtags if tag.casefold() not in included]
+    return {
+        "caption": caption,
+        "hashtags": hashtags,
+        "image_path": f"/media/{Path(image).name}",
+    }
 
 
 # --------------------------------------------------
@@ -902,11 +941,19 @@ def post_json(row):
     d = dict(row)
 
     try:
-        d["hashtags"] = json.loads(
+        tags = json.loads(
             d.get("hashtags") or "[]"
         )
     except (ValueError, TypeError):
-        d["hashtags"] = []
+        tags = []
+
+    d["caption"] = deduplicate_caption_hashtags(d.get("caption") or "")
+    included = hashtags_in_caption(d["caption"])
+    d["hashtags"] = [
+        tag
+        for tag in normalize_hashtags(tags)
+        if tag.casefold() not in included
+    ]
 
     image_path = str(d.get("image_path") or "").strip()
 
@@ -930,7 +977,7 @@ def post_json(row):
 def startup():
     init_db()
 
-    if not scheduler.running:
+    if SCHEDULER_ENABLED and not scheduler.running:
         scheduler.add_job(
             autopilot,
             "cron",
@@ -965,10 +1012,14 @@ def startup():
 
         scheduler.start()
 
-    log(
-        "scheduler_started",
-        f"Daily draft generation configured for {DAILY_GENERATION_TIME} {TZ}; target={DAILY_TARGET}."
-    )
+    if SCHEDULER_ENABLED:
+        log(
+            "scheduler_started",
+            f"Daily draft generation configured for {DAILY_GENERATION_TIME} {TZ}; target={DAILY_TARGET}."
+        )
+    else:
+        log("scheduler_disabled", "Background jobs are disabled by SCHEDULER_ENABLED.")
+
     run_date = now().date().isoformat()
     scheduled_time = now().replace(
         hour=DAILY_GENERATION_HOUR,
@@ -978,7 +1029,7 @@ def startup():
     )
     count = count_daily_generated(run_date)
 
-    if now() >= scheduled_time and count < DAILY_TARGET:
+    if SCHEDULER_ENABLED and now() >= scheduled_time and count < DAILY_TARGET:
         threading.Thread(
             target=autopilot,
             daemon=True
@@ -1026,6 +1077,53 @@ def media(filename: str):
     return FileResponse(path)
 
 
+@app.put("/api/admin/media/{filename}")
+async def upload_migration_media(filename: str, request: Request):
+    if not MEDIA_MIGRATION_TOKEN:
+        raise HTTPException(404, "Media migration is not enabled.")
+    if not hmac.compare_digest(
+        request.headers.get("Authorization", ""),
+        f"Bearer {MEDIA_MIGRATION_TOKEN}",
+    ):
+        raise HTTPException(401, "Invalid media migration token.")
+    if Path(filename).name != filename or filename in ("", ".", ".."):
+        raise HTTPException(422, "Invalid media filename.")
+
+    content_type = request.headers.get("Content-Type", "").split(";", 1)[0].lower()
+    signatures = {
+        "image/jpeg": lambda data: data.startswith(b"\xff\xd8\xff"),
+        "image/png": lambda data: data.startswith(b"\x89PNG\r\n\x1a\n"),
+        "image/webp": lambda data: (
+            len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+        ),
+    }
+    if content_type not in signatures:
+        raise HTTPException(415, "Only JPEG, PNG, and WebP images are supported.")
+
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > 20 * 1024 * 1024:
+            raise HTTPException(413, "Image exceeds the 20 MB limit.")
+    if not signatures[content_type](body):
+        raise HTTPException(415, "Uploaded data is not a valid supported image.")
+
+    path = OUTPUTS / filename
+    created = False
+    try:
+        with path.open("xb") as image_file:
+            created = True
+            image_file.write(body)
+    except FileExistsError:
+        if path.read_bytes() != body:
+            raise HTTPException(409, "A different image already uses this filename.")
+    except OSError:
+        if created:
+            path.unlink(missing_ok=True)
+        raise
+    return {"ok": True, "image_url": f"/media/{filename}"}
+
+
 # --------------------------------------------------
 # HEALTH API
 # --------------------------------------------------
@@ -1055,7 +1153,6 @@ def dashboard():
             """
             SELECT *
             FROM posts
-            WHERE status!='failed'
             ORDER BY created_at DESC
             LIMIT 100
             """
@@ -1476,7 +1573,7 @@ def refresh_trends():
 def edit_post(post_id: int, payload: dict):
     with connect() as c:
         row = c.execute(
-            "SELECT status,scheduled_at FROM posts WHERE id=?",
+            "SELECT status,scheduled_at,caption,hashtags FROM posts WHERE id=?",
             (post_id,),
         ).fetchone()
         if not row:
@@ -1491,7 +1588,9 @@ def edit_post(post_id: int, payload: dict):
                 raise HTTPException(422, "Topic cannot be empty.")
             updates["topic"] = topic
         if "caption" in payload:
-            caption = str(payload["caption"] or "").strip()
+            caption = deduplicate_caption_hashtags(
+                str(payload["caption"] or "").strip()
+            )
             if not caption:
                 raise HTTPException(422, "Caption cannot be empty.")
             updates["caption"] = caption
@@ -1499,7 +1598,25 @@ def edit_post(post_id: int, payload: dict):
             hashtags = payload["hashtags"]
             if not isinstance(hashtags, list):
                 raise HTTPException(422, "Hashtags must be a list.")
-            normalized = [str(tag).strip().lstrip("#") for tag in hashtags if str(tag).strip()]
+        if "caption" in payload or "hashtags" in payload:
+            caption = updates.get(
+                "caption",
+                deduplicate_caption_hashtags(row["caption"] or ""),
+            )
+            if "hashtags" in payload:
+                hashtag_values = payload["hashtags"]
+            else:
+                try:
+                    hashtag_values = json.loads(row["hashtags"] or "[]")
+                except (ValueError, TypeError):
+                    hashtag_values = []
+            included = hashtags_in_caption(caption)
+            normalized = [
+                tag
+                for tag in normalize_hashtags(hashtag_values)
+                if tag.casefold() not in included
+            ]
+            updates["caption"] = caption
             updates["hashtags"] = json.dumps(normalized)
         if not updates:
             raise HTTPException(422, "Provide at least one post field to update.")
@@ -1587,43 +1704,104 @@ def regenerate_post(post_id: int):
 
 @app.post("/api/posts/{post_id}/approve")
 def approve_post(post_id: int):
-    with connect() as c:
-        result = c.execute(
-            """
-            UPDATE posts
-            SET status='approved',error=NULL
-            WHERE id=? AND status='pending_approval'
-            """,
-            (post_id,)
-        )
+    def scheduled_result(scheduled_at):
+        return {
+            "ok": True,
+            "status": "scheduled",
+            "scheduled_at": scheduled_at,
+            "message": "Draft approved and scheduled.",
+        }
 
-        if result.rowcount != 1:
-            exists = c.execute(
-                "SELECT id FROM posts WHERE id=?",
-                (post_id,)
+    def scheduling_error(message):
+        with connect() as c:
+            row = c.execute(
+                "SELECT status,scheduled_at FROM posts WHERE id=?",
+                (post_id,),
+            ).fetchone()
+            if row and row["scheduled_at"] and row["status"] in ("approved", "scheduled"):
+                c.execute(
+                    """
+                    UPDATE posts SET status='scheduled',error=NULL
+                    WHERE id=? AND status='approved' AND scheduled_at=?
+                    """,
+                    (post_id, row["scheduled_at"]),
+                )
+                return scheduled_result(row["scheduled_at"])
+            c.execute(
+                """
+                UPDATE posts
+                SET error=?
+                WHERE id=? AND status IN ('pending_approval','approved')
+                  AND scheduled_at IS NULL
+                """,
+                (message, post_id),
+            )
+        log("post_approval_schedule_error", f"Post #{post_id}: {message}")
+        raise HTTPException(503, message)
+
+    for _ in range(3):
+        with connect() as c:
+            row = c.execute(
+                "SELECT status,scheduled_at FROM posts WHERE id=?",
+                (post_id,),
             ).fetchone()
 
-            if not exists:
-                raise HTTPException(404, "Post not found.")
+        if not row:
+            raise HTTPException(404, "Post not found.")
+        if row["status"] == "scheduled" and row["scheduled_at"]:
+            return scheduled_result(row["scheduled_at"])
+        if row["status"] not in ("pending_approval", "approved"):
+            raise HTTPException(409, "Post is not pending approval.")
+        if row["scheduled_at"]:
+            with connect() as c:
+                c.execute(
+                    """
+                    UPDATE posts SET status='scheduled',error=NULL
+                    WHERE id=? AND status='approved' AND scheduled_at=?
+                    """,
+                    (post_id, row["scheduled_at"]),
+                )
+            return scheduled_result(row["scheduled_at"])
 
-            raise HTTPException(
-                409,
-                "Post is not pending approval."
+        slots = next_schedule_slots(1)
+        if not slots:
+            return scheduling_error(
+                "No available schedule slots were found. Please retry approval later."
             )
 
-        row = c.execute(
-            "SELECT scheduled_at FROM posts WHERE id=?",
-            (post_id,)
-        ).fetchone()
+        selected = slots[0].astimezone(TZ).isoformat()
+        with connect() as c:
+            overlap = c.execute(
+                """
+                SELECT id FROM posts
+                WHERE id!=? AND status IN ('approved','scheduled','publishing')
+                  AND scheduled_at=?
+                LIMIT 1
+                """,
+                (post_id, selected),
+            ).fetchone()
+            if overlap:
+                continue
+
+            result = c.execute(
+                """
+                UPDATE posts
+                SET status='scheduled',scheduled_at=?,recommended_at=?,error=NULL
+                WHERE id=? AND status IN ('pending_approval','approved')
+                  AND scheduled_at IS NULL
+                """,
+                (selected, selected, post_id),
+            )
+            if result.rowcount == 1:
+                break
+    else:
+        return scheduling_error(
+            "Could not reserve an available schedule slot. Please retry approval."
+        )
 
     log("post_approved", f"Post #{post_id}")
-
-    return {
-        "ok": True,
-        "status": "approved",
-        "scheduled_at": row["scheduled_at"],
-        "message": "Draft approved. Scheduling or Post Now still requires your explicit action."
-    }
+    log("post_scheduled", f"Post #{post_id} scheduled for {selected}")
+    return scheduled_result(selected)
 
 
 # --------------------------------------------------

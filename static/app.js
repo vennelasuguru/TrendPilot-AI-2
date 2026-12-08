@@ -37,6 +37,27 @@ function timeLabel(value) {
   return Number.isNaN(date.getTime()) ? "" : date.toLocaleTimeString("en-IN", {hour:"numeric", minute:"2-digit"});
 }
 
+function scheduledTimeLabel(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "" : date.toLocaleTimeString("en-IN", {
+    timeZone: state.calendarTimeZone || "Asia/Kolkata",
+    hour:"numeric",
+    minute:"2-digit"
+  });
+}
+
+function scheduledDateLabel(value) {
+  if (!value) return "Date unavailable";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "Date unavailable" : date.toLocaleDateString("en-IN", {
+    timeZone: state.calendarTimeZone || "Asia/Kolkata",
+    day:"numeric",
+    month:"short",
+    year:"numeric"
+  });
+}
+
 function dateKeyInTimezone(value, timeZone = state.calendarTimeZone || "Asia/Kolkata") {
   const date = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(date.getTime())) return "";
@@ -65,8 +86,18 @@ function calendarDateLabel(key, options = {weekday:"long", month:"long", day:"nu
 function postCaption(post) {
   const caption = String(post.caption || "").trim();
   const tags = Array.isArray(post.hashtags) ? post.hashtags : [];
-  const missingTags = tags.map(tag => `#${String(tag).replace(/^#+/, "")}`)
-    .filter(tag => tag !== "#" && !caption.toLowerCase().includes(tag.toLowerCase()));
+  const included = new Set(
+    (caption.match(/#[\p{L}\p{N}_]+/gu) || []).map(tag => tag.slice(1).toLowerCase())
+  );
+  const seen = new Set();
+  const missingTags = tags.map(tag => String(tag).replace(/^#+/, "").trim())
+    .filter(tag => {
+      const key = tag.toLowerCase();
+      if (!tag || included.has(key) || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .map(tag => `#${tag}`);
   return [caption, missingTags.join(" ")].filter(Boolean).join("\n\n");
 }
 
@@ -363,7 +394,21 @@ async function refreshInsights() {
 async function runExtraPost() {
   try {
     await api("/api/posts/generate-extra", {method:"POST"});
-    alert("One extra post generation started.");
+    const existingIds = new Set((state.dashboard?.posts || []).map(post => post.id));
+    showToast("Generating a draft for approval...");
+    for (let attempt = 0; attempt < 40; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 3000));
+      const dashboard = await api("/api/dashboard");
+      state.dashboard = dashboard;
+      const created = (dashboard.posts || []).find(post => !existingIds.has(post.id));
+      if (created) {
+        if (state.route === "posts") renderPosts();
+        if (state.route === "calendar") await loadCalendarPosts();
+        showToast("New draft is ready for approval on the Posts page.");
+        return;
+      }
+    }
+    showToast("Generation is still running. Refresh Posts to check its status.");
   } catch (error) { alert(error.message); }
 }
 
@@ -456,13 +501,13 @@ function calendarPostCard(post) {
   const expanded = state.expandedCalendarCaptions.has(post.id);
   const shouldCollapse = caption.length > 180;
   const shownCaption = expanded || !shouldCollapse ? caption : `${caption.slice(0,180).trim()}...`;
-  const scheduledTime = timeLabel(post.scheduled_at);
+  const scheduledTime = scheduledTimeLabel(post.scheduled_at);
   return `<article class="calendar-post-card">
     <div class="calendar-post-image">${post.image_url
       ? `<img src="${esc(post.image_url)}" alt="Scheduled post image" onerror="this.style.display='none';this.nextElementSibling.style.display='grid'"><div class="calendar-image-fallback" style="display:none">Image unavailable</div>`
       : `<div class="calendar-image-fallback">Image unavailable</div>`}</div>
     <div class="calendar-post-content">
-      <div class="calendar-post-meta"><strong>${esc(scheduledTime || "Time unavailable")}</strong><span class="calendar-platforms" title="Instagram"><span aria-label="Instagram">◎</span></span></div>
+      <div class="calendar-post-meta"><strong>${esc(scheduledTime || "Time unavailable")}</strong><span class="calendar-post-status ${esc(post.status)}">${esc(String(post.status || "scheduled").replaceAll("_"," "))}</span><span class="calendar-platforms" title="Instagram"><span aria-label="Instagram">◎</span></span></div>
       <p class="calendar-post-caption">${esc(shownCaption || "Caption unavailable")}</p>
       ${shouldCollapse ? `<button type="button" class="caption-toggle" onclick="toggleCalendarCaption(${post.id})">${expanded?"Show Less":"Read More"}</button>` : ""}
     </div>
@@ -527,7 +572,7 @@ function renderCalendar() {
       </section>
       <aside class="calendar-posts-panel panel">
         <h2>Posts for ${esc(calendarDateLabel(selected))}</h2>
-        ${selectedPosts.length ? `<div class="calendar-post-count">${selectedPosts.length} Approved ${selectedPosts.length===1?"Post":"Posts"}</div>` : ""}
+        ${selectedPosts.length ? `<div class="calendar-post-count">${selectedPosts.length} ${selectedPosts.length===1?"Post":"Posts"}</div>` : ""}
         <div class="calendar-posts-scroll">${postsContent}</div>
       </aside>
     </div>
@@ -575,7 +620,7 @@ function renderPosts() {
   const posts = state.dashboard?.posts || [];
   const selected = state.postsFilter==="all"?posts:posts.filter(p=>p.status===state.postsFilter);
   const filtered = selected.filter(p=>!state.search || `${p.topic||""} ${p.caption||""}`.toLowerCase().includes(state.search));
-  $("app-content").innerHTML = `${pageHeader("Posts","Manage generated and published Instagram posts")}<section class="posts-page-toolbar"><div>${["all","pending_approval","approved","scheduled","published","failed","rejected"].map(s=>`<button class="${state.postsFilter===s?"active":""}" onclick="setPostsFilter('${s}')">${s==="all"?"All":s.replaceAll("_"," ")}</button>`).join("")}</div><input type="search" placeholder="Search posts..." oninput="state.search=this.value.toLowerCase();renderPosts()"></section><section class="posts-management-grid">${filtered.length?filtered.map(p=>{
+  $("app-content").innerHTML = `${pageHeader("Posts","Manage generated and published Instagram posts",`<button class="primary posts-page-generate" onclick="runExtraPost()">✦ Generate</button>`)}<section class="posts-page-toolbar"><div>${["all","pending_approval","approved","scheduled","published","failed","rejected"].map(s=>`<button class="${state.postsFilter===s?"active":""}" onclick="setPostsFilter('${s}')">${s==="all"?"All":s.replaceAll("_"," ")}</button>`).join("")}</div><input type="search" placeholder="Search posts..." oninput="state.search=this.value.toLowerCase();renderPosts()"></section><section class="posts-management-grid">${filtered.length?filtered.map(p=>{
     let actions = "";
     if (p.status==="published") actions=`<button onclick="openPostDetail(${p.id})">View Insights</button>`;
     else if (p.status==="pending_approval") actions=`<button class="approve-action" onclick="approveDraft(${p.id})">Approve</button><button class="edit-action" onclick="editDraft(${p.id})">Edit</button><button class="regenerate-action" onclick="regenerateDraft(${p.id})">Regenerate</button><button class="reject-action" onclick="rejectPost(${p.id})">Reject</button>`;
@@ -588,7 +633,7 @@ function renderPosts() {
       : `<div class="image-fallback">Image unavailable</div>`;
     const plannedDate = p.scheduled_at || p.recommended_at;
     const plannedLabel = p.scheduled_at ? "Scheduled" : "Suggested";
-    return `<article class="post-management-card">${image}<div class="post-management-body"><span class="post-status ${esc(p.status)}">${esc(p.status.replaceAll("_"," "))}</span><b>${esc(p.topic||"Untitled Post")}</b><p class="post-management-caption">${esc(postCaption(p)||"Caption unavailable")}</p>${hashtags?`<small class="post-management-hashtags">${hashtags}</small>`:""}<small>Created ${dateLabel(p.created_at)}</small>${plannedDate?`<small>${plannedLabel}: ${dateLabel(plannedDate)} ${timeLabel(plannedDate)}</small>`:""}${p.error?`<small class="post-management-error">${esc(p.error)}</small>`:""}<div class="post-actions">${actions}</div></div></article>`;
+    return `<article class="post-management-card">${image}<div class="post-management-body"><span class="post-status ${esc(p.status)}">${esc(p.status.replaceAll("_"," "))}</span><b>${esc(p.topic||"Untitled Post")}</b><p class="post-management-caption">${esc(String(p.caption||"").trim()||"Caption unavailable")}</p>${hashtags?`<small class="post-management-hashtags">${hashtags}</small>`:""}<small>Created ${dateLabel(p.created_at)}</small>${plannedDate?`<small>${plannedLabel}: ${scheduledDateLabel(plannedDate)} ${scheduledTimeLabel(plannedDate)}</small>`:""}${p.error?`<small class="post-management-error">${esc(p.error)}</small>`:""}<div class="post-actions">${actions}</div></div></article>`;
   }).join(""):'<div class="empty-block">No posts found.</div>'}</section>`;
 }
 
@@ -596,11 +641,22 @@ function setPostsFilter(filter) { state.postsFilter = filter; renderPosts(); }
 
 async function approveDraft(postId) {
   try {
-    await api(`/api/posts/${postId}/approve`, {method:"POST"});
+    const result = await api(`/api/posts/${postId}/approve`, {method:"POST"});
+    const post = (state.dashboard?.posts || []).find(item => item.id === postId);
+    if (post) {
+      post.status = result.status;
+      post.scheduled_at = result.scheduled_at;
+      post.recommended_at = result.scheduled_at;
+      post.error = null;
+    }
+    renderPosts();
     state.dashboard = await api("/api/dashboard");
     renderPosts();
-    showToast("Draft approved. No publishing is scheduled yet.");
+    showToast("Post approved and scheduled.");
   } catch (error) {
+    const post = (state.dashboard?.posts || []).find(item => item.id === postId);
+    if (post) post.error = error.message;
+    renderPosts();
     alert(error.message);
   }
 }

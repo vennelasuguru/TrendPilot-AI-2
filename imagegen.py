@@ -3,13 +3,75 @@ import re
 import time
 import base64
 import random
+import uuid
 import requests
 from pathlib import Path
+from urllib.parse import urlparse
 from dotenv import load_dotenv
 load_dotenv()
 UNSPLASH_API = "https://api.unsplash.com/search/photos"
 BASE = Path(__file__).resolve().parent
 OUTPUTS = Path(os.getenv("OUTPUTS_DIR", str(BASE / "outputs")))
+
+
+def persist_image(image_url):
+    if not image_url.startswith("https://"):
+        raise RuntimeError("Image URL must use HTTPS.")
+
+    OUTPUTS.mkdir(parents=True, exist_ok=True)
+    try:
+        with requests.get(image_url, stream=True, timeout=60) as response:
+            response.raise_for_status()
+            content_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
+            extensions = {
+                "image/jpeg": ".jpg",
+                "image/png": ".png",
+                "image/webp": ".webp",
+            }
+            extension = extensions.get(content_type)
+            if not extension:
+                url_extension = Path(urlparse(image_url).path).suffix.lower()
+                extension = url_extension if url_extension in (".jpg", ".jpeg", ".png", ".webp") else ".jpg"
+
+            chunks = []
+            total = 0
+            for chunk in response.iter_content(chunk_size=64 * 1024):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > 20 * 1024 * 1024:
+                    raise RuntimeError("Image download exceeds the 20 MB limit.")
+                chunks.append(chunk)
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Could not download generated image: {exc}") from exc
+
+    if not chunks:
+        raise RuntimeError("Image download returned an empty file.")
+
+    image_bytes = b"".join(chunks)
+    if not (
+        image_bytes.startswith(b"\xff\xd8\xff")
+        or image_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+        or (
+            len(image_bytes) >= 12
+            and image_bytes[:4] == b"RIFF"
+            and image_bytes[8:12] == b"WEBP"
+        )
+    ):
+        raise RuntimeError("Downloaded file is not a supported image.")
+
+    if image_bytes.startswith(b"\xff\xd8\xff"):
+        extension = ".jpg"
+    elif image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        extension = ".png"
+    else:
+        extension = ".webp"
+
+    output_path = OUTPUTS / f"trendpilot_{uuid.uuid4().hex}{extension}"
+    output_path.write_bytes(image_bytes)
+    return str(output_path)
+
+
 def search_terms(topic):
     topic = re.sub(r"\s*[-|–]\s*.*$", "", topic or "")
     words = re.findall(r"[a-zA-Z0-9]+", topic)
@@ -128,8 +190,11 @@ def create_post_image(prompt, topic, excluded_images=None):
     try:
         image_url = unsplash_search(topic, excluded_images)
         if image_url:
-            return image_url
+            return persist_image(image_url)
     except Exception as exc:
         print(f"Unsplash unavailable: {exc}")
     print("Trying OpenAI image-generation fallback...")
-    return openai_image_fallback(prompt, topic)
+    image = openai_image_fallback(prompt, topic)
+    if str(image).startswith("https://"):
+        return persist_image(image)
+    return image
