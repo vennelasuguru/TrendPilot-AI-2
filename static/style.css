@@ -283,6 +283,9 @@ html, body {
 .post-actions button:hover:not(:disabled){filter:brightness(.96);transform:translateY(-1px)}
 .draft-notification{position:fixed;z-index:1100;top:18px;right:20px;max-width:min(360px,calc(100vw - 32px));padding:13px 17px;border:1px solid #ddd6fb;border-radius:12px;background:#fff;color:#34235f;box-shadow:0 12px 32px #241a4b24;font-size:13px;font-weight:700;opacity:0;pointer-events:none;transform:translateY(-8px);transition:opacity .2s ease,transform .2s ease}
 .draft-notification.visible{opacity:1;transform:translateY(0)}
+.summary-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+@media(max-width:900px){.summary-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:600px){.summary-grid{grid-template-columns:1fr}}
 @media(max-width:600px){.post-management-card>img,.post-management-card>.image-fallback{aspect-ratio:1/1}.post-management-caption{max-height:none;overflow:visible}.draft-notification{right:12px;top:12px}}
 
 .post-management-card>img{display:block;width:100%;border-radius:0;object-fit:contain}

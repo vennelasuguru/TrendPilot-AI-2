@@ -261,8 +261,13 @@ function renderDashboard() {
   $("app-content").innerHTML = `
     ${pageHeader("Welcome back, Vennela Sagar!", "Here's your Instagram performance overview",
       `<button class="primary" onclick="runExtraPost()">✦ Generate Extra Post</button><button class="secondary" onclick="navigate('calendar')">View Calendar &nbsp;→</button>`)}
-    <section class="automation-status"><div><small>Today&apos;s generation</small><b>${todayGenerated} / ${target}</b></div><div><small>Pending approval</small><b>${counts.pending_approval || 0}</b></div><div><small>Scheduled</small><b>${(counts.approved || 0) + (counts.scheduled || 0)}</b></div><div><small>Published</small><b>${counts.published || 0}</b></div><div><small>Trend refresh</small><b>${trendRefresh ? dateLabel(trendRefresh) : "Starting"}</b></div></section>
-    <section class="summary-grid">${dashboardSummaryCards(posts, metrics)}<article class="summary-card engagement"><div class="summary-icon">♛</div><div><b>${metricUnavailable("Engagement rate requires supported reach and interaction metrics")}</b><small>Engagement Rate</small></div><div class="summary-trend">${sparkline([])}</div></article></section>
+    <section class="summary-grid">
+      <article class="summary-card purple"><div class="summary-icon">✦</div><div><b>${todayGenerated} / ${target}</b><small>Today&apos;s Generation</small></div></article>
+      <article class="summary-card green"><div class="summary-icon">✓</div><div><b>${counts.pending_approval || 0}</b><small>Pending Approval</small></div></article>
+      ${dashboardSummaryCards(posts, metrics)}
+      <article class="summary-card blue"><div class="summary-icon">↻</div><div><b>${trendRefresh ? dateLabel(trendRefresh) : "Starting"}</b><small>Trend Refresh</small></div></article>
+      <article class="summary-card engagement"><div class="summary-icon">♛</div><div><b>${metricUnavailable("Engagement rate requires supported reach and interaction metrics")}</b><small>Engagement Rate</small></div><div class="summary-trend">${sparkline([])}</div></article>
+    </section>
     <section class="dashboard-grid">
       <article class="panel performance-card">
         <div class="section-head"><div><h2>Performance Overview</h2><small>Published Instagram post performance</small></div><select class="period-select" onchange="changeInsightsDays(this.value)"><option value="7">Last 7 Days</option><option value="30" selected>Last 30 Days</option><option value="90">Last 90 Days</option></select></div>
@@ -620,7 +625,7 @@ function renderPosts() {
   const posts = state.dashboard?.posts || [];
   const selected = state.postsFilter==="all"?posts:posts.filter(p=>p.status===state.postsFilter);
   const filtered = selected.filter(p=>!state.search || `${p.topic||""} ${p.caption||""}`.toLowerCase().includes(state.search));
-  $("app-content").innerHTML = `${pageHeader("Posts","Manage generated and published Instagram posts",`<button class="primary posts-page-generate" onclick="runExtraPost()">✦ Generate</button>`)}<section class="posts-page-toolbar"><div>${["all","pending_approval","approved","scheduled","published","failed","rejected"].map(s=>`<button class="${state.postsFilter===s?"active":""}" onclick="setPostsFilter('${s}')">${s==="all"?"All":s.replaceAll("_"," ")}</button>`).join("")}</div><input type="search" placeholder="Search posts..." oninput="state.search=this.value.toLowerCase();renderPosts()"></section><section class="posts-management-grid">${filtered.length?filtered.map(p=>{
+  $("app-content").innerHTML = `${pageHeader("Posts","Manage generated and published Instagram posts")}<section class="posts-page-toolbar"><div>${["all","pending_approval","approved","scheduled","published","failed","rejected"].map(s=>`<button class="${state.postsFilter===s?"active":""}" onclick="setPostsFilter('${s}')">${s==="all"?"All":s.replaceAll("_"," ")}</button>`).join("")}</div><input type="search" placeholder="Search posts..." oninput="state.search=this.value.toLowerCase();renderPosts()"></section><section class="posts-management-grid">${filtered.length?filtered.map(p=>{
     let actions = "";
     if (p.status==="published") actions=`<button onclick="openPostDetail(${p.id})">View Insights</button>`;
     else if (p.status==="pending_approval") actions=`<button class="approve-action" onclick="approveDraft(${p.id})">Approve</button><button class="edit-action" onclick="editDraft(${p.id})">Edit</button><button class="regenerate-action" onclick="regenerateDraft(${p.id})">Regenerate</button><button class="reject-action" onclick="rejectPost(${p.id})">Reject</button>`;
