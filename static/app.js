@@ -2,8 +2,7 @@ const state = {
   dashboard: null, insights: null, insightsDays: 30, route: "dashboard",
   postsFilter: "all", search: "", calendarMonth: null, selectedDate: null,
   calendarView: "month", calendarPosts: [], calendarTimeZone: "Asia/Kolkata", calendarLoading: false,
-  calendarError: "", calendarRequest: 0, calendarBusy: new Set(),
-  expandedCalendarCaptions: new Set()
+  calendarError: "", calendarRequest: 0, calendarBusy: new Set(), postsBusy: new Set()
 };
 const $ = (id) => document.getElementById(id);
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
@@ -84,21 +83,13 @@ function calendarDateLabel(key, options = {weekday:"long", month:"long", day:"nu
 }
 
 function postCaption(post) {
-  const caption = String(post.caption || "").trim();
+  const caption = String(post.caption ?? "");
   const tags = Array.isArray(post.hashtags) ? post.hashtags : [];
-  const included = new Set(
-    (caption.match(/#[\p{L}\p{N}_]+/gu) || []).map(tag => tag.slice(1).toLowerCase())
-  );
-  const seen = new Set();
-  const missingTags = tags.map(tag => String(tag).replace(/^#+/, "").trim())
-    .filter(tag => {
-      const key = tag.toLowerCase();
-      if (!tag || included.has(key) || seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
-    .map(tag => `#${tag}`);
-  return [caption, missingTags.join(" ")].filter(Boolean).join("\n\n");
+  const hashtags = tags.map(tag => {
+    const value = String(tag);
+    return value.startsWith("#") ? value : `#${value}`;
+  });
+  return [caption, hashtags.join(" ")].filter(Boolean).join("\n\n");
 }
 
 function metricUnavailable(reason) {
@@ -503,9 +494,6 @@ function setCalendarView(view) {
 function calendarPostCard(post) {
   const caption = postCaption(post);
   const busy = state.calendarBusy.has(post.id);
-  const expanded = state.expandedCalendarCaptions.has(post.id);
-  const shouldCollapse = caption.length > 180;
-  const shownCaption = expanded || !shouldCollapse ? caption : `${caption.slice(0,180).trim()}...`;
   const scheduledTime = scheduledTimeLabel(post.scheduled_at);
   return `<article class="calendar-post-card">
     <div class="calendar-post-image">${post.image_url
@@ -513,8 +501,8 @@ function calendarPostCard(post) {
       : `<div class="calendar-image-fallback">Image unavailable</div>`}</div>
     <div class="calendar-post-content">
       <div class="calendar-post-meta"><strong>${esc(scheduledTime || "Time unavailable")}</strong><span class="calendar-post-status ${esc(post.status)}">${esc(String(post.status || "scheduled").replaceAll("_"," "))}</span><span class="calendar-platforms" title="Instagram"><span aria-label="Instagram">◎</span></span></div>
-      <p class="calendar-post-caption">${esc(shownCaption || "Caption unavailable")}</p>
-      ${shouldCollapse ? `<button type="button" class="caption-toggle" onclick="toggleCalendarCaption(${post.id})">${expanded?"Show Less":"Read More"}</button>` : ""}
+      <strong>${esc(post.topic || "Untitled Post")}</strong>
+      <p class="calendar-post-caption">${esc(caption || "Caption unavailable")}</p>
     </div>
     <div class="calendar-post-actions">
       <button class="schedule-action" ${busy?"disabled":""} onclick="schedulePost(${post.id})">${post.scheduled_at?"Change Schedule":"Schedule"}</button>
@@ -522,12 +510,6 @@ function calendarPostCard(post) {
       <button class="reject-action" ${busy?"disabled":""} onclick="rejectCalendarPost(${post.id})">Reject</button>
     </div>
   </article>`;
-}
-
-function toggleCalendarCaption(postId) {
-  if (state.expandedCalendarCaptions.has(postId)) state.expandedCalendarCaptions.delete(postId);
-  else state.expandedCalendarCaptions.add(postId);
-  renderCalendar();
 }
 
 function renderCalendar() {
@@ -625,20 +607,21 @@ function renderPosts() {
   const posts = state.dashboard?.posts || [];
   const selected = state.postsFilter==="all"?posts:posts.filter(p=>p.status===state.postsFilter);
   const filtered = selected.filter(p=>!state.search || `${p.topic||""} ${p.caption||""}`.toLowerCase().includes(state.search));
-  $("app-content").innerHTML = `${pageHeader("Posts","Manage generated and published Instagram posts")}<section class="posts-page-toolbar"><div>${["all","pending_approval","approved","scheduled","published","failed","rejected"].map(s=>`<button class="${state.postsFilter===s?"active":""}" onclick="setPostsFilter('${s}')">${s==="all"?"All":s.replaceAll("_"," ")}</button>`).join("")}</div><input type="search" placeholder="Search posts..." oninput="state.search=this.value.toLowerCase();renderPosts()"></section><section class="posts-management-grid">${filtered.length?filtered.map(p=>{
+  $("app-content").innerHTML = `${pageHeader("Posts","Manage generated and published Instagram posts")}<section class="posts-page-toolbar"><div>${["all","pending_approval","approved","published","rejected"].map(s=>`<button class="${state.postsFilter===s?"active":""}" onclick="setPostsFilter('${s}')">${s==="all"?"All":s.replaceAll("_"," ")}</button>`).join("")}</div><input type="search" placeholder="Search posts..." oninput="state.search=this.value.toLowerCase();renderPosts()"></section><section class="posts-management-grid">${filtered.length?filtered.map(p=>{
     let actions = "";
-    if (p.status==="published") actions=`<button onclick="openPostDetail(${p.id})">View Insights</button>`;
-    else if (p.status==="pending_approval") actions=`<button class="approve-action" onclick="approveDraft(${p.id})">Approve</button><button class="edit-action" onclick="editDraft(${p.id})">Edit</button><button class="regenerate-action" onclick="regenerateDraft(${p.id})">Regenerate</button><button class="reject-action" onclick="rejectPost(${p.id})">Reject</button>`;
-    else if (p.status==="scheduled" || p.status==="approved") actions=`<button class="schedule-action" onclick="schedulePost(${p.id})">${p.scheduled_at?"Change Schedule":"Schedule"}</button><button class="publish-action" onclick="publishLocalPost(${p.id})">Post Now</button><button class="reject-action" onclick="rejectPost(${p.id})">Reject</button>`;
-    else if (p.status==="rejected") actions=`<button disabled>Rejected</button>`;
-    else actions=`<button disabled>Unavailable</button>`;
-    const hashtags = Array.isArray(p.hashtags) ? p.hashtags.map(tag=>`#${esc(tag)}`).join(" ") : "";
+    const busy = state.postsBusy.has(p.id);
+    if (p.status==="pending_approval") actions=`<button class="approve-action" onclick="approveDraft(${p.id})">Approve &amp; Schedule</button><button class="edit-action" onclick="editDraft(${p.id})">Edit</button><button class="reject-action" onclick="rejectPost(${p.id})">Reject</button>`;
+    else if (p.status==="scheduled" || p.status==="approved") actions=`<button class="publish-action" ${busy?"disabled":""} onclick="publishLocalPost(${p.id})">Post Now</button><button class="reject-action" ${busy?"disabled":""} onclick="rejectPost(${p.id})">Reject</button>`;
     const image = p.image_url
       ? `<img src="${esc(p.image_url)}" alt="${esc(p.topic||"Instagram post")}" loading="lazy" decoding="async" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><div class="image-fallback" hidden>Image unavailable</div>`
       : `<div class="image-fallback">Image unavailable</div>`;
-    const plannedDate = p.scheduled_at || p.recommended_at;
-    const plannedLabel = p.scheduled_at ? "Scheduled" : "Suggested";
-    return `<article class="post-management-card">${image}<div class="post-management-body"><span class="post-status ${esc(p.status)}">${esc(p.status.replaceAll("_"," "))}</span><b>${esc(p.topic||"Untitled Post")}</b><p class="post-management-caption">${esc(String(p.caption||"").trim()||"Caption unavailable")}</p>${hashtags?`<small class="post-management-hashtags">${hashtags}</small>`:""}<small>Created ${dateLabel(p.created_at)}</small>${plannedDate?`<small>${plannedLabel}: ${scheduledDateLabel(plannedDate)} ${scheduledTimeLabel(plannedDate)}</small>`:""}${p.error?`<small class="post-management-error">${esc(p.error)}</small>`:""}<div class="post-actions">${actions}</div></div></article>`;
+    const scheduledDate = p.scheduled_at
+      ? `<small>Scheduled: ${scheduledDateLabel(p.scheduled_at)} ${scheduledTimeLabel(p.scheduled_at)}</small>`
+      : "";
+    const status = String(p.status || "unknown");
+    const statusLabel = busy ? "Publishing" : status.replaceAll("_"," ").replace(/\b\w/g, letter => letter.toUpperCase());
+    const statusClass = busy ? "publishing" : status.toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+    return `<article class="post-management-card">${image}<div class="post-management-body"><span class="post-status ${esc(statusClass)}">${esc(statusLabel)}</span><b>${esc(p.topic||"Untitled Post")}</b><small>Created ${dateLabel(p.created_at)}</small>${scheduledDate}<div class="post-actions">${actions}</div></div></article>`;
   }).join(""):'<div class="empty-block">No posts found.</div>'}</section>`;
 }
 
@@ -707,14 +690,37 @@ async function regenerateDraft(postId) {
 }
 
 async function publishLocalPost(postId) {
+  if (state.postsBusy.has(postId)) return;
   if (!confirm("Publish this post to Instagram now?")) return;
+  state.postsBusy.add(postId);
+  if (state.route === "posts") renderPosts();
   try {
-    await api(`/api/posts/${postId}/publish-now`, {method:"POST"});
-    state.dashboard = await api("/api/dashboard");
+    const result = await api(`/api/posts/${postId}/publish-now`, {method:"POST"});
+    const post = (state.dashboard?.posts || []).find(item => item.id === postId);
+    if (post) post.status = result.status;
+    try {
+      state.dashboard = await api("/api/dashboard");
+    } catch (error) {
+      if (state.route === "posts") renderPosts();
+      alert(`Post published, but its status could not be refreshed: ${error.message}`);
+      return;
+    }
     if (state.route === "calendar") await loadCalendarPosts();
     else if (state.route === "posts") renderPosts();
     showToast("Post published successfully.");
-  } catch (error) { alert(error.message); }
+  } catch (error) {
+    try {
+      state.dashboard = await api("/api/dashboard");
+      if (state.route === "posts") renderPosts();
+    } catch (refreshError) {
+      alert(`${error.message}\n\nCould not refresh post status: ${refreshError.message}`);
+      return;
+    }
+    alert(error.message);
+  } finally {
+    state.postsBusy.delete(postId);
+    if (state.route === "posts") renderPosts();
+  }
 }
 
 async function schedulePost(postId) {

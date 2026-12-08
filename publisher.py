@@ -2,7 +2,6 @@
 import json
 import requests
 from pathlib import Path
-from post_utils import caption_with_hashtags
 GRAPH = "https://graph.facebook.com"
 def publishing_status():
     token = os.getenv("META_ACCESS_TOKEN", "")
@@ -35,7 +34,14 @@ def publish_post(post):
             tags = []
     if not isinstance(tags, list):
         tags = []
-    full_caption = caption_with_hashtags(caption, tags)
+    hashtag_text = " ".join(
+        tag if str(tag).startswith("#") else f"#{tag}"
+        for tag in tags
+        if str(tag)
+    )
+    full_caption = "\n\n".join(
+        part for part in (caption, hashtag_text) if part
+    )
     image_path = str(post.get("image_path") or "")
     if image_path.startswith("https://"):
         image_url = image_path

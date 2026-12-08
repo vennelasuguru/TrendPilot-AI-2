@@ -59,6 +59,17 @@ class PostHashtagTests(unittest.TestCase):
             self.assertEqual(post["hashtags"], ["AI"])
             self.assertEqual(post["image_url"], "/media/post.png")
 
+    def test_calendar_serialization_preserves_caption_and_all_hashtags(self):
+        post = app.post_json({
+            "id": 1,
+            "caption": "Post #Launch #launch",
+            "hashtags": '["launch", "AI", "ai"]',
+            "image_path": "/media/post.png",
+        }, preserve_content=True)
+
+        self.assertEqual(post["caption"], "Post #Launch #launch")
+        self.assertEqual(post["hashtags"], ["launch", "AI", "ai"])
+
 
 class ImagePersistenceTests(unittest.TestCase):
     def test_downloaded_images_are_written_to_the_configured_output_directory(self):
@@ -109,7 +120,7 @@ class ImagePersistenceTests(unittest.TestCase):
 
 
 class PublisherTests(unittest.TestCase):
-    def test_publish_caption_does_not_append_existing_or_repeated_hashtags(self):
+    def test_publish_caption_preserves_caption_and_all_hashtags(self):
         media_response = MagicMock(ok=True)
         media_response.json.return_value = {"id": "creation-id"}
         published_response = MagicMock(ok=True)
@@ -119,12 +130,13 @@ class PublisherTests(unittest.TestCase):
             "IG_USER_ID": "test-account",
             "PUBLIC_BASE_URL": "https://trendpilot.example",
         }
+        caption = "A" * 250 + " #Launch #launch"
         with patch.dict("os.environ", environment, clear=False):
             with patch("publisher.requests.post", side_effect=[
                 media_response, published_response
             ]) as post_request:
                 result = publish_post({
-                    "caption": "A post #Launch #launch",
+                    "caption": caption,
                     "hashtags": ["launch", "AI", "ai"],
                     "image_path": "/media/post.png",
                 })
@@ -133,7 +145,7 @@ class PublisherTests(unittest.TestCase):
         media_payload = post_request.call_args_list[0].kwargs["data"]
         self.assertEqual(
             media_payload["caption"],
-            "A post #Launch\n\n#AI",
+            f"{caption}\n\n#launch #AI #ai",
         )
         self.assertEqual(
             media_payload["image_url"],
@@ -294,8 +306,8 @@ class CalendarPersistenceTests(unittest.TestCase):
             self.assertEqual(len(calendar["posts"]), 1)
             self.assertEqual(calendar["posts"][0]["status"], "scheduled")
             self.assertEqual(calendar["posts"][0]["image_url"], "/media/calendar.png")
-            self.assertEqual(calendar["posts"][0]["caption"], "Caption #Launch")
-            self.assertEqual(calendar["posts"][0]["hashtags"], ["AI"])
+            self.assertEqual(calendar["posts"][0]["caption"], "Caption #Launch #launch")
+            self.assertEqual(calendar["posts"][0]["hashtags"], ["launch", "AI"])
 
 
 if __name__ == "__main__":

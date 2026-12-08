@@ -937,7 +937,7 @@ def publish_due():
 # POST SERIALIZATION
 # --------------------------------------------------
 
-def post_json(row):
+def post_json(row, preserve_content=False):
     d = dict(row)
 
     try:
@@ -947,13 +947,16 @@ def post_json(row):
     except (ValueError, TypeError):
         tags = []
 
-    d["caption"] = deduplicate_caption_hashtags(d.get("caption") or "")
-    included = hashtags_in_caption(d["caption"])
-    d["hashtags"] = [
-        tag
-        for tag in normalize_hashtags(tags)
-        if tag.casefold() not in included
-    ]
+    if preserve_content:
+        d["hashtags"] = tags if isinstance(tags, list) else []
+    else:
+        d["caption"] = deduplicate_caption_hashtags(d.get("caption") or "")
+        included = hashtags_in_caption(d["caption"])
+        d["hashtags"] = [
+            tag
+            for tag in normalize_hashtags(tags)
+            if tag.casefold() not in included
+        ]
 
     image_path = str(d.get("image_path") or "").strip()
 
@@ -1277,7 +1280,7 @@ def calendar_posts(start: str, end: str):
             log("calendar_invalid_schedule", f"Post #{row['id']} has invalid scheduled_at.")
             continue
         if start_date <= scheduled.date() <= end_date:
-            post = post_json(row)
+            post = post_json(row, preserve_content=True)
             post["scheduled_at"] = scheduled.isoformat()
             posts.append(post)
 
