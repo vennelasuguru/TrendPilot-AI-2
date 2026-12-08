@@ -6,6 +6,8 @@ import json
 import time
 import sqlite3
 import threading
+import uuid
+import requests
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -56,11 +58,20 @@ AUTO_PUBLISH = os.getenv(
     "AUTO_PUBLISH", "false"
 ).lower() in ("1", "true", "yes", "on")
 
-DAILY_TARGET = max(10, int(os.getenv("DAILY_POST_TARGET", "10")))
+DAILY_TARGET = max(15, int(os.getenv("DAILY_POST_TARGET", "15")))
 MAX_GENERATION_ATTEMPTS = max(
     DAILY_TARGET * 5,
     int(os.getenv("MAX_GENERATION_ATTEMPTS", str(DAILY_TARGET * 5)))
 )
+DAILY_GENERATION_TIME = os.getenv("DAILY_GENERATION_TIME", "08:00").strip()
+try:
+    DAILY_GENERATION_HOUR, DAILY_GENERATION_MINUTE = (
+        int(part) for part in DAILY_GENERATION_TIME.split(":", 1)
+    )
+    if not (0 <= DAILY_GENERATION_HOUR <= 23 and 0 <= DAILY_GENERATION_MINUTE <= 59):
+        raise ValueError
+except ValueError as exc:
+    raise RuntimeError("DAILY_GENERATION_TIME must use 24-hour HH:MM format.") from exc
 
 
 def now():
@@ -159,6 +170,56 @@ def init_db():
             )
         """)
 
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS trend_history(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                topic TEXT,
+                source TEXT,
+                url TEXT,
+                category TEXT,
+                popularity INTEGER DEFAULT 50,
+                discovered_at TEXT,
+                processed INTEGER DEFAULT 0
+            )
+        """)
+
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS automation_state(
+                key TEXT PRIMARY KEY,
+                value TEXT,
+                updated_at TEXT
+            )
+        """)
+
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS daily_generation_runs(
+                run_date TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                run_token TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT,
+                generated_count INTEGER NOT NULL DEFAULT 0,
+                error TEXT
+            )
+        """)
+
+        def ensure_column(table, column, definition):
+            if USE_POSTGRES:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {definition}")
+                return
+            columns = {r["name"] for r in c.execute(f"PRAGMA table_info({table})").fetchall()}
+            if column not in columns:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+        ensure_column("trends", "category", "TEXT")
+        ensure_column("trends", "hashtags", "TEXT")
+        ensure_column("trends", "processed", "INTEGER DEFAULT 0")
+        ensure_column("trend_history", "hashtags", "TEXT")
+        ensure_column("posts", "recommended_at", "TEXT")
+        ensure_column("posts", "generation_attempt", "INTEGER DEFAULT 0")
+        ensure_column("posts", "source_url", "TEXT")
+
 
 def log(event, detail=""):
     try:
@@ -247,25 +308,203 @@ def discover_and_store():
             c.execute(
                 """
                 INSERT INTO trends(
-                    topic,source,url,score,discovered_at
+                    topic,source,url,score,discovered_at,category,hashtags
                 )
-                VALUES(?,?,?,?,?)
+                VALUES(?,?,?,?,?,?,?)
                 ON CONFLICT(topic) DO UPDATE SET
                     score=excluded.score,
                     source=excluded.source,
-                    url=excluded.url
+                    url=excluded.url,
+                    category=COALESCE(excluded.category,category),
+                    hashtags=COALESCE(excluded.hashtags,hashtags)
                 """,
                 (
                     topic,
                     t.get("source", ""),
                     t.get("url", ""),
                     int(t.get("score", 50)),
-                    now().isoformat()
+                    now().isoformat(),
+                    t.get("category", "Trending"),
+                    json.dumps(t.get("hashtags", []))
                 )
             )
 
+            c.execute(
+                """
+                INSERT INTO trend_history(
+                    topic,source,url,category,popularity,discovered_at,processed,hashtags
+                )
+                VALUES(?,?,?,?,?,?,0,?)
+                """,
+                (
+                    topic,
+                    t.get("source", ""),
+                    t.get("url", ""),
+                    t.get("category", "Trending"),
+                    int(t.get("score", 50)),
+                    now().isoformat(),
+                    json.dumps(t.get("hashtags", []))
+                )
+            )
+
+        c.execute(
+            """
+            INSERT INTO automation_state(key,value,updated_at)
+            VALUES(?,?,?)
+            ON CONFLICT(key) DO UPDATE SET
+                value=excluded.value,
+                updated_at=excluded.updated_at
+            """,
+            ("trend_last_refresh", now().isoformat(), now().isoformat())
+        )
+
     log("trend_discovery", f"{len(found)} topics refreshed")
     return found
+
+
+def claim_daily_generation_run(run_date):
+    token = uuid.uuid4().hex
+    timestamp = now().isoformat()
+    with connect() as c:
+        inserted = c.execute(
+            """
+            INSERT INTO daily_generation_runs(
+                run_date,status,run_token,started_at,updated_at,generated_count
+            )
+            VALUES(?,'running',?,?,?,0)
+            ON CONFLICT(run_date) DO NOTHING
+            """,
+            (run_date, token, timestamp, timestamp),
+        )
+        if inserted.rowcount == 1:
+            return token
+
+        existing = c.execute(
+            "SELECT status,run_token,updated_at FROM daily_generation_runs WHERE run_date=?",
+            (run_date,),
+        ).fetchone()
+        if not existing or existing["status"] == "complete":
+            return None
+
+        stale = False
+        if existing["status"] == "running":
+            try:
+                updated_at = datetime.fromisoformat(existing["updated_at"])
+                if updated_at.tzinfo is None:
+                    updated_at = updated_at.replace(tzinfo=TZ)
+                stale = now() - updated_at.astimezone(TZ) > timedelta(minutes=30)
+            except (TypeError, ValueError):
+                stale = True
+            if not stale:
+                return None
+
+        if existing["status"] not in ("running", "incomplete", "failed"):
+            return None
+
+        claimed = c.execute(
+            """
+            UPDATE daily_generation_runs
+            SET status='running',run_token=?,started_at=?,updated_at=?,
+                completed_at=NULL,error=NULL
+            WHERE run_date=? AND run_token=? AND updated_at=?
+            """,
+            (
+                token, timestamp, timestamp, run_date,
+                existing["run_token"], existing["updated_at"],
+            ),
+        )
+        return token if claimed.rowcount == 1 else None
+
+
+def update_daily_generation_run(run_date, token, status, generated_count, error=None):
+    timestamp = now().isoformat()
+    with connect() as c:
+        result = c.execute(
+            """
+            UPDATE daily_generation_runs
+            SET status=?,updated_at=?,completed_at=?,generated_count=?,error=?
+            WHERE run_date=? AND run_token=? AND status='running'
+            """,
+            (
+                status, timestamp,
+                timestamp if status in ("complete", "incomplete", "failed") else None,
+                generated_count, str(error)[:1000] if error else None,
+                run_date, token,
+            ),
+        )
+    return result.rowcount == 1
+
+
+def count_daily_generated(run_date):
+    with connect() as c:
+        row = c.execute(
+            """
+            SELECT COUNT(*) AS n
+            FROM posts
+            WHERE substr(created_at,1,10)=?
+              AND caption IS NOT NULL AND TRIM(caption)!=''
+              AND image_path IS NOT NULL AND TRIM(image_path)!=''
+            """,
+            (run_date,),
+        ).fetchone()
+    return int(row["n"])
+
+
+def generate_draft_assets(topic, source, excluded_images=None, exclude_post_id=None):
+    generated = generate_post(topic, source or "")
+    if not isinstance(generated, dict):
+        raise RuntimeError("AI returned invalid post content.")
+
+    caption = str(generated.get("caption", "")).strip()
+    hashtags = generated.get("hashtags", [])
+    image_prompt = str(generated.get("image_prompt", "")).strip()
+    if not caption or not image_prompt:
+        raise RuntimeError("AI returned incomplete post content.")
+    if not isinstance(hashtags, list) or not hashtags:
+        raise RuntimeError("AI returned no hashtags.")
+    hashtags = [str(tag).strip().lstrip("#") for tag in hashtags if str(tag).strip()]
+    if not hashtags:
+        raise RuntimeError("AI returned no valid hashtags.")
+
+    with connect() as c:
+        if exclude_post_id is None:
+            duplicate = c.execute(
+                """
+                SELECT id FROM posts
+                WHERE LOWER(TRIM(caption))=LOWER(TRIM(?))
+                LIMIT 1
+                """,
+                (caption,),
+            ).fetchone()
+        else:
+            duplicate = c.execute(
+                """
+                SELECT id FROM posts
+                WHERE LOWER(TRIM(caption))=LOWER(TRIM(?)) AND id!=?
+                LIMIT 1
+                """,
+                (caption, exclude_post_id),
+            ).fetchone()
+    if duplicate:
+        raise RuntimeError("AI returned a caption already used by another post.")
+
+    image = create_post_image(
+        image_prompt,
+        topic,
+        excluded_images=excluded_images or set(),
+    )
+    if not image:
+        raise RuntimeError("Image generation returned no image.")
+
+    image = str(image)
+    if image.startswith("http://"):
+        raise RuntimeError("Generated image URL must use HTTPS.")
+    if image.startswith("https://"):
+        pass
+    elif not Path(image).is_file():
+        raise RuntimeError("Generated image file does not exist.")
+
+    return {"caption": caption, "hashtags": hashtags, "image_path": image}
 
 
 # --------------------------------------------------
@@ -275,47 +514,50 @@ def discover_and_store():
 def next_schedule_slots(count):
     slots = []
     current = now()
-    candidate = []
-
-    # 15 possible slots per day.
-    for day_offset in range(0, 8):
-        day = current.date() + timedelta(days=day_offset)
-
-        for hour in range(8, 23):
-            dt = datetime(
-                day.year,
-                day.month,
-                day.day,
-                hour,
-                0,
-                tzinfo=TZ
-            )
-
-            if dt > current + timedelta(minutes=5):
-                candidate.append(dt)
+    windows = {
+        0: [(14, 16), (19, 21)],  # Monday
+        1: [(13, 19)],             # Tuesday
+        2: [(12, 14), (18, 21)],  # Wednesday
+        3: [(7, 9), (12, 14)],    # Thursday
+        4: [(17, 21)],             # Friday
+        5: [(17, 21)],             # Saturday
+        6: [(17, 21)],             # Sunday
+    }
 
     with connect() as c:
-        used = {
-            r["scheduled_at"]
-            for r in c.execute("""
-                SELECT scheduled_at
-                FROM posts
-                WHERE status IN (
-                    'scheduled',
-                    'pending_approval',
-                    'approved',
-                    'publishing',
-                    'published'
-                )
-            """)
-        }
+        rows = c.execute("""
+            SELECT scheduled_at, recommended_at
+            FROM posts
+            WHERE status IN (
+                'scheduled','pending_approval','approved','publishing','published'
+            )
+        """).fetchall()
 
-    for dt in candidate:
-        if dt.isoformat() not in used:
-            slots.append(dt)
+    used = set()
+    for row in rows:
+        for key in ("scheduled_at", "recommended_at"):
+            value = row[key] if key in row.keys() else None
+            if value:
+                used.add(str(value).strip())
 
-        if len(slots) >= count:
-            break
+    for day_offset in range(0, 21):
+        day = (current + timedelta(days=day_offset)).date()
+        for start_hour, end_hour in windows[day.weekday()]:
+            for hour in range(start_hour, end_hour):
+                for minute in (0, 30):
+                    dt = datetime(
+                        day.year, day.month, day.day,
+                        hour, minute, tzinfo=TZ
+                    )
+                    if dt <= current + timedelta(minutes=10):
+                        continue
+                    iso = dt.isoformat()
+                    if iso in used:
+                        continue
+                    slots.append(dt)
+                    used.add(iso)
+                    if len(slots) >= count:
+                        return slots
 
     return slots
 
@@ -329,111 +571,131 @@ def autopilot():
         log("autopilot", "Another process is already running.")
         return
 
+    run_date = now().date().isoformat()
+    run_token = None
     created = 0
     failed = 0
     attempts = 0
 
     try:
+        run_token = claim_daily_generation_run(run_date)
+        if not run_token:
+            log("autopilot_skipped", f"Daily generation for {run_date} is already complete or running.")
+            return
+
+        log(
+            "autopilot_started",
+            f"Daily draft run started for {run_date}; target={DAILY_TARGET}."
+        )
+
         try:
             discover_and_store()
         except Exception as exc:
             log("trend_discovery_error", str(exc))
 
-        today = now().date().isoformat()
-
-        # Count actual successful generations by creation date.
-        # Rejected or published posts still count as generated.
+        recent_after = (now() - timedelta(hours=48)).isoformat()
         with connect() as c:
             existing = c.execute(
                 """
                 SELECT COUNT(*) AS n
                 FROM posts
                 WHERE substr(created_at,1,10)=?
+                  AND caption IS NOT NULL
+                  AND TRIM(caption)!=''
+                  AND image_path IS NOT NULL
+                  AND TRIM(image_path)!=''
                 """,
-                (today,)
+                (run_date,)
             ).fetchone()["n"]
 
-            trends = c.execute("""
+            trends = [dict(row) for row in c.execute("""
                 SELECT *
                 FROM trends
+                WHERE discovered_at>=?
                 ORDER BY score DESC, discovered_at DESC
-                LIMIT 100
-            """).fetchall()
+                LIMIT 150
+            """, (recent_after,)).fetchall()]
+
+            existing_rows = c.execute(
+                "SELECT topic,caption,image_path FROM posts"
+            ).fetchall()
+
+        existing_topics = {
+            str(row["topic"] or "").strip().casefold()
+            for row in existing_rows
+            if str(row["topic"] or "").strip()
+        }
+        existing_images = {
+            str(row["image_path"] or "").strip()
+            for row in existing_rows
+            if str(row["image_path"] or "").strip()
+        }
 
         needed = max(0, DAILY_TARGET - existing)
 
         if needed == 0:
+            update_daily_generation_run(run_date, run_token, "complete", 0)
             log("autopilot", "Daily generation target already met.")
             return
 
-        if not trends:
-            raise RuntimeError("No trends available for generation.")
+        candidates = []
+        seen_topics = set(existing_topics)
+        for trend in trends:
+            topic = str(trend["topic"] or "").strip()
+            key = topic.casefold()
+            if not topic or key in seen_topics:
+                continue
+            seen_topics.add(key)
+            candidates.append(trend)
 
-        slots = next_schedule_slots(
-            MAX_GENERATION_ATTEMPTS + needed
-        )
+        evergreen_ideas = [
+            "Simple content planning tips for small businesses",
+            "A practical guide to building a consistent brand voice",
+            "How creators can turn audience questions into useful posts",
+            "Ways to make product photography feel more authentic",
+            "A beginner-friendly guide to Instagram content calendars",
+            "How to write useful captions without sounding salesy",
+            "Simple techniques for stronger visual storytelling",
+            "How small teams can plan a week of social content",
+            "Ideas for showcasing the people behind a small business",
+            "A checklist for creating accessible social media posts",
+            "How to repurpose one idea into several useful posts",
+            "Tips for choosing a clear visual style for a brand",
+            "Ways to invite meaningful audience conversation",
+            "A practical guide to behind-the-scenes content",
+            "How creators can organize ideas before content day",
+            "Simple ways to explain a product's everyday benefits",
+            "How to create educational posts from common questions",
+            "Tips for keeping social media content clear and readable",
+            "A guide to planning seasonal content responsibly",
+            "How to make a useful social media post more memorable",
+        ]
+        edition = now().strftime("%B %d, %Y")
+        for idea in evergreen_ideas:
+            topic = f"Creator idea: {idea} ({edition})"
+            key = topic.casefold()
+            if key not in seen_topics:
+                seen_topics.add(key)
+                candidates.append({
+                    "id": None,
+                    "topic": topic,
+                    "source": "Evergreen content idea",
+                    "url": "",
+                })
 
-        if not slots:
-            raise RuntimeError("No available future schedule slots.")
-
-        log(
-            "autopilot_started",
-            f"Target={DAILY_TARGET}, existing={existing}, needed={needed}"
-        )
-
-        trend_index = 0
-
-        while (
-            created < needed
-            and attempts < MAX_GENERATION_ATTEMPTS
-        ):
+        for trend in candidates:
+            if created >= needed or attempts >= MAX_GENERATION_ATTEMPTS:
+                break
             attempts += 1
+            update_daily_generation_run(run_date, run_token, "running", created)
 
             try:
-                trend = trends[trend_index % len(trends)]
-                trend_index += 1
-
-                topic = trend["topic"]
-
-                # Generate AI caption, hashtags and image prompt.
-                post = generate_post(
+                topic = str(trend["topic"]).strip()
+                draft = generate_draft_assets(
                     topic,
-                    trend["source"] or ""
+                    trend.get("source", ""),
+                    excluded_images=existing_images,
                 )
-
-                if not isinstance(post, dict):
-                    raise RuntimeError("Invalid AI post response.")
-
-                caption = str(post.get("caption", "")).strip()
-                hashtags = post.get("hashtags", [])
-                image_prompt = str(
-                    post.get("image_prompt", "")
-                ).strip()
-
-                if not caption or not image_prompt:
-                    raise RuntimeError("Incomplete generated content.")
-
-                if not isinstance(hashtags, list) or not hashtags:
-                    raise RuntimeError("Missing generated hashtags.")
-
-                # Unsplash direct URL first, image API fallback.
-                image_result = create_post_image(
-                    image_prompt,
-                    topic
-                )
-
-                if not image_result:
-                    raise RuntimeError("Image generation returned no image.")
-
-                image_result = str(image_result)
-
-                if image_result.startswith("http://"):
-                    raise RuntimeError("Image URL must use HTTPS.")
-
-                if created >= len(slots):
-                    raise RuntimeError("No available scheduling slots.")
-
-                scheduled_at = slots[created]
 
                 with connect() as c:
                     c.execute(
@@ -444,25 +706,47 @@ def autopilot():
                             caption,
                             hashtags,
                             image_path,
+                            source_url,
                             scheduled_at,
                             status,
-                            created_at
+                            created_at,
+                            recommended_at,
+                            generation_attempt
                         )
-                        VALUES(?,?,?,?,?,?,?,?)
+                        VALUES(?,?,?,?,?, ?,NULL,?,?,NULL,?)
                         """,
                         (
-                            trend["id"],
+                            trend.get("id"),
                             topic,
-                            caption,
-                            json.dumps(hashtags),
-                            image_result,
-                            scheduled_at.isoformat(),
+                            draft["caption"],
+                            json.dumps(draft["hashtags"]),
+                            draft["image_path"],
+                            trend.get("url"),
                             "pending_approval",
-                            now().isoformat()
+                            now().isoformat(),
+                            attempts
                         )
                     )
 
                 created += 1
+                existing_topics.add(topic.casefold())
+                existing_images.add(draft["image_path"])
+
+                if trend.get("id"):
+                    with connect() as c:
+                        c.execute(
+                            "UPDATE trends SET processed=1 WHERE id=?",
+                            (trend["id"],)
+                        )
+                        c.execute(
+                            """
+                            UPDATE trend_history SET processed=1
+                            WHERE topic=? AND processed=0
+                            """,
+                            (topic,)
+                        )
+
+                update_daily_generation_run(run_date, run_token, "running", created)
 
                 log(
                     "autopilot_post_created",
@@ -477,23 +761,35 @@ def autopilot():
                     f"Attempt {attempts}/{MAX_GENERATION_ATTEMPTS}: {exc}"
                 )
 
-                # Continue until target or retry limit.
-
+        complete = existing + created >= DAILY_TARGET
+        run_status = "complete" if complete else "incomplete"
+        update_daily_generation_run(
+            run_date,
+            run_token,
+            run_status,
+            created,
+            None if complete else f"Generated {existing + created} of {DAILY_TARGET} drafts.",
+        )
         log(
             "autopilot_completed",
             (
                 f"Created={created}, failed={failed}, "
-                f"attempts={attempts}, target={needed}"
+                f"attempts={attempts}, target={DAILY_TARGET}"
             )
         )
 
-        if created < needed:
+        if not complete:
             log(
                 "daily_target_incomplete",
-                f"Generated {created}/{needed}. Run autopilot again to retry."
+                f"Generated {existing + created}/{DAILY_TARGET} drafts. A later recovery run can retry."
             )
 
     except Exception as exc:
+        if run_token:
+            try:
+                update_daily_generation_run(run_date, run_token, "failed", created, exc)
+            except Exception as update_error:
+                log("daily_run_state_error", str(update_error))
         log("autopilot_error", str(exc))
 
     finally:
@@ -517,7 +813,8 @@ def publish_due():
             """
             SELECT *
             FROM posts
-            WHERE status='approved'
+            WHERE status IN ('approved','scheduled')
+              AND scheduled_at IS NOT NULL
             ORDER BY scheduled_at ASC
             """
         ).fetchall()
@@ -541,7 +838,7 @@ def publish_due():
                     """
                     UPDATE posts
                     SET status='publishing',error=NULL
-                    WHERE id=? AND status='approved'
+                    WHERE id=? AND status IN ('approved','scheduled')
                     """,
                     (row["id"],)
                 )
@@ -611,18 +908,14 @@ def post_json(row):
     except (ValueError, TypeError):
         d["hashtags"] = []
 
-    image_path = d.get("image_path")
+    image_path = str(d.get("image_path") or "").strip()
 
-    if image_path and str(image_path).startswith(
-        ("https://", "http://")
-    ):
+    if image_path.startswith(("https://", "http://")):
         d["image_url"] = image_path
-
+    elif image_path.startswith("/media/"):
+        d["image_url"] = image_path
     elif image_path:
-        d["image_url"] = (
-            f"/media/{Path(image_path).name}"
-        )
-
+        d["image_url"] = f"/media/{Path(image_path).name}"
     else:
         d["image_url"] = None
 
@@ -641,9 +934,20 @@ def startup():
         scheduler.add_job(
             autopilot,
             "cron",
-            hour=6,
-            minute=5,
+            hour=DAILY_GENERATION_HOUR,
+            minute=DAILY_GENERATION_MINUTE,
             id="daily_autopilot",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=3600
+        )
+
+        scheduler.add_job(
+            discover_and_store,
+            "interval",
+            minutes=10,
+            id="trend_discovery",
             replace_existing=True,
             max_instances=1,
             coalesce=True
@@ -661,17 +965,20 @@ def startup():
 
         scheduler.start()
 
-    with connect() as c:
-        count = c.execute(
-            """
-            SELECT COUNT(*) AS n
-            FROM posts
-            WHERE substr(created_at,1,10)=?
-            """,
-            (now().date().isoformat(),)
-        ).fetchone()["n"]
+    log(
+        "scheduler_started",
+        f"Daily draft generation configured for {DAILY_GENERATION_TIME} {TZ}; target={DAILY_TARGET}."
+    )
+    run_date = now().date().isoformat()
+    scheduled_time = now().replace(
+        hour=DAILY_GENERATION_HOUR,
+        minute=DAILY_GENERATION_MINUTE,
+        second=0,
+        microsecond=0,
+    )
+    count = count_daily_generated(run_date)
 
-    if count < DAILY_TARGET:
+    if now() >= scheduled_time and count < DAILY_TARGET:
         threading.Thread(
             target=autopilot,
             daemon=True
@@ -749,7 +1056,7 @@ def dashboard():
             SELECT *
             FROM posts
             WHERE status!='failed'
-            ORDER BY scheduled_at DESC
+            ORDER BY created_at DESC
             LIMIT 100
             """
         ).fetchall()
@@ -763,17 +1070,25 @@ def dashboard():
             """
         ).fetchall()
 
-        counts = {
+        status_counts = {
             r["status"]: r["n"]
             for r in c.execute(
                 """
                 SELECT status,COUNT(*) n
                 FROM posts
-                WHERE status!='failed'
                 GROUP BY status
                 """
             )
         }
+        counts = dict(status_counts)
+        counts["total"] = sum(status_counts.values())
+        counts["scheduled"] = (
+            status_counts.get("approved", 0)
+            + status_counts.get("scheduled", 0)
+        )
+        counts["approved"] = status_counts.get("approved", 0)
+        counts["published"] = status_counts.get("published", 0)
+        counts["rejected"] = status_counts.get("rejected", 0)
 
         activity = c.execute(
             """
@@ -789,9 +1104,29 @@ def dashboard():
             SELECT COUNT(*) AS n
             FROM posts
             WHERE substr(created_at,1,10)=?
+              AND caption IS NOT NULL
+              AND TRIM(caption)!=''
+              AND image_path IS NOT NULL
+              AND TRIM(image_path)!=''
             """,
             (now().date().isoformat(),)
         ).fetchone()["n"]
+
+        trend_refresh = c.execute(
+            "SELECT value FROM automation_state WHERE key='trend_last_refresh'"
+        ).fetchone()
+
+        trend_refresh_at = (
+            trend_refresh["value"] if trend_refresh else None
+        )
+        daily_run = c.execute(
+            """
+            SELECT status,started_at,completed_at,generated_count,error
+            FROM daily_generation_runs
+            WHERE run_date=?
+            """,
+            (now().date().isoformat(),),
+        ).fetchone()
 
     return {
         "posts": [post_json(r) for r in posts],
@@ -801,8 +1136,231 @@ def dashboard():
         "health": publishing_status(),
         "timezone": str(TZ),
         "daily_generated": daily_count,
-        "daily_target": DAILY_TARGET
+        "daily_target": DAILY_TARGET,
+        "daily_run": dict(daily_run) if daily_run else None,
+        "trend_last_refresh": trend_refresh_at,
+        "trend_discovery_status": (
+            "active" if trend_refresh_at else "starting"
+        )
     }
+
+
+@app.get("/api/calendar/posts")
+def calendar_posts(start: str, end: str):
+    try:
+        start_date = datetime.strptime(start, "%Y-%m-%d").date()
+        end_date = datetime.strptime(end, "%Y-%m-%d").date()
+    except ValueError:
+        raise HTTPException(422, "start and end must use YYYY-MM-DD format.")
+    if end_date < start_date:
+        raise HTTPException(422, "end must not be earlier than start.")
+    if (end_date - start_date).days > 70:
+        raise HTTPException(422, "Calendar range cannot exceed 71 days.")
+
+    with connect() as c:
+        rows = c.execute(
+            """
+            SELECT *
+            FROM posts
+            WHERE scheduled_at IS NOT NULL
+              AND status IN ('approved','scheduled')
+            ORDER BY scheduled_at ASC, id ASC
+            """
+        ).fetchall()
+
+    posts = []
+    for row in rows:
+        try:
+            scheduled = datetime.fromisoformat(row["scheduled_at"])
+            if scheduled.tzinfo is None:
+                scheduled = scheduled.replace(tzinfo=TZ)
+            else:
+                scheduled = scheduled.astimezone(TZ)
+        except (TypeError, ValueError):
+            log("calendar_invalid_schedule", f"Post #{row['id']} has invalid scheduled_at.")
+            continue
+        if start_date <= scheduled.date() <= end_date:
+            post = post_json(row)
+            post["scheduled_at"] = scheduled.isoformat()
+            posts.append(post)
+
+    return {"start": start, "end": end, "timezone": str(TZ), "posts": posts}
+
+
+def _graph_get(path: str, params: dict):
+    token = os.getenv("META_ACCESS_TOKEN", "")
+    if not token:
+        return None, "META_ACCESS_TOKEN is missing."
+    version = os.getenv("META_API_VERSION", "v26.0")
+    try:
+        response = requests.get(
+            f"https://graph.facebook.com/{version}/{path}",
+            params={**params, "access_token": token},
+            timeout=45,
+        )
+        data = response.json()
+        if not response.ok:
+            error = data.get("error", {})
+            message = error.get("message") or response.text[:1000]
+            code = error.get("code")
+            return None, f"Instagram Graph API error {code or response.status_code}: {message}"
+        return data, None
+    except requests.RequestException as exc:
+        return None, f"Instagram connection error: {exc}"
+
+
+def _instagram_media(media_id: str, post_row=None):
+    fields = "id,caption,media_type,media_url,thumbnail_url,permalink,timestamp,like_count,comments_count"
+    media, media_error = _graph_get(media_id, {"fields": fields})
+    if media_error:
+        media = {}
+
+    insights = {}
+    unavailable = []
+    data, error = _graph_get(
+        f"{media_id}/insights",
+        {"metric": "views,reach,shares,saved,total_interactions", "period": "lifetime"},
+    )
+    if error:
+        unavailable.append({"metric": "views,reach,shares,saved,total_interactions", "reason": error})
+    else:
+        returned_metrics = set()
+        for item in (data or {}).get("data", []):
+            metric = item.get("name")
+            returned_metrics.add(metric)
+            values = [point.get("value") for point in item.get("values", [])]
+            insights[metric] = values[-1] if values else None
+        for metric in ("views", "reach", "shares", "saved", "total_interactions"):
+            if metric not in returned_metrics:
+                unavailable.append({"metric": metric, "reason": "This metric was not returned by Instagram."})
+
+    if post_row is not None:
+        local = post_json(post_row)
+        image_url = media.get("media_url") or media.get("thumbnail_url") or local.get("image_url")
+        caption = media.get("caption") if media.get("caption") is not None else local.get("caption")
+        published_at = media.get("timestamp") or local.get("published_at")
+        topic = local.get("topic")
+        post_id = local.get("id")
+    else:
+        image_url = media.get("media_url") or media.get("thumbnail_url")
+        caption = media.get("caption")
+        published_at = media.get("timestamp")
+        topic = None
+        post_id = None
+
+    return {
+        "post_id": post_id,
+        "topic": topic,
+        "instagram_id": media_id,
+        "caption": caption,
+        "published_at": published_at,
+        "image_url": image_url,
+        "permalink": media.get("permalink"),
+        "likes": media.get("like_count"),
+        "comments": media.get("comments_count"),
+        "insights": insights,
+        "unavailable": unavailable,
+        "api_error": media_error,
+    }
+
+
+@app.get("/api/instagram/insights")
+def instagram_insights(days: int = 30):
+    token = os.getenv("META_ACCESS_TOKEN", "")
+    ig_user_id = os.getenv("IG_USER_ID", "")
+    if not token or not ig_user_id:
+        return {
+            "connected": False,
+            "reason": "Instagram access token or Instagram User ID is not configured.",
+            "missing": {
+                "access_token": not bool(token),
+                "instagram_user_id": not bool(ig_user_id),
+            },
+            "account": None,
+            "metrics": {},
+            "published_posts": [],
+            "refreshed_at": now().isoformat(),
+            "unavailable": [],
+        }
+
+    account, account_error = _graph_get(
+        ig_user_id,
+        {"fields": "id,username,name,profile_picture_url,followers_count,follows_count,media_count"},
+    )
+    if account_error:
+        account = None
+
+    end = datetime.now(TZ)
+    start = end - timedelta(days=max(1, min(days, 90)))
+    account_insights = {}
+    unavailable = []
+    for metric in ("views", "reach", "accounts_engaged", "total_followers", "profile_views", "impressions"):
+        data, error = _graph_get(
+            f"{ig_user_id}/insights",
+            {
+                "metric": metric,
+                "period": "day",
+                "since": int(start.timestamp()),
+                "until": int(end.timestamp()),
+            },
+        )
+        if error:
+            unavailable.append({"metric": metric, "reason": error})
+            continue
+        series = []
+        for item in (data or {}).get("data", []):
+            for point in item.get("values", []):
+                series.append({
+                    "date": point.get("end_time"),
+                    "value": point.get("value"),
+                })
+        account_insights[metric] = series
+
+    with connect() as c:
+        rows = c.execute(
+            """
+            SELECT *
+            FROM posts
+            WHERE status='published' AND instagram_id IS NOT NULL AND TRIM(instagram_id)!=''
+            ORDER BY published_at DESC, id DESC
+            LIMIT 30
+            """
+        ).fetchall()
+
+    published_posts = [
+        _instagram_media(str(row["instagram_id"]), row)
+        for row in rows
+    ]
+
+    return {
+        "connected": True,
+        "reason": account_error,
+        "account": account,
+        "metrics": account_insights,
+        "published_posts": published_posts,
+        "refreshed_at": now().isoformat(),
+        "unavailable": unavailable,
+        "requested_days": max(1, min(days, 90)),
+        "health": publishing_status(),
+    }
+
+
+@app.get("/api/instagram/posts/{post_id}")
+def instagram_post_insights(post_id: int):
+    with connect() as c:
+        row = c.execute(
+            """
+            SELECT *
+            FROM posts
+            WHERE id=? AND status='published' AND instagram_id IS NOT NULL
+            """,
+            (post_id,),
+        ).fetchone()
+
+    if not row:
+        raise HTTPException(404, "Published Instagram post not found.")
+
+    return _instagram_media(str(row["instagram_id"]), row)
 
 
 # --------------------------------------------------
@@ -822,61 +1380,60 @@ def generate_extra_post_worker():
                 ORDER BY score DESC, discovered_at DESC
                 LIMIT 100
             """).fetchall()
+            existing_rows = c.execute(
+                "SELECT topic,image_path FROM posts"
+            ).fetchall()
         if not trends:
             raise RuntimeError("No trends available.")
-        slots = next_schedule_slots(1)
-        if not slots:
-            raise RuntimeError("No available scheduling slot.")
+        existing_topics = {
+            str(row["topic"] or "").strip().casefold()
+            for row in existing_rows
+            if str(row["topic"] or "").strip()
+        }
+        existing_images = {
+            str(row["image_path"] or "").strip()
+            for row in existing_rows
+            if str(row["image_path"] or "").strip()
+        }
         last_error = None
         for attempt, trend in enumerate(
             trends[:MAX_GENERATION_ATTEMPTS], start=1
         ):
             try:
                 topic = trend["topic"]
-                post = generate_post(
+                if topic.strip().casefold() in existing_topics:
+                    continue
+                draft = generate_draft_assets(
                     topic,
-                    trend["source"] or ""
+                    trend["source"] or "",
+                    excluded_images=existing_images,
                 )
-                if not isinstance(post, dict):
-                    raise RuntimeError("Invalid AI post response.")
-                caption = str(post.get("caption", "")).strip()
-                hashtags = post.get("hashtags", [])
-                image_prompt = str(
-                    post.get("image_prompt", "")
-                ).strip()
-                if not caption or not image_prompt:
-                    raise RuntimeError("Incomplete generated content.")
-                if not isinstance(hashtags, list) or not hashtags:
-                    raise RuntimeError("Missing generated hashtags.")
-                image_result = create_post_image(
-                    image_prompt,
-                    topic
-                )
-                if not image_result:
-                    raise RuntimeError("Image generation failed.")
-                image_result = str(image_result)
-                if image_result.startswith("http://"):
-                    raise RuntimeError("Image URL must use HTTPS.")
                 with connect() as c:
                     c.execute(
                         """
                         INSERT INTO posts(
                             trend_id, topic, caption, hashtags,
-                            image_path, scheduled_at, status, created_at
+                            image_path, source_url, scheduled_at, status, created_at
                         )
-                        VALUES(?,?,?,?,?,?,?,?)
+                        VALUES(?,?,?,?,?,?,NULL,?,?)
                         """,
                         (
                             trend["id"],
                             topic,
-                            caption,
-                            json.dumps(hashtags),
-                            image_result,
-                            slots[0].isoformat(),
+                            draft["caption"],
+                            json.dumps(draft["hashtags"]),
+                            draft["image_path"],
+                            trend["url"],
                             "pending_approval",
                             now().isoformat()
                         )
                     )
+                if trend["id"]:
+                    with connect() as c:
+                        c.execute(
+                            "UPDATE trends SET processed=1 WHERE id=?",
+                            (trend["id"],)
+                        )
                 log("extra_post_created", topic)
                 return
             except Exception as exc:
@@ -913,6 +1470,115 @@ def refresh_trends():
 
     except Exception as exc:
         raise HTTPException(502, str(exc))
+
+
+@app.patch("/api/posts/{post_id}")
+def edit_post(post_id: int, payload: dict):
+    with connect() as c:
+        row = c.execute(
+            "SELECT status,scheduled_at FROM posts WHERE id=?",
+            (post_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Post not found.")
+        if row["status"] != "pending_approval" or row["scheduled_at"]:
+            raise HTTPException(409, "Only unscheduled pending drafts can be edited.")
+
+        updates = {}
+        if "topic" in payload:
+            topic = str(payload["topic"] or "").strip()
+            if not topic:
+                raise HTTPException(422, "Topic cannot be empty.")
+            updates["topic"] = topic
+        if "caption" in payload:
+            caption = str(payload["caption"] or "").strip()
+            if not caption:
+                raise HTTPException(422, "Caption cannot be empty.")
+            updates["caption"] = caption
+        if "hashtags" in payload:
+            hashtags = payload["hashtags"]
+            if not isinstance(hashtags, list):
+                raise HTTPException(422, "Hashtags must be a list.")
+            normalized = [str(tag).strip().lstrip("#") for tag in hashtags if str(tag).strip()]
+            updates["hashtags"] = json.dumps(normalized)
+        if not updates:
+            raise HTTPException(422, "Provide at least one post field to update.")
+
+        fields = ", ".join(f"{key}=?" for key in updates)
+        updated = c.execute(
+            f"""
+            UPDATE posts SET {fields}
+            WHERE id=? AND status='pending_approval' AND scheduled_at IS NULL
+            """,
+            (*updates.values(), post_id),
+        )
+        if updated.rowcount != 1:
+            raise HTTPException(409, "Draft status changed before the edit was saved.")
+
+    log("post_edited", f"Draft #{post_id} edited.")
+    return {"ok": True, "status": "pending_approval"}
+
+
+@app.post("/api/posts/{post_id}/regenerate")
+def regenerate_post(post_id: int):
+    with connect() as c:
+        row = c.execute(
+            """
+            SELECT p.*,t.source AS trend_source
+            FROM posts p
+            LEFT JOIN trends t ON t.id=p.trend_id
+            WHERE p.id=?
+            """,
+            (post_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Post not found.")
+        if row["status"] != "pending_approval" or row["scheduled_at"]:
+            raise HTTPException(409, "Only unscheduled pending drafts can be regenerated.")
+        existing_images = {
+            str(item["image_path"] or "").strip()
+            for item in c.execute(
+                "SELECT image_path FROM posts WHERE id!=?",
+                (post_id,),
+            ).fetchall()
+            if str(item["image_path"] or "").strip()
+        }
+
+    try:
+        draft = generate_draft_assets(
+            row["topic"],
+            row["trend_source"] or "Evergreen content idea",
+            excluded_images=existing_images,
+            exclude_post_id=post_id,
+        )
+        with connect() as c:
+            updated = c.execute(
+                """
+                UPDATE posts
+                SET caption=?,hashtags=?,image_path=?,error=NULL
+                WHERE id=? AND status='pending_approval' AND scheduled_at IS NULL
+                """,
+                (
+                    draft["caption"],
+                    json.dumps(draft["hashtags"]),
+                    draft["image_path"],
+                    post_id,
+                ),
+            )
+            if updated.rowcount != 1:
+                raise HTTPException(409, "Draft status changed before regeneration completed.")
+        log("post_regenerated", f"Draft #{post_id} regenerated.")
+        return {"ok": True, "status": "pending_approval"}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        with connect() as c:
+            c.execute(
+                "UPDATE posts SET error=? WHERE id=? AND status='pending_approval'",
+                (str(exc)[:1000], post_id),
+            )
+        log("post_regenerate_error", f"Draft #{post_id}: {exc}")
+        raise HTTPException(502, f"Could not regenerate this draft: {exc}")
 
 
 # --------------------------------------------------
@@ -956,10 +1622,7 @@ def approve_post(post_id: int):
         "ok": True,
         "status": "approved",
         "scheduled_at": row["scheduled_at"],
-        "message": (
-            "Approved. Instagram publishing will happen "
-            "at the scheduled time."
-        )
+        "message": "Draft approved. Scheduling or Post Now still requires your explicit action."
     }
 
 
@@ -974,7 +1637,7 @@ def reject_post(post_id: int):
             """
             UPDATE posts
             SET status='rejected',error=NULL
-            WHERE id=? AND status='pending_approval'
+            WHERE id=? AND status IN ('pending_approval','approved','scheduled')
             """,
             (post_id,)
         )
@@ -1002,15 +1665,70 @@ def reject_post(post_id: int):
 
 
 # --------------------------------------------------
-# MANUAL RESCHEDULING DISABLED
+# EXPLICIT POST SCHEDULING
 # --------------------------------------------------
 
 @app.post("/api/posts/{post_id}/reschedule")
 def reschedule(post_id: int, payload: dict):
-    raise HTTPException(
-        405,
-        "Manual scheduling is disabled by design."
-    )
+    scheduled_at = str(payload.get("scheduled_at") or "").strip()
+    if not scheduled_at:
+        raise HTTPException(422, "scheduled_at is required.")
+
+    try:
+        selected = datetime.fromisoformat(scheduled_at)
+    except ValueError:
+        raise HTTPException(422, "Invalid scheduled_at date/time.")
+
+    if selected.tzinfo is None:
+        selected = selected.replace(tzinfo=TZ)
+    else:
+        selected = selected.astimezone(TZ)
+
+    if selected <= now() + timedelta(minutes=5):
+        raise HTTPException(422, "Scheduled time must be in the future.")
+
+    with connect() as c:
+        row = c.execute(
+            "SELECT id,status FROM posts WHERE id=?",
+            (post_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Post not found.")
+        if row["status"] not in ("approved", "scheduled"):
+            raise HTTPException(
+                409,
+                "Approve this post before scheduling it.",
+            )
+
+        overlap = c.execute(
+            """
+            SELECT id FROM posts
+            WHERE id!=? AND status IN ('approved','scheduled','publishing')
+              AND scheduled_at=? 
+            LIMIT 1
+            """,
+            (post_id, selected.isoformat()),
+        ).fetchone()
+        if overlap:
+            raise HTTPException(409, "This posting time is already in use.")
+
+        c.execute(
+            """
+            UPDATE posts
+            SET scheduled_at=?, recommended_at=?,
+                status='scheduled', error=NULL
+            WHERE id=? AND status IN ('approved','scheduled')
+            """,
+            (selected.isoformat(), selected.isoformat(), post_id),
+        )
+
+    log("post_scheduled", f"Post #{post_id} scheduled for {selected.isoformat()}")
+    return {
+        "ok": True,
+        "status": "scheduled",
+        "scheduled_at": selected.isoformat(),
+        "message": "Post scheduled. It will publish only at the confirmed time.",
+    }
 
 
 # --------------------------------------------------
@@ -1028,13 +1746,10 @@ def publish_now_immediately(post_id: int):
         if not row:
             raise HTTPException(404, "Post not found.")
 
-        if row["status"] not in (
-            "pending_approval",
-            "approved"
-        ):
+        if row["status"] not in ("approved", "scheduled"):
             raise HTTPException(
                 409,
-                f"Post cannot be published from status: {row['status']}"
+                "Human approval is required before publishing this post."
             )
 
         updated = c.execute(
@@ -1042,7 +1757,7 @@ def publish_now_immediately(post_id: int):
             UPDATE posts
             SET status='publishing',error=NULL
             WHERE id=?
-            AND status IN ('pending_approval','approved')
+            AND status IN ('approved','scheduled')
             """,
             (post_id,)
         )

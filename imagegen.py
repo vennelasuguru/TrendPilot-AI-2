@@ -19,10 +19,11 @@ def search_terms(topic):
         " ".join(words[:3]),
         "India trending news photography",
     ]))
-def unsplash_search(topic):
+def unsplash_search(topic, excluded_images=None):
     key = os.getenv("UNSPLASH_ACCESS_KEY")
     if not key:
         raise RuntimeError("UNSPLASH_ACCESS_KEY is missing.")
+    excluded_images = excluded_images or set()
     headers = {"Authorization": f"Client-ID {key}"}
     last_error = None
     for query in search_terms(topic):
@@ -49,7 +50,11 @@ def unsplash_search(topic):
                 photos = response.json().get("results", [])
                 for photo in photos:
                     image_url = photo.get("urls", {}).get("regular")
-                    if image_url and image_url.startswith("https://"):
+                    if (
+                        image_url
+                        and image_url.startswith("https://")
+                        and image_url not in excluded_images
+                    ):
                         print(f"Unsplash image found: {query}")
                         return image_url
                 break
@@ -119,9 +124,9 @@ def openai_image_fallback(prompt, topic):
     output_path.write_bytes(base64.b64decode(image_data))
     print(f"OpenAI image generated: {output_path}")
     return str(output_path)
-def create_post_image(prompt, topic):
+def create_post_image(prompt, topic, excluded_images=None):
     try:
-        image_url = unsplash_search(topic)
+        image_url = unsplash_search(topic, excluded_images)
         if image_url:
             return image_url
     except Exception as exc:

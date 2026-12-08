@@ -26,10 +26,14 @@ Source: {source}
 Return JSON only with keys:
 caption, hashtags (array of 8-12 strings without #), image_prompt.
 Rules:
-- Concise, engaging caption.
+- Write the caption in natural, professional English.
+- Make the caption specific to the topic, with a useful call to action when appropriate.
+- Use a concise but substantive caption.
+- Do not repeat the topic as a generic caption.
 - Factual and not misleading.
 - No invented statistics.
 - Useful, brand-safe tone.
+- Return relevant hashtags only; do not repeat or pad them with unrelated tags.
 - Image prompt must describe ONE original photorealistic
   editorial social-media image.
 - No collage, grid, slides, text or logos.

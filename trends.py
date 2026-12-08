@@ -65,6 +65,12 @@ def discover_trends():
                     "source": source,
                     "url": entry.get("link", ""),
                     "score": min(98, 75 + len(items) % 20),
+                    "category": "Google Trends" if source == "Google Trends India" else "News",
+                    "hashtags": [
+                        re.sub(r"[^A-Za-z0-9]", "", word)
+                        for word in title.split()[:6]
+                        if re.sub(r"[^A-Za-z0-9]", "", word)
+                    ],
                 })
             print(f"{source}: {len(parsed.entries)} entries checked")
         except Exception as exc:
@@ -98,6 +104,12 @@ def discover_trends():
                     95,
                     50 + int(data.get("score", 0)) // 10,
                 ),
+                "category": "Instagram Marketing",
+                "hashtags": [
+                    re.sub(r"[^A-Za-z0-9]", "", word)
+                    for word in title.split()[:6]
+                    if re.sub(r"[^A-Za-z0-9]", "", word)
+                ],
             })
     except Exception as exc:
         print(f"Reddit source error: {exc}")

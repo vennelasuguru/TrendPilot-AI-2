@@ -1,40 +1,48 @@
 # TrendPilot AI 2.0
 
-A fresh local social-content automation app with live trend discovery, AI copy + single-image generation, automatic scheduling, and Instagram publishing.
+TrendPilot AI discovers current topics, generates Instagram post drafts with captions, hashtags, and images, and lets you review, edit, regenerate, reject, schedule, or explicitly publish those drafts.
 
-## Fixed product rules
-- Discovers live topics from Google Trends India, Google News and Reddit social-marketing discussions.
-- Generates at least 10 single-image posts per day.
-- Exactly one image per post; no carousel/slides.
-- Automatically assigns future slots in Asia/Kolkata time.
-- Publishes automatically to Instagram only when credentials, permissions and public image hosting are configured.
-- No per-post approval step. The dashboard's "Publish now" is an optional manual override, not a required step.
-- Uses port 8502.
+## Daily draft generation
 
-## Setup (Windows)
-1. Run `setup.bat`.
-2. Edit the included `.env` file and add your AI and Instagram credentials. This package already includes a blank `.env`; replace its values, not the project code.
-3. For existing local credentials, run `powershell -ExecutionPolicy Bypass -File .\\migrate_credentials.ps1` from this folder. It copies the old `.env` without displaying its contents.
-4. Start with `run.bat`; open http://127.0.0.1:8502.
+- The FastAPI service runs a daily background job at `08:00` in `Asia/Kolkata` by default.
+- Keep the service running for the scheduled job to execute. If it restarts after the configured time, startup performs a catch-up run when that day's target has not been reached.
+- A database run record prevents the same daily run from starting twice across service instances and supports recovery from stale runs.
+- The generator uses the configured trend feeds and existing AI/image integrations. Failed topics are logged and do not prevent remaining topics from being processed.
+- New content is saved as `pending_approval` drafts with no scheduled date. The Calendar shows only posts that have actually been scheduled.
+- Drafts are never automatically published. `Post Now` is an explicit action. Scheduled publishing applies only to posts you explicitly scheduled; keep `AUTO_PUBLISH=false` to require manual publishing for every post.
 
-## Required environment
-- `AI_API_KEY`, `AI_BASE_URL`, `AI_MODEL`: text generation.
-- `IMAGE_API_KEY`, `IMAGE_BASE_URL`, `IMAGE_MODEL`: image generation.
-- `META_ACCESS_TOKEN`, `IG_USER_ID`: Instagram publishing.
-- `PUBLIC_BASE_URL`: public HTTPS URL through which Meta can fetch generated images (required for Instagram).
-- `AUTO_PUBLISH=true` and `PUBLISH_TARGETS=instagram`.
+## Configuration
 
-The image generation endpoint must support the OpenAI Images API request format and return `b64_json`. The text endpoint must support OpenAI-compatible chat completions with JSON response format.
+Copy `.env.example` to `.env` if needed and provide the relevant credentials. The example uses safe defaults.
 
-## Meta permissions
-Instagram publishing requires an eligible Instagram professional account, correct Meta app products/permissions, and a long-lived token with the required publishing scopes. The app cannot bypass Meta review, account eligibility, token expiry, rate limits, or platform restrictions.
+- `DAILY_GENERATION_TIME=08:00`: daily run time in 24-hour `HH:MM` format.
+- `DAILY_POST_TARGET=15`: target number of drafts per day (the app enforces a minimum of 15).
+- `TIMEZONE=Asia/Kolkata`: timezone for the daily scheduler and post scheduling.
+- `AI_API_KEY`, `AI_BASE_URL`, `AI_MODEL`: OpenAI-compatible text generation.
+- `IMAGE_API_KEY`, `IMAGE_BASE_URL`, `IMAGE_MODEL`: OpenAI-compatible image generation fallback.
+- `UNSPLASH_ACCESS_KEY`: optional Unsplash image source.
+- `PIXABAY_API_KEY` / `PEXELS_API_KEY`: optional existing stock image providers.
+- `META_ACCESS_TOKEN`, `IG_USER_ID`, `META_API_VERSION`: Instagram publishing credentials.
+- `PUBLIC_BASE_URL`: public HTTPS image URL for Instagram publishing.
+- `AUTO_PUBLISH=false`: default. If enabled, only posts that have been explicitly scheduled can be automatically published at their confirmed time; pending drafts are never eligible.
+- `PORT=8502`: local web server port.
 
-## Safety and credentials
-- Secrets stay in `.env`, excluded from the project archive's gitignore.
-- Do not paste tokens into chat.
-- If a token was previously exposed, revoke it in Meta and issue a replacement before enabling automatic publishing.
-- Confirm the connected Instagram professional account before turning on `AUTO_PUBLISH`.
-- Only Instagram is supported as a publishing destination in this release.
+Never commit or share `.env` credentials. Do not put API keys in the UI or logs.
 
-## Notes
-This is a fresh implementation, not a patch to the old app. It intentionally has no manual date/time scheduler. The daily engine creates the content calendar automatically. It logs generation and publishing failures in the dashboard activity feed.
+## Run on Windows
+
+1. Run `setup.bat` once to create the virtual environment and install dependencies.
+2. Configure `.env`.
+3. Run `run.bat` and open `http://127.0.0.1:8502`.
+
+The background scheduler runs inside this service. A closed application tab does not stop it, but a stopped service does.
+
+## Verify the daily draft workflow
+
+1. In `.env`, set `DAILY_GENERATION_TIME` to a convenient upcoming time and confirm `TIMEZONE=Asia/Kolkata`.
+2. Keep the service running through that time. The dashboard activity feed and daily-run status show the outcome; generated drafts appear on the Posts page.
+3. Select a draft and test Edit, Regenerate, Approve, Schedule, Reject, or Post Now. Post Now asks for confirmation before contacting Instagram.
+4. Confirm new drafts have no scheduled time and do not appear in the Calendar until scheduled.
+5. To test restart recovery, stop and restart the service after the configured time, before the daily target has been met.
+
+Publishing requires an eligible Instagram professional account and valid Meta permissions. Keep `AUTO_PUBLISH=false` unless you intend explicitly scheduled posts to publish automatically.
