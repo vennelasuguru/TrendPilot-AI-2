@@ -610,7 +610,7 @@ function renderPosts() {
   $("app-content").innerHTML = `${pageHeader("Posts","Manage generated and published Instagram posts")}<section class="posts-page-toolbar"><div>${["all","pending_approval","approved","published","rejected"].map(s=>`<button class="${state.postsFilter===s?"active":""}" onclick="setPostsFilter('${s}')">${s==="all"?"All":s.replaceAll("_"," ")}</button>`).join("")}</div><input type="search" placeholder="Search posts..." oninput="state.search=this.value.toLowerCase();renderPosts()"></section><section class="posts-management-grid">${filtered.length?filtered.map(p=>{
     let actions = "";
     const busy = state.postsBusy.has(p.id);
-    if (p.status==="pending_approval") actions=`<button class="approve-action" onclick="approveDraft(${p.id})">Approve &amp; Schedule</button><button class="edit-action" onclick="editDraft(${p.id})">Edit</button><button class="reject-action" onclick="rejectPost(${p.id})">Reject</button>`;
+    if (p.status==="pending_approval") actions=`<button class="approve-action" onclick="approveDraft(${p.id})">Approve &amp; Schedule</button><button class="reject-action" onclick="rejectPost(${p.id})">Reject</button>`;
     else if (p.status==="scheduled" || p.status==="approved") actions=`<button class="publish-action" ${busy?"disabled":""} onclick="publishLocalPost(${p.id})">Post Now</button><button class="reject-action" ${busy?"disabled":""} onclick="rejectPost(${p.id})">Reject</button>`;
     const image = p.image_url
       ? `<img src="${esc(p.image_url)}" alt="${esc(p.topic||"Instagram post")}" loading="lazy" decoding="async" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><div class="image-fallback" hidden>Image unavailable</div>`
@@ -645,32 +645,6 @@ async function approveDraft(postId) {
     const post = (state.dashboard?.posts || []).find(item => item.id === postId);
     if (post) post.error = error.message;
     renderPosts();
-    alert(error.message);
-  }
-}
-
-async function editDraft(postId) {
-  const post = (state.dashboard?.posts || []).find(item => item.id === postId);
-  if (!post) return;
-  const topic = prompt("Edit topic:", post.topic || "");
-  if (topic === null) return;
-  const caption = prompt("Edit caption:", post.caption || "");
-  if (caption === null) return;
-  const currentTags = Array.isArray(post.hashtags) ? post.hashtags.join(", ") : "";
-  const tags = prompt("Edit hashtags (comma separated):", currentTags);
-  if (tags === null) return;
-  try {
-    await api(`/api/posts/${postId}`, {
-      method:"PATCH",
-      body:JSON.stringify({
-        topic:topic.trim(),
-        caption:caption.trim(),
-        hashtags:tags.split(",").map(tag=>tag.trim().replace(/^#+/,"")).filter(Boolean)
-      })
-    });
-    state.dashboard = await api("/api/dashboard");
-    renderPosts();
-  } catch (error) {
     alert(error.message);
   }
 }
