@@ -9,7 +9,32 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/static/style.css?v=calendar-post-fixes-20261208">
 </head>
-<body>
+<body class="auth-pending">
+  <section id="auth-loading" class="auth-loading" role="status">
+    <span class="auth-spinner" aria-hidden="true"></span>
+    <b>Checking your secure session…</b>
+  </section>
+  <section id="auth-screen" class="auth-screen" aria-labelledby="login-title" hidden>
+    <div class="auth-visual" aria-hidden="true">
+      
+    </div>
+    <div class="auth-card">
+      <a class="auth-brand" href="/" aria-label="TrendPilot AI">
+        <span class="brand-icon">➤</span>
+        <span><b>TrendPilot AI</b><small>Smart Social Media Growth</small></span>
+      </a>
+      <div class="auth-mark" aria-hidden="true">◎</div>
+      <p class="auth-eyebrow">YOUR CONTENT, IN ONE PLACE</p>
+      <h1 id="login-title">Welcome to TrendPilot</h1>
+      <p class="auth-copy">Connect your professional Instagram account to manage your content, schedule, and insights securely.</p>
+      <button id="instagram-login-button" class="instagram-login" type="button">
+        <span aria-hidden="true">◎</span> Continue with Instagram
+      </button>
+      <p id="auth-error" class="auth-error" role="alert" hidden></p>
+      <p class="auth-privacy">You’ll authorize securely through Meta. TrendPilot never asks for your Instagram password.</p>
+      <small class="auth-terms">Your account connection is private and can be revoked at any time.</small>
+    </div>
+  </section>
   <aside class="sidebar">
     <a class="brand" href="#dashboard" aria-label="TrendPilot AI Dashboard">
       <span class="brand-icon">➤</span>
@@ -25,7 +50,10 @@
     </nav>
     <div class="sidebar-foot">
       <div class="upgrade"><b>Upgrade to Pro</b><p>Unlock advanced features &amp; more insights</p><button type="button">Go Pro &rarr;</button></div>
-      <div class="profile"><div class="avatar">VS</div><div><b>Vennela Sagar</b><small>Free Plan</small></div><span>⌄</span></div>
+      <div class="profile">
+        <div class="avatar" id="profile-avatar">IG</div>
+        <div><b id="instagram-username">Instagram account</b><small id="instagram-account-status">Connected</small></div>
+      </div>
     </div>
   </aside>
 
@@ -34,11 +62,12 @@
       <label class="search"><span>⌕</span><input id="global-search" placeholder="Search posts, topics..." oninput="searchEverything(this.value)"></label>
       <div class="top-actions">
         <span class="connection"><i></i><b id="connection-label">Checking Instagram</b></span>
-        <button class="icon-action" title="Notifications" type="button">♧<i>2</i></button>
+        <button style="background-color: red; color: white;" id="logout-button" class="logout-button" type="button">Log out</button>
+        
       </div>
     </header>
     <div id="app-content"></div>
   </main>
-  <script src="/static/app.js?v=calendar-post-fixes-20261208"></script>
+  <script src="/static/app.js?v=multi-user-auth-20261208"></script>
 </body>
 </html>

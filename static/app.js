@@ -2,17 +2,113 @@ const state = {
   dashboard: null, insights: null, insightsDays: 30, route: "dashboard",
   postsFilter: "all", search: "", calendarMonth: null, selectedDate: null,
   calendarView: "month", calendarPosts: [], calendarTimeZone: "Asia/Kolkata", calendarLoading: false,
-  calendarError: "", calendarRequest: 0, calendarBusy: new Set(), postsBusy: new Set()
+  calendarError: "", calendarRequest: 0, calendarBusy: new Set(), postsBusy: new Set(),
+  authenticated: false, csrfToken: "", account: null
 };
 const $ = (id) => document.getElementById(id);
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
 
 async function api(url, options = {}) {
-  const response = await fetch(url, { headers: {"Content-Type":"application/json"}, ...options });
+  const method = String(options.method || "GET").toUpperCase();
+  const headers = {"Content-Type":"application/json", ...(options.headers || {})};
+  if (!["GET","HEAD","OPTIONS"].includes(method) && state.csrfToken) {
+    headers["X-CSRF-Token"] = state.csrfToken;
+  }
+  const response = await fetch(url, { ...options, method, headers, credentials:"same-origin" });
   let data = {};
   try { data = await response.json(); } catch {}
+  if (response.status === 401 && !url.startsWith("/api/auth/me")) {
+    showLogin("Your session has ended. Please sign in again.");
+  }
   if (!response.ok) throw new Error(data.detail || "Request failed");
   return data;
+}
+
+function showLogin(message = "") {
+  state.authenticated = false;
+  state.csrfToken = "";
+  state.account = null;
+  state.dashboard = null;
+  state.insights = null;
+  state.calendarPosts = [];
+  $("app-content").replaceChildren();
+  document.body.classList.remove("auth-pending", "authenticated");
+  document.body.classList.add("auth-anonymous");
+  $("auth-loading").hidden = true;
+  const screen = $("auth-screen");
+  const error = $("auth-error");
+  if (screen) screen.hidden = false;
+  if (error) {
+    error.textContent = message;
+    error.hidden = !message;
+  }
+}
+
+function showApp(account, csrfToken) {
+  state.authenticated = true;
+  state.csrfToken = csrfToken;
+  state.account = account;
+  document.body.classList.remove("auth-pending", "auth-anonymous");
+  document.body.classList.add("authenticated");
+  $("auth-loading").hidden = true;
+  $("auth-screen").hidden = true;
+  $("instagram-username").textContent = account.username ? `@${account.username}` : "Instagram account";
+  $("instagram-account-status").textContent = "Connected account";
+  const avatar = $("profile-avatar");
+  avatar.textContent = "IG";
+  const pictureUrl = String(account.profile_picture_url || "");
+  if (pictureUrl.startsWith("https://")) {
+    const image = document.createElement("img");
+    image.className = "avatar-photo";
+    image.alt = `${account.username || "Instagram"} profile`;
+    image.referrerPolicy = "no-referrer";
+    image.src = pictureUrl;
+    avatar.replaceChildren(image);
+  }
+}
+
+async function initializeAuth() {
+  const returnedError = new URLSearchParams(location.search).get("auth_error");
+  if (returnedError) {
+    showLogin(returnedError);
+    return false;
+  }
+  try {
+    const response = await fetch("/api/auth/me", {
+      headers: {"Accept":"application/json"},
+      credentials: "same-origin"
+    });
+    if (!response.ok) {
+      showLogin();
+      return false;
+    }
+    const auth = await response.json();
+    if (!auth.authenticated) {
+      showLogin(auth.reason || "");
+      return false;
+    }
+    if (!auth.account || !auth.csrf_token) {
+      showLogin("Could not verify your Instagram session. Please sign in again.");
+      return false;
+    }
+    showApp(auth.account, auth.csrf_token);
+    return true;
+  } catch {
+    showLogin("Could not verify your session. Check your connection and retry.");
+    return false;
+  }
+}
+
+async function logout() {
+  try {
+    await api("/api/auth/logout", {method:"POST"});
+    state.dashboard = null;
+    state.insights = null;
+    state.calendarPosts = [];
+    showLogin("You have been logged out.");
+  } catch (error) {
+    if (state.authenticated) showToast(error.message);
+  }
 }
 
 function number(value) {
@@ -176,18 +272,25 @@ function setConnection(data) {
 }
 
 async function loadInsights() {
+  if (!state.authenticated) return;
   try {
-    state.insights = await api(`/api/instagram/insights?days=${state.insightsDays}`);
+    const insights = await api(`/api/instagram/insights?days=${state.insightsDays}`);
+    if (!state.authenticated) return;
+    state.insights = insights;
     setConnection(state.insights);
   } catch (error) {
+    if (!state.authenticated) return;
     state.insights = {connected:false, reason:error.message, account:null, metrics:{}, published_posts:[], unavailable:[{metric:"account",reason:error.message}]};
     setConnection(state.insights);
   }
 }
 
 async function loadDashboard() {
+  if (!state.authenticated) return;
   const previous = state.dashboard;
-  state.dashboard = await api("/api/dashboard");
+  const dashboard = await api("/api/dashboard");
+  if (!state.authenticated) return;
+  state.dashboard = dashboard;
   if (previous) {
     const knownIds = new Set(previous.posts.map(post => post.id));
     const newDrafts = state.dashboard.posts.filter(
@@ -199,6 +302,7 @@ async function loadDashboard() {
     showToast(`${state.dashboard.daily_run.generated_count} daily drafts are ready for review.`);
   }
   await loadInsights();
+  if (!state.authenticated) return;
   if (state.route === "dashboard") renderDashboard();
   if (state.route === "posts") renderPosts();
   if (state.route === "calendar") loadCalendarPosts();
@@ -322,7 +426,7 @@ function renderInsights() {
   $("app-content").innerHTML = `
     ${pageHeader("Instagram Insights", data.connected ? `Last refreshed ${dateLabel(data.refreshed_at)} · ${timeLabel(data.refreshed_at)}` : "Instagram connection unavailable",
       `<div class="insight-controls"><select onchange="changeInsightsDays(this.value)"><option value="7" ${state.insightsDays===7?"selected":""}>Last 7 Days</option><option value="30" ${state.insightsDays===30?"selected":""}>Last 30 Days</option><option value="90" ${state.insightsDays===90?"selected":""}>Last 90 Days</option></select><button class="secondary" onclick="refreshInsights()">↻ Refresh Insights</button></div>`)}
-    ${data.connected ? "" : `<div class="api-warning"><b>Instagram metrics unavailable</b><p>${esc(data.reason || "Configure META_ACCESS_TOKEN and IG_USER_ID.")}</p></div>`}
+    ${data.connected ? "" : `<div class="api-warning"><b>Instagram metrics unavailable</b><p>${esc(data.reason || "Reconnect Instagram and verify that the account has granted the required insights permissions.")}</p></div>`}
     ${unavailableReasons ? `<details class="permission-details"><summary>Permission or API availability details</summary><ul>${unavailableReasons}</ul></details>` : ""}
     <section class="insights-cards">
       ${insightCard("◉","Total Views",sumInsight(posts,"views"),metrics.views)}
@@ -426,6 +530,7 @@ function calendarRange() {
 }
 
 async function loadCalendarPosts() {
+  if (!state.authenticated) return;
   const request = ++state.calendarRequest;
   const [start, end] = calendarRange();
   state.calendarLoading = true;
@@ -433,17 +538,17 @@ async function loadCalendarPosts() {
   renderCalendar();
   try {
     const result = await api(`/api/calendar/posts?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`);
-    if (request !== state.calendarRequest) return;
+    if (request !== state.calendarRequest || !state.authenticated) return;
     state.calendarTimeZone = result.timezone || "Asia/Kolkata";
     state.calendarPosts = result.posts || [];
   } catch (error) {
-    if (request !== state.calendarRequest) return;
+    if (request !== state.calendarRequest || !state.authenticated) return;
     state.calendarError = `Failed to load posts. ${error.message || ""}`.trim();
     state.calendarPosts = [];
   } finally {
     if (request === state.calendarRequest) {
       state.calendarLoading = false;
-      if (state.route === "calendar") renderCalendar();
+      if (state.authenticated && state.route === "calendar") renderCalendar();
     }
   }
 }
@@ -803,6 +908,7 @@ function navigate(route) {
 }
 
 async function renderRoute() {
+  if (!state.authenticated) return;
   state.route = location.hash.replace("#","") || "dashboard";
   if (!["dashboard","calendar","trends","analytics","insights","posts"].includes(state.route)) state.route = "dashboard";
   document.body.classList.toggle("calendar-route", state.route === "calendar");
@@ -825,12 +931,22 @@ async function renderRoute() {
 
 window.addEventListener("hashchange", renderRoute);
 window.addEventListener("load", async () => {
+  $("instagram-login-button").addEventListener("click", () => {
+    window.location.assign("/auth/instagram");
+  });
+  $("logout-button").addEventListener("click", logout);
+  if (!await initializeAuth()) return;
   if (!location.hash) location.hash = "#dashboard";
-  try { await loadDashboard(); } catch (error) { console.error(error); }
+  try {
+    await loadDashboard();
+  } catch (error) {
+    if (state.authenticated) console.error(error);
+  }
   await renderRoute();
 });
 
 setInterval(async () => {
+  if (!state.authenticated) return;
   try {
     await loadDashboard();
     if (state.route === "trends") renderTrends();

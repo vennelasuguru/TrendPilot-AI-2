@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import json
+import logging
 import time
 import sqlite3
 import threading
@@ -11,10 +12,11 @@ import requests
 import hmac
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, FileResponse
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -23,6 +25,7 @@ from post_utils import (
     hashtags_in_caption,
     normalize_hashtags,
 )
+import authentication
 
 load_dotenv()
 
@@ -64,6 +67,7 @@ from publisher import publish_post, publishing_status
 # --------------------------------------------------
 
 app = FastAPI(title="TrendPilot AI 2.0")
+logger = logging.getLogger(__name__)
 scheduler = BackgroundScheduler(timezone=TZ)
 
 _thread_lock = threading.Lock()
@@ -234,6 +238,42 @@ def init_db():
                 error TEXT
             )
         """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS users(
+                id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS instagram_accounts(
+                user_id TEXT PRIMARY KEY,
+                ig_user_id TEXT NOT NULL UNIQUE,
+                username TEXT NOT NULL,
+                profile_picture_url TEXT,
+                followers_count INTEGER,
+                media_count INTEGER,
+                access_token_ciphertext TEXT NOT NULL,
+                token_expires_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS auth_sessions(
+                session_hash TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                csrf_token TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS oauth_states(
+                state_hash TEXT PRIMARY KEY,
+                browser_nonce_hash TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            )
+        """)
 
         def ensure_column(table, column, definition):
             if USE_POSTGRES:
@@ -250,17 +290,462 @@ def init_db():
         ensure_column("posts", "recommended_at", "TEXT")
         ensure_column("posts", "generation_attempt", "INTEGER DEFAULT 0")
         ensure_column("posts", "source_url", "TEXT")
+        ensure_column("posts", "owner_user_id", "TEXT")
+        ensure_column("activity", "owner_user_id", "TEXT")
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_posts_owner_schedule ON posts(owner_user_id,status,scheduled_at)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_activity_owner_created ON activity(owner_user_id,created_at)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_auth_sessions_expiry ON auth_sessions(expires_at)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_oauth_states_expiry ON oauth_states(expires_at)"
+        )
 
 
-def log(event, detail=""):
+def require_user(request: Request):
+    raw_session = request.cookies.get(authentication.SESSION_COOKIE)
+    with connect() as c:
+        user = authentication.find_session(c, raw_session)
+    if not user:
+        raise HTTPException(401, "Please sign in with Instagram.")
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        csrf = request.headers.get("X-CSRF-Token", "")
+        if not csrf or not hmac.compare_digest(csrf, user["csrf_token"]):
+            raise HTTPException(403, "Invalid CSRF token.")
+    return user
+
+
+def owner_id(user):
+    if not isinstance(user, dict) or not user.get("user_id"):
+        raise HTTPException(401, "Please sign in with Instagram.")
+    return str(user["user_id"])
+
+
+def account_for_owner(user_id, *, with_token=False):
+    with connect() as c:
+        account = c.execute(
+            "SELECT * FROM instagram_accounts WHERE user_id=?",
+            (user_id,),
+        ).fetchone()
+    if not account:
+        raise HTTPException(401, "Instagram account is no longer connected.")
+    result = dict(account)
+    if with_token:
+        expires_at = result.get("token_expires_at")
+        if expires_at and expires_at <= authentication.utc_iso():
+            raise HTTPException(
+                401,
+                "Instagram authorization expired. Continue with Instagram to reconnect.",
+            )
+        try:
+            result["access_token"] = authentication.decrypt_token(
+                result.pop("access_token_ciphertext")
+            )
+        except RuntimeError as exc:
+            raise HTTPException(503, str(exc)) from exc
+    else:
+        result.pop("access_token_ciphertext", None)
+    return result
+
+
+def _oauth_error_redirect(message):
+    from urllib.parse import quote
+
+    return RedirectResponse("/?auth_error=" + quote(str(message)[:240]), status_code=303)
+
+
+def clear_oauth_nonce_cookie(response, request):
+    options = authentication.oauth_nonce_cookie_options(request)
+    response.delete_cookie(
+        key=options["key"],
+        path=options["path"],
+        httponly=options["httponly"],
+        secure=options["secure"],
+        samesite=options["samesite"],
+    )
+
+
+def _graph_request(path, params, token):
+    version = os.getenv("META_API_VERSION", "v26.0")
+    try:
+        response = requests.get(
+            f"https://graph.facebook.com/{version}/{path.lstrip('/')}",
+            params={**params, "access_token": token},
+            timeout=30,
+        )
+        payload = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise RuntimeError("Could not retrieve Instagram account information from Meta.") from exc
+    if not response.ok or payload.get("error"):
+        message = (payload.get("error") or {}).get("message", "Meta rejected the request.")
+        raise RuntimeError(f"Meta account lookup failed: {message}")
+    return payload
+
+
+def _instagram_profile_for_token(token):
+    fields = "id,username,name,profile_picture_url,followers_count,media_count"
+    try:
+        profile = _graph_request("me", {"fields": fields}, token)
+    except RuntimeError:
+        profile = {}
+    if profile.get("id") and profile.get("username"):
+        return profile
+
+    pages = _graph_request(
+        "me/accounts",
+        {
+            "fields": (
+                "id,name,instagram_business_account"
+                "{id,username,profile_picture_url,followers_count,media_count}"
+            ),
+            "limit": 100,
+        },
+        token,
+    )
+    page_data = pages.get("data", [])
+    print("META PAGE COUNT:", len(page_data))
+    for page in page_data:
+        instagram = page.get("instagram_business_account") or {}
+        print("META PAGE ID:", page.get("id"))
+        print("META PAGE NAME:", page.get("name"))
+        print("META INSTAGRAM ID:", instagram.get("id"))
+        print("META INSTAGRAM USERNAME:", instagram.get("username"))
+    profiles = [
+        page.get("instagram_business_account")
+        for page in page_data
+        if page.get("instagram_business_account", {}).get("id")
+        and page.get("instagram_business_account", {}).get("username")
+    ]
+    if len(profiles) != 1:
+        raise RuntimeError(
+            "Meta must return exactly one connected professional Instagram account. "
+            "Check the account and Login for Business permissions."
+        )
+    return profiles[0]
+
+
+def _token_expiration(payload):
+    if "expires_in" not in payload:
+        return None
+    try:
+        lifetime = int(payload["expires_in"])
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("Meta returned an invalid access-token lifetime.") from exc
+    if lifetime <= 0:
+        raise RuntimeError("Meta returned an expired Instagram access token.")
+    return authentication.utc_iso(authentication.utc_now() + timedelta(seconds=lifetime))
+
+
+def _safe_oauth_error_value(value, secrets_to_redact):
+    text = str(value or "")
+    for secret in secrets_to_redact:
+        if secret:
+            text = text.replace(secret, "[redacted]")
+    return "".join(
+        character if character >= " " and character != "\x7f" else " "
+        for character in text
+    )[:500]
+
+
+def _safe_oauth_host(host):
+    cleaned = "".join(
+        character
+        for character in (host or "").lower()
+        if character.isalnum() or character in ".-:"
+    )
+    return cleaned[:253] or "-"
+
+
+def _oauth_request_diagnostics(request):
+    forwarded_proto = request.headers.get("x-forwarded-proto", "")
+    forwarded_proto = forwarded_proto.split(",", 1)[0].strip().lower()
+    if forwarded_proto not in ("http", "https"):
+        forwarded_proto = "absent" if not forwarded_proto else "other"
+    return {
+        "request_scheme": request.url.scheme,
+        "forwarded_proto": forwarded_proto,
+        "request_host": _safe_oauth_host(request.url.hostname),
+    }
+
+
+@app.get("/auth/instagram")
+def instagram_oauth_start(request: Request):
+    try:
+        authentication.validate_encryption_key()
+        authentication.oauth_redirect_uri()
+        with connect() as c:
+            state, browser_nonce = authentication.new_oauth_state(c)
+        url = authentication.instagram_oauth_url(state)
+        nonce_cookie_options = authentication.oauth_nonce_cookie_options(request)
+    except RuntimeError as exc:
+        return _oauth_error_redirect(str(exc))
+
+    request_diagnostics = _oauth_request_diagnostics(request)
+    callback_host = _safe_oauth_host(
+        urlsplit(authentication.oauth_redirect_uri()).hostname
+    )
+    host_matches_callback = request_diagnostics["request_host"] == callback_host
+    log_start = logger.info if host_matches_callback else logger.warning
+    log_start(
+        "Instagram OAuth start: request_scheme=%s forwarded_proto=%s "
+        "request_host=%s callback_host=%s host_matches_callback=%s "
+        "nonce_cookie_secure=%s nonce_cookie_samesite=%s nonce_cookie_path=%s "
+        "nonce_cookie_domain=host-only",
+        request_diagnostics["request_scheme"],
+        request_diagnostics["forwarded_proto"],
+        request_diagnostics["request_host"],
+        callback_host,
+        host_matches_callback,
+        nonce_cookie_options["secure"],
+        nonce_cookie_options["samesite"],
+        nonce_cookie_options["path"],
+    )
+    response = RedirectResponse(url, status_code=302)
+    response.set_cookie(
+        value=browser_nonce,
+        **nonce_cookie_options,
+    )
+    return response
+
+
+@app.get("/auth/instagram/callback")
+def instagram_oauth_callback(request: Request):
+    state = request.query_params.get("state", "")
+    browser_nonce = request.cookies.get(authentication.OAUTH_NONCE_COOKIE, "")
+    with connect() as c:
+        state_valid, state_reason = authentication.consume_oauth_state_with_reason(
+            c, state, browser_nonce
+        )
+    if not state_valid:
+        request_diagnostics = _oauth_request_diagnostics(request)
+        logger.warning(
+            "Instagram OAuth state verification failed: reason=%s "
+            "state_present=%s nonce_cookie_present=%s request_scheme=%s "
+            "forwarded_proto=%s request_host=%s",
+            state_reason,
+            bool(state),
+            bool(browser_nonce),
+            request_diagnostics["request_scheme"],
+            request_diagnostics["forwarded_proto"],
+            request_diagnostics["request_host"],
+        )
+        response = _oauth_error_redirect("Instagram sign-in could not be verified. Please retry.")
+        clear_oauth_nonce_cookie(response, request)
+        return response
+
+    provider_error = request.query_params.get("error_description") or request.query_params.get("error")
+    if provider_error:
+        response = _oauth_error_redirect("Instagram authorization was cancelled or denied.")
+        clear_oauth_nonce_cookie(response, request)
+        return response
+
+    code = request.query_params.get("code", "")
+    if not code:
+        response = _oauth_error_redirect("Meta did not return an authorization code.")
+        clear_oauth_nonce_cookie(response, request)
+        return response
+
+    try:
+        app_id = os.getenv("META_APP_ID", "").strip()
+        app_secret = os.getenv("META_APP_SECRET", "").strip()
+        if not app_id or not app_secret:
+            raise RuntimeError("META_APP_ID and META_APP_SECRET are required for Instagram OAuth.")
+        version = os.getenv("META_API_VERSION", "v26.0")
+        exchange = requests.get(
+            f"https://graph.facebook.com/{version}/oauth/access_token",
+            params={
+                "client_id": app_id,
+                "client_secret": app_secret,
+                "redirect_uri": authentication.oauth_redirect_uri(),
+                "code": code,
+            },
+            timeout=30,
+        )
+        token_payload = exchange.json()
+        if not isinstance(token_payload, dict):
+            token_payload = {}
+        meta_error = token_payload.get("error")
+        if not exchange.ok or meta_error or not token_payload.get("access_token"):
+            error = meta_error if isinstance(meta_error, dict) else {}
+            secrets_to_redact = (
+                app_secret,
+                code,
+                token_payload.get("access_token"),
+            )
+            status = exchange.status_code
+            message = _safe_oauth_error_value(
+                error.get("message") or meta_error or "Meta returned no access token.",
+                secrets_to_redact,
+            )
+            error_type = _safe_oauth_error_value(error.get("type"), secrets_to_redact)
+            error_code = _safe_oauth_error_value(error.get("code"), secrets_to_redact)
+            error_subcode = _safe_oauth_error_value(
+                error.get("error_subcode"), secrets_to_redact
+            )
+            logger.error(
+                "Meta OAuth token exchange failed: endpoint=graph.facebook.com/%s/"
+                "oauth/access_token status=%s error_type=%s error_code=%s "
+                "error_subcode=%s message=%s",
+                version,
+                status,
+                error_type or "-",
+                error_code or "-",
+                error_subcode or "-",
+                message,
+            )
+            details = f" (type={error_type}, code={error_code}, subcode={error_subcode})"
+            raise RuntimeError(
+                f"Meta token exchange failed (HTTP {status}): {message}{details}"
+            )
+        token = token_payload["access_token"]
+        profile = _instagram_profile_for_token(token)
+        encrypted_token = authentication.encrypt_token(token)
+        token_expires_at = _token_expiration(token_payload)
+        user_id = None
+        timestamp = authentication.utc_iso()
+        with connect() as c:
+            existing = c.execute(
+                "SELECT user_id FROM instagram_accounts WHERE ig_user_id=?",
+                (str(profile["id"]),),
+            ).fetchone()
+            if existing:
+                user_id = existing["user_id"]
+                c.execute(
+                    """
+                    UPDATE instagram_accounts
+                    SET username=?,profile_picture_url=?,followers_count=?,media_count=?,
+                        access_token_ciphertext=?,token_expires_at=?,updated_at=?
+                    WHERE user_id=?
+                    """,
+                    (
+                        str(profile["username"]),
+                        profile.get("profile_picture_url"),
+                        profile.get("followers_count"),
+                        profile.get("media_count"),
+                        encrypted_token,
+                        token_expires_at,
+                        timestamp,
+                        user_id,
+                    ),
+                )
+            else:
+                user_id = uuid.uuid4().hex
+                c.execute(
+                    "INSERT INTO users(id,created_at) VALUES(?,?)",
+                    (user_id, timestamp),
+                )
+                c.execute(
+                    """
+                    INSERT INTO instagram_accounts(
+                        user_id,ig_user_id,username,profile_picture_url,
+                        followers_count,media_count,access_token_ciphertext,
+                        token_expires_at,created_at,updated_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        user_id,
+                        str(profile["id"]),
+                        str(profile["username"]),
+                        profile.get("profile_picture_url"),
+                        profile.get("followers_count"),
+                        profile.get("media_count"),
+                        encrypted_token,
+                        token_expires_at,
+                        timestamp,
+                        timestamp,
+                    ),
+                )
+
+            configured_ig_id = os.getenv("IG_USER_ID", "").strip()
+            if configured_ig_id and configured_ig_id == str(profile["id"]):
+                c.execute(
+                    "UPDATE posts SET owner_user_id=? WHERE owner_user_id IS NULL",
+                    (user_id,),
+                )
+                c.execute(
+                    "UPDATE activity SET owner_user_id=? WHERE owner_user_id IS NULL",
+                    (user_id,),
+                )
+            authentication.revoke_session(
+                c, request.cookies.get(authentication.SESSION_COOKIE)
+            )
+            raw_session, _, _ = authentication.create_session(c, user_id)
+        response = RedirectResponse("/#dashboard", status_code=303)
+        response.set_cookie(
+            value=raw_session,
+            **authentication.session_cookie_options(request),
+        )
+        clear_oauth_nonce_cookie(response, request)
+        return response
+    except (requests.RequestException, ValueError, RuntimeError) as exc:
+        response = _oauth_error_redirect(str(exc))
+        clear_oauth_nonce_cookie(response, request)
+        return response
+
+
+@app.get("/api/auth/me")
+def auth_me(request: Request):
+    try:
+        user = require_user(request)
+    except HTTPException as exc:
+        if exc.status_code == 401:
+            return {"authenticated": False}
+        raise
+    account = account_for_owner(owner_id(user))
+    if account.get("token_expires_at") and account["token_expires_at"] <= authentication.utc_iso():
+        return {
+            "authenticated": False,
+            "reason": "Instagram authorization expired. Continue with Instagram to reconnect.",
+        }
+    return {
+        "authenticated": True,
+        "account": {
+            "username": account["username"],
+            "profile_picture_url": account["profile_picture_url"],
+            "followers_count": account["followers_count"],
+            "media_count": account["media_count"],
+        },
+        "csrf_token": user["csrf_token"],
+    }
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request, response: Response, user=Depends(require_user)):
+    with connect() as c:
+        authentication.revoke_session(
+            c, request.cookies.get(authentication.SESSION_COOKIE)
+        )
+    response.delete_cookie(
+        key=authentication.SESSION_COOKIE,
+        path="/",
+        httponly=True,
+        secure=authentication.secure_cookie_for(request),
+        samesite="lax",
+    )
+    return {"ok": True}
+
+
+@app.middleware("http")
+async def redact_oauth_callback_query_from_access_logs(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path == "/auth/instagram/callback":
+        request.scope["query_string"] = b""
+    return response
+
+
+def log(event, detail="", user_id=None):
     try:
         with connect() as c:
             c.execute(
                 """
-                INSERT INTO activity(event,detail,created_at)
-                VALUES(?,?,?)
+                INSERT INTO activity(event,detail,created_at,owner_user_id)
+                VALUES(?,?,?,?)
                 """,
-                (event, str(detail)[:1000], now().isoformat())
+                (event, str(detail)[:1000], now().isoformat(), user_id)
             )
     except Exception as exc:
         print(f"Activity logging failed: {exc}")
@@ -393,7 +878,8 @@ def discover_and_store():
     return found
 
 
-def claim_daily_generation_run(run_date):
+def claim_daily_generation_run(run_date, user_id):
+    run_key = f"{run_date}:{user_id}"
     token = uuid.uuid4().hex
     timestamp = now().isoformat()
     with connect() as c:
@@ -405,14 +891,14 @@ def claim_daily_generation_run(run_date):
             VALUES(?,'running',?,?,?,0)
             ON CONFLICT(run_date) DO NOTHING
             """,
-            (run_date, token, timestamp, timestamp),
+            (run_key, token, timestamp, timestamp),
         )
         if inserted.rowcount == 1:
             return token
 
         existing = c.execute(
             "SELECT status,run_token,updated_at FROM daily_generation_runs WHERE run_date=?",
-            (run_date,),
+            (run_key,),
         ).fetchone()
         if not existing or existing["status"] == "complete":
             return None
@@ -440,14 +926,15 @@ def claim_daily_generation_run(run_date):
             WHERE run_date=? AND run_token=? AND updated_at=?
             """,
             (
-                token, timestamp, timestamp, run_date,
+                token, timestamp, timestamp, run_key,
                 existing["run_token"], existing["updated_at"],
             ),
         )
         return token if claimed.rowcount == 1 else None
 
 
-def update_daily_generation_run(run_date, token, status, generated_count, error=None):
+def update_daily_generation_run(run_date, user_id, token, status, generated_count, error=None):
+    run_key = f"{run_date}:{user_id}"
     timestamp = now().isoformat()
     with connect() as c:
         result = c.execute(
@@ -460,28 +947,31 @@ def update_daily_generation_run(run_date, token, status, generated_count, error=
                 status, timestamp,
                 timestamp if status in ("complete", "incomplete", "failed") else None,
                 generated_count, str(error)[:1000] if error else None,
-                run_date, token,
+                run_key, token,
             ),
         )
     return result.rowcount == 1
 
 
-def count_daily_generated(run_date):
+def count_daily_generated(run_date, user_id):
     with connect() as c:
         row = c.execute(
             """
             SELECT COUNT(*) AS n
             FROM posts
             WHERE substr(created_at,1,10)=?
+              AND owner_user_id=?
               AND caption IS NOT NULL AND TRIM(caption)!=''
               AND image_path IS NOT NULL AND TRIM(image_path)!=''
             """,
-            (run_date,),
+            (run_date, user_id),
         ).fetchone()
     return int(row["n"])
 
 
-def generate_draft_assets(topic, source, excluded_images=None, exclude_post_id=None):
+def generate_draft_assets(
+    topic, source, excluded_images=None, exclude_post_id=None, user_id=None
+):
     generated = generate_post(topic, source or "")
     if not isinstance(generated, dict):
         raise RuntimeError("AI returned invalid post content.")
@@ -500,7 +990,26 @@ def generate_draft_assets(topic, source, excluded_images=None, exclude_post_id=N
         raise RuntimeError("AI returned no valid hashtags.")
 
     with connect() as c:
-        if exclude_post_id is None:
+        if user_id and exclude_post_id is None:
+            duplicate = c.execute(
+                """
+                SELECT id FROM posts
+                WHERE owner_user_id=? AND LOWER(TRIM(caption))=LOWER(TRIM(?))
+                LIMIT 1
+                """,
+                (user_id, caption),
+            ).fetchone()
+        elif user_id:
+            duplicate = c.execute(
+                """
+                SELECT id FROM posts
+                WHERE owner_user_id=? AND LOWER(TRIM(caption))=LOWER(TRIM(?))
+                  AND id!=?
+                LIMIT 1
+                """,
+                (user_id, caption, exclude_post_id),
+            ).fetchone()
+        elif exclude_post_id is None:
             duplicate = c.execute(
                 """
                 SELECT id FROM posts
@@ -550,7 +1059,7 @@ def generate_draft_assets(topic, source, excluded_images=None, exclude_post_id=N
 # AUTOMATIC SCHEDULING
 # --------------------------------------------------
 
-def next_schedule_slots(count):
+def next_schedule_slots(count, user_id):
     slots = []
     current = now()
     windows = {
@@ -570,7 +1079,8 @@ def next_schedule_slots(count):
             WHERE status IN (
                 'scheduled','pending_approval','approved','publishing','published'
             )
-        """).fetchall()
+              AND owner_user_id=?
+        """, (user_id,)).fetchall()
 
     used = set()
     for row in rows:
@@ -606,6 +1116,18 @@ def next_schedule_slots(count):
 # --------------------------------------------------
 
 def autopilot():
+    with connect() as c:
+        owners = [
+            row["user_id"]
+            for row in c.execute(
+                "SELECT user_id FROM instagram_accounts ORDER BY created_at"
+            ).fetchall()
+        ]
+    for user_id in owners:
+        _autopilot_for_user(user_id)
+
+
+def _autopilot_for_user(user_id):
     if not acquire_process_lock():
         log("autopilot", "Another process is already running.")
         return
@@ -617,20 +1139,21 @@ def autopilot():
     attempts = 0
 
     try:
-        run_token = claim_daily_generation_run(run_date)
+        run_token = claim_daily_generation_run(run_date, user_id)
         if not run_token:
-            log("autopilot_skipped", f"Daily generation for {run_date} is already complete or running.")
+            log("autopilot_skipped", f"Daily generation for {run_date} is already complete or running.", user_id)
             return
 
         log(
             "autopilot_started",
-            f"Daily draft run started for {run_date}; target={DAILY_TARGET}."
+            f"Daily draft run started for {run_date}; target={DAILY_TARGET}.",
+            user_id,
         )
 
         try:
             discover_and_store()
         except Exception as exc:
-            log("trend_discovery_error", str(exc))
+            log("trend_discovery_error", str(exc), user_id)
 
         recent_after = (now() - timedelta(hours=48)).isoformat()
         with connect() as c:
@@ -639,12 +1162,13 @@ def autopilot():
                 SELECT COUNT(*) AS n
                 FROM posts
                 WHERE substr(created_at,1,10)=?
+                  AND owner_user_id=?
                   AND caption IS NOT NULL
                   AND TRIM(caption)!=''
                   AND image_path IS NOT NULL
                   AND TRIM(image_path)!=''
                 """,
-                (run_date,)
+                (run_date, user_id)
             ).fetchone()["n"]
 
             trends = [dict(row) for row in c.execute("""
@@ -656,7 +1180,8 @@ def autopilot():
             """, (recent_after,)).fetchall()]
 
             existing_rows = c.execute(
-                "SELECT topic,caption,image_path FROM posts"
+                "SELECT topic,caption,image_path FROM posts WHERE owner_user_id=?",
+                (user_id,),
             ).fetchall()
 
         existing_topics = {
@@ -673,8 +1198,8 @@ def autopilot():
         needed = max(0, DAILY_TARGET - existing)
 
         if needed == 0:
-            update_daily_generation_run(run_date, run_token, "complete", 0)
-            log("autopilot", "Daily generation target already met.")
+            update_daily_generation_run(run_date, user_id, run_token, "complete", 0)
+            log("autopilot", "Daily generation target already met.", user_id)
             return
 
         candidates = []
@@ -726,7 +1251,7 @@ def autopilot():
             if created >= needed or attempts >= MAX_GENERATION_ATTEMPTS:
                 break
             attempts += 1
-            update_daily_generation_run(run_date, run_token, "running", created)
+            update_daily_generation_run(run_date, user_id, run_token, "running", created)
 
             try:
                 topic = str(trend["topic"]).strip()
@@ -734,6 +1259,7 @@ def autopilot():
                     topic,
                     trend.get("source", ""),
                     excluded_images=existing_images,
+                    user_id=user_id,
                 )
 
                 with connect() as c:
@@ -750,9 +1276,10 @@ def autopilot():
                             status,
                             created_at,
                             recommended_at,
-                            generation_attempt
+                            generation_attempt,
+                            owner_user_id
                         )
-                        VALUES(?,?,?,?,?, ?,NULL,?,?,NULL,?)
+                        VALUES(?,?,?,?,?, ?,NULL,?,?,NULL,?,?)
                         """,
                         (
                             trend.get("id"),
@@ -763,7 +1290,8 @@ def autopilot():
                             trend.get("url"),
                             "pending_approval",
                             now().isoformat(),
-                            attempts
+                            attempts,
+                            user_id,
                         )
                     )
 
@@ -785,11 +1313,12 @@ def autopilot():
                             (topic,)
                         )
 
-                update_daily_generation_run(run_date, run_token, "running", created)
+                update_daily_generation_run(run_date, user_id, run_token, "running", created)
 
                 log(
                     "autopilot_post_created",
-                    f"Post {created}/{needed}: {topic}"
+                    f"Post {created}/{needed}: {topic}",
+                    user_id,
                 )
 
             except Exception as exc:
@@ -797,13 +1326,14 @@ def autopilot():
 
                 log(
                     "autopilot_post_error",
-                    f"Attempt {attempts}/{MAX_GENERATION_ATTEMPTS}: {exc}"
+                    f"Attempt {attempts}/{MAX_GENERATION_ATTEMPTS}: {exc}",
+                    user_id,
                 )
 
         complete = existing + created >= DAILY_TARGET
         run_status = "complete" if complete else "incomplete"
         update_daily_generation_run(
-            run_date,
+            run_date, user_id,
             run_token,
             run_status,
             created,
@@ -814,22 +1344,24 @@ def autopilot():
             (
                 f"Created={created}, failed={failed}, "
                 f"attempts={attempts}, target={DAILY_TARGET}"
-            )
+            ),
+            user_id,
         )
 
         if not complete:
             log(
                 "daily_target_incomplete",
-                f"Generated {existing + created}/{DAILY_TARGET} drafts. A later recovery run can retry."
+                f"Generated {existing + created}/{DAILY_TARGET} drafts. A later recovery run can retry.",
+                user_id,
             )
 
     except Exception as exc:
         if run_token:
             try:
-                update_daily_generation_run(run_date, run_token, "failed", created, exc)
+                update_daily_generation_run(run_date, user_id, run_token, "failed", created, exc)
             except Exception as update_error:
-                log("daily_run_state_error", str(update_error))
-        log("autopilot_error", str(exc))
+                log("daily_run_state_error", str(update_error), user_id)
+        log("autopilot_error", str(exc), user_id)
 
     finally:
         release_process_lock()
@@ -854,6 +1386,7 @@ def publish_due():
             FROM posts
             WHERE status IN ('approved','scheduled')
               AND scheduled_at IS NOT NULL
+              AND owner_user_id IS NOT NULL
             ORDER BY scheduled_at ASC
             """
         ).fetchall()
@@ -877,16 +1410,26 @@ def publish_due():
                     """
                     UPDATE posts
                     SET status='publishing',error=NULL
-                    WHERE id=? AND status IN ('approved','scheduled')
+                    WHERE id=? AND owner_user_id=?
+                      AND status IN ('approved','scheduled')
                     """,
-                    (row["id"],)
+                    (row["id"], row["owner_user_id"])
                 )
 
                 if updated.rowcount != 1:
                     continue
 
             try:
-                result = publish_post(dict(row))
+                account = account_for_owner(row["owner_user_id"], with_token=True)
+                result = publish_post(
+                    dict(row),
+                    access_token=account["access_token"],
+                    ig_user_id=account["ig_user_id"],
+                    image_url=signed_media_url(
+                        row["owner_user_id"],
+                        Path(row["image_path"]).name,
+                    ),
+                )
 
                 with connect() as c:
                     c.execute(
@@ -896,18 +1439,20 @@ def publish_due():
                             instagram_id=?,
                             published_at=?,
                             error=NULL
-                        WHERE id=? AND status='publishing'
+                        WHERE id=? AND owner_user_id=? AND status='publishing'
                         """,
                         (
                             result.get("instagram_id"),
                             now().isoformat(),
-                            row["id"]
+                            row["id"],
+                            row["owner_user_id"],
                         )
                     )
 
                 log(
                     "scheduled_published",
-                    f"Instagram post #{row['id']}"
+                    f"Instagram post #{row['id']}",
+                    row["owner_user_id"],
                 )
 
             except Exception as exc:
@@ -916,20 +1461,22 @@ def publish_due():
                         """
                         UPDATE posts
                         SET status='failed',error=?
-                        WHERE id=? AND status='publishing'
+                        WHERE id=? AND owner_user_id=? AND status='publishing'
                         """,
-                        (str(exc)[:1000], row["id"])
+                        (str(exc)[:1000], row["id"], row["owner_user_id"])
                     )
 
                 log(
                     "publish_error",
-                    f"Post #{row['id']}: {exc}"
+                    f"Post #{row['id']}: {exc}",
+                    row["owner_user_id"],
                 )
 
         except Exception as exc:
             log(
                 "publisher_error",
-                f"Post #{row['id']}: {exc}"
+                f"Post #{row['id']}: {exc}",
+                row["owner_user_id"],
             )
 
 
@@ -939,6 +1486,7 @@ def publish_due():
 
 def post_json(row, preserve_content=False):
     d = dict(row)
+    d.pop("owner_user_id", None)
 
     try:
         tags = json.loads(
@@ -1030,9 +1578,7 @@ def startup():
         second=0,
         microsecond=0,
     )
-    count = count_daily_generated(run_date)
-
-    if SCHEDULER_ENABLED and now() >= scheduled_time and count < DAILY_TARGET:
+    if SCHEDULER_ENABLED and now() >= scheduled_time:
         threading.Thread(
             target=autopilot,
             daemon=True
@@ -1066,10 +1612,53 @@ def home():
     return index.read_text(encoding="utf-8")
 
 
+def _owner_has_media(user_id, filename):
+    with connect() as c:
+        return c.execute(
+            """
+            SELECT 1 FROM posts
+            WHERE owner_user_id=? AND (
+                image_path=? OR image_path=? OR image_path=?
+            )
+            LIMIT 1
+            """,
+            (user_id, filename, f"/media/{filename}", str(OUTPUTS / filename)),
+        ).fetchone() is not None
+
+
+def signed_media_url(user_id, filename):
+    from urllib.parse import quote
+
+    base = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if not base.startswith("https://"):
+        raise RuntimeError("PUBLIC_BASE_URL must be HTTPS to publish Instagram media.")
+    expires = str(int(authentication.utc_now().timestamp() + authentication.MEDIA_SIGNATURE_TTL.total_seconds()))
+    signature = authentication.media_signature(user_id, filename, expires)
+    return (
+        f"{base}/media/{quote(filename)}?owner={quote(str(user_id))}"
+        f"&expires={expires}&signature={signature}"
+    )
+
+
 @app.get("/media/{filename}")
-def media(filename: str):
+def media(filename: str, request: Request):
     # Prevent path traversal.
     if Path(filename).name != filename:
+        raise HTTPException(404)
+
+    authorized = False
+    try:
+        user = require_user(request)
+        authorized = _owner_has_media(user["user_id"], filename)
+    except HTTPException:
+        owner = request.query_params.get("owner", "")
+        expires = request.query_params.get("expires", "")
+        signature = request.query_params.get("signature", "")
+        if owner and authentication.valid_media_signature(
+            owner, filename, expires, signature
+        ):
+            authorized = _owner_has_media(owner, filename)
+    if not authorized:
         raise HTTPException(404)
 
     path = (OUTPUTS / filename).resolve()
@@ -1077,7 +1666,7 @@ def media(filename: str):
     if path.parent != OUTPUTS.resolve() or not path.is_file():
         raise HTTPException(404)
 
-    return FileResponse(path)
+    return FileResponse(path, headers={"Cache-Control": "private, no-store"})
 
 
 @app.put("/api/admin/media/{filename}")
@@ -1150,15 +1739,18 @@ def health():
 # --------------------------------------------------
 
 @app.get("/api/dashboard")
-def dashboard():
+def dashboard(user=Depends(require_user)):
+    current_owner = owner_id(user)
     with connect() as c:
         posts = c.execute(
             """
             SELECT *
             FROM posts
+            WHERE owner_user_id=?
             ORDER BY created_at DESC
             LIMIT 100
-            """
+            """,
+            (current_owner,),
         ).fetchall()
 
         trends = c.execute(
@@ -1176,8 +1768,10 @@ def dashboard():
                 """
                 SELECT status,COUNT(*) n
                 FROM posts
+                WHERE owner_user_id=?
                 GROUP BY status
                 """
+                , (current_owner,)
             )
         }
         counts = dict(status_counts)
@@ -1194,9 +1788,11 @@ def dashboard():
             """
             SELECT *
             FROM activity
+            WHERE owner_user_id=?
             ORDER BY id DESC
             LIMIT 8
-            """
+            """,
+            (current_owner,),
         ).fetchall()
 
         daily_count = c.execute(
@@ -1204,12 +1800,13 @@ def dashboard():
             SELECT COUNT(*) AS n
             FROM posts
             WHERE substr(created_at,1,10)=?
+              AND owner_user_id=?
               AND caption IS NOT NULL
               AND TRIM(caption)!=''
               AND image_path IS NOT NULL
               AND TRIM(image_path)!=''
             """,
-            (now().date().isoformat(),)
+            (now().date().isoformat(), current_owner)
         ).fetchone()["n"]
 
         trend_refresh = c.execute(
@@ -1225,7 +1822,7 @@ def dashboard():
             FROM daily_generation_runs
             WHERE run_date=?
             """,
-            (now().date().isoformat(),),
+            (f"{now().date().isoformat()}:{current_owner}",),
         ).fetchone()
 
     return {
@@ -1246,7 +1843,8 @@ def dashboard():
 
 
 @app.get("/api/calendar/posts")
-def calendar_posts(start: str, end: str):
+def calendar_posts(start: str, end: str, user=Depends(require_user)):
+    current_owner = owner_id(user)
     try:
         start_date = datetime.strptime(start, "%Y-%m-%d").date()
         end_date = datetime.strptime(end, "%Y-%m-%d").date()
@@ -1264,8 +1862,10 @@ def calendar_posts(start: str, end: str):
             FROM posts
             WHERE scheduled_at IS NOT NULL
               AND status IN ('approved','scheduled')
+              AND owner_user_id=?
             ORDER BY scheduled_at ASC, id ASC
-            """
+            """,
+            (current_owner,),
         ).fetchall()
 
     posts = []
@@ -1287,10 +1887,9 @@ def calendar_posts(start: str, end: str):
     return {"start": start, "end": end, "timezone": str(TZ), "posts": posts}
 
 
-def _graph_get(path: str, params: dict):
-    token = os.getenv("META_ACCESS_TOKEN", "")
+def _graph_get(path: str, params: dict, token: str):
     if not token:
-        return None, "META_ACCESS_TOKEN is missing."
+        return None, "The authenticated Instagram access token is missing."
     version = os.getenv("META_API_VERSION", "v26.0")
     try:
         response = requests.get(
@@ -1309,9 +1908,9 @@ def _graph_get(path: str, params: dict):
         return None, f"Instagram connection error: {exc}"
 
 
-def _instagram_media(media_id: str, post_row=None):
+def _instagram_media(media_id: str, access_token: str, post_row=None):
     fields = "id,caption,media_type,media_url,thumbnail_url,permalink,timestamp,like_count,comments_count"
-    media, media_error = _graph_get(media_id, {"fields": fields})
+    media, media_error = _graph_get(media_id, {"fields": fields}, access_token)
     if media_error:
         media = {}
 
@@ -1320,6 +1919,7 @@ def _instagram_media(media_id: str, post_row=None):
     data, error = _graph_get(
         f"{media_id}/insights",
         {"metric": "views,reach,shares,saved,total_interactions", "period": "lifetime"},
+        access_token,
     )
     if error:
         unavailable.append({"metric": "views,reach,shares,saved,total_interactions", "reason": error})
@@ -1365,30 +1965,19 @@ def _instagram_media(media_id: str, post_row=None):
 
 
 @app.get("/api/instagram/insights")
-def instagram_insights(days: int = 30):
-    token = os.getenv("META_ACCESS_TOKEN", "")
-    ig_user_id = os.getenv("IG_USER_ID", "")
-    if not token or not ig_user_id:
-        return {
-            "connected": False,
-            "reason": "Instagram access token or Instagram User ID is not configured.",
-            "missing": {
-                "access_token": not bool(token),
-                "instagram_user_id": not bool(ig_user_id),
-            },
-            "account": None,
-            "metrics": {},
-            "published_posts": [],
-            "refreshed_at": now().isoformat(),
-            "unavailable": [],
-        }
+def instagram_insights(days: int = 30, user=Depends(require_user)):
+    current_owner = owner_id(user)
+    account = account_for_owner(current_owner, with_token=True)
+    token = account["access_token"]
+    ig_user_id = account["ig_user_id"]
 
-    account, account_error = _graph_get(
+    account_data, account_error = _graph_get(
         ig_user_id,
         {"fields": "id,username,name,profile_picture_url,followers_count,follows_count,media_count"},
+        token,
     )
     if account_error:
-        account = None
+        account_data = None
 
     end = datetime.now(TZ)
     start = end - timedelta(days=max(1, min(days, 90)))
@@ -1403,6 +1992,7 @@ def instagram_insights(days: int = 30):
                 "since": int(start.timestamp()),
                 "until": int(end.timestamp()),
             },
+            token,
         )
         if error:
             unavailable.append({"metric": metric, "reason": error})
@@ -1422,20 +2012,22 @@ def instagram_insights(days: int = 30):
             SELECT *
             FROM posts
             WHERE status='published' AND instagram_id IS NOT NULL AND TRIM(instagram_id)!=''
+              AND owner_user_id=?
             ORDER BY published_at DESC, id DESC
             LIMIT 30
-            """
+            """,
+            (current_owner,),
         ).fetchall()
 
     published_posts = [
-        _instagram_media(str(row["instagram_id"]), row)
+        _instagram_media(str(row["instagram_id"]), token, row)
         for row in rows
     ]
 
     return {
-        "connected": True,
+        "connected": not account_error,
         "reason": account_error,
-        "account": account,
+        "account": account_data,
         "metrics": account_insights,
         "published_posts": published_posts,
         "refreshed_at": now().isoformat(),
@@ -1446,28 +2038,33 @@ def instagram_insights(days: int = 30):
 
 
 @app.get("/api/instagram/posts/{post_id}")
-def instagram_post_insights(post_id: int):
+def instagram_post_insights(post_id: int, user=Depends(require_user)):
+    current_owner = owner_id(user)
+    account = account_for_owner(current_owner, with_token=True)
     with connect() as c:
         row = c.execute(
             """
             SELECT *
             FROM posts
             WHERE id=? AND status='published' AND instagram_id IS NOT NULL
+              AND owner_user_id=?
             """,
-            (post_id,),
+            (post_id, current_owner),
         ).fetchone()
 
     if not row:
         raise HTTPException(404, "Published Instagram post not found.")
 
-    return _instagram_media(str(row["instagram_id"]), row)
+    return _instagram_media(
+        str(row["instagram_id"]), account["access_token"], row
+    )
 
 
 # --------------------------------------------------
 # MANUAL AUTOPILOT TRIGGER
 # --------------------------------------------------
 
-def generate_extra_post_worker():
+def generate_extra_post_worker(user_id):
     if not acquire_process_lock():
         log("extra_post", "Another generation process is running.")
         return
@@ -1481,7 +2078,8 @@ def generate_extra_post_worker():
                 LIMIT 100
             """).fetchall()
             existing_rows = c.execute(
-                "SELECT topic,image_path FROM posts"
+                "SELECT topic,image_path FROM posts WHERE owner_user_id=?",
+                (user_id,),
             ).fetchall()
         if not trends:
             raise RuntimeError("No trends available.")
@@ -1507,15 +2105,17 @@ def generate_extra_post_worker():
                     topic,
                     trend["source"] or "",
                     excluded_images=existing_images,
+                    user_id=user_id,
                 )
                 with connect() as c:
                     c.execute(
                         """
                         INSERT INTO posts(
                             trend_id, topic, caption, hashtags,
-                            image_path, source_url, scheduled_at, status, created_at
+                            image_path, source_url, scheduled_at, status, created_at,
+                            owner_user_id
                         )
-                        VALUES(?,?,?,?,?,?,NULL,?,?)
+                        VALUES(?,?,?,?,?,?,NULL,?,?,?)
                         """,
                         (
                             trend["id"],
@@ -1525,7 +2125,8 @@ def generate_extra_post_worker():
                             draft["image_path"],
                             trend["url"],
                             "pending_approval",
-                            now().isoformat()
+                            now().isoformat(),
+                            user_id,
                         )
                     )
                 if trend["id"]:
@@ -1534,22 +2135,24 @@ def generate_extra_post_worker():
                             "UPDATE trends SET processed=1 WHERE id=?",
                             (trend["id"],)
                         )
-                log("extra_post_created", topic)
+                log("extra_post_created", topic, user_id)
                 return
             except Exception as exc:
                 last_error = exc
-                log("extra_post_attempt_error", str(exc))
+                log("extra_post_attempt_error", str(exc), user_id)
         raise RuntimeError(
             f"Could not generate one extra post: {last_error}"
         )
     except Exception as exc:
-        log("extra_post_error", str(exc))
+        log("extra_post_error", str(exc), user_id)
     finally:
         release_process_lock()
 @app.post("/api/posts/generate-extra")
-def generate_extra_post():
+def generate_extra_post(user=Depends(require_user)):
+    current_owner = owner_id(user)
     threading.Thread(
         target=generate_extra_post_worker,
+        args=(current_owner,),
         daemon=True
     ).start()
     return {
@@ -1564,7 +2167,7 @@ def generate_extra_post():
 # --------------------------------------------------
 
 @app.post("/api/trends/refresh")
-def refresh_trends():
+def refresh_trends(user=Depends(require_user)):
     try:
         return {"trends": discover_and_store()}
 
@@ -1573,11 +2176,15 @@ def refresh_trends():
 
 
 @app.patch("/api/posts/{post_id}")
-def edit_post(post_id: int, payload: dict):
+def edit_post(post_id: int, payload: dict, user=Depends(require_user)):
+    current_owner = owner_id(user)
     with connect() as c:
         row = c.execute(
-            "SELECT status,scheduled_at,caption,hashtags FROM posts WHERE id=?",
-            (post_id,),
+            """
+            SELECT status,scheduled_at,caption,hashtags FROM posts
+            WHERE id=? AND owner_user_id=?
+            """,
+            (post_id, current_owner),
         ).fetchone()
         if not row:
             raise HTTPException(404, "Post not found.")
@@ -1628,28 +2235,30 @@ def edit_post(post_id: int, payload: dict):
         updated = c.execute(
             f"""
             UPDATE posts SET {fields}
-            WHERE id=? AND status='pending_approval' AND scheduled_at IS NULL
+            WHERE id=? AND owner_user_id=?
+              AND status='pending_approval' AND scheduled_at IS NULL
             """,
-            (*updates.values(), post_id),
+            (*updates.values(), post_id, current_owner),
         )
         if updated.rowcount != 1:
             raise HTTPException(409, "Draft status changed before the edit was saved.")
 
-    log("post_edited", f"Draft #{post_id} edited.")
+    log("post_edited", f"Draft #{post_id} edited.", current_owner)
     return {"ok": True, "status": "pending_approval"}
 
 
 @app.post("/api/posts/{post_id}/regenerate")
-def regenerate_post(post_id: int):
+def regenerate_post(post_id: int, user=Depends(require_user)):
+    current_owner = owner_id(user)
     with connect() as c:
         row = c.execute(
             """
             SELECT p.*,t.source AS trend_source
             FROM posts p
             LEFT JOIN trends t ON t.id=p.trend_id
-            WHERE p.id=?
+            WHERE p.id=? AND p.owner_user_id=?
             """,
-            (post_id,),
+            (post_id, current_owner),
         ).fetchone()
         if not row:
             raise HTTPException(404, "Post not found.")
@@ -1658,8 +2267,8 @@ def regenerate_post(post_id: int):
         existing_images = {
             str(item["image_path"] or "").strip()
             for item in c.execute(
-                "SELECT image_path FROM posts WHERE id!=?",
-                (post_id,),
+                "SELECT image_path FROM posts WHERE id!=? AND owner_user_id=?",
+                (post_id, current_owner),
             ).fetchall()
             if str(item["image_path"] or "").strip()
         }
@@ -1670,34 +2279,40 @@ def regenerate_post(post_id: int):
             row["trend_source"] or "Evergreen content idea",
             excluded_images=existing_images,
             exclude_post_id=post_id,
+            user_id=current_owner,
         )
         with connect() as c:
             updated = c.execute(
                 """
                 UPDATE posts
                 SET caption=?,hashtags=?,image_path=?,error=NULL
-                WHERE id=? AND status='pending_approval' AND scheduled_at IS NULL
+                WHERE id=? AND owner_user_id=?
+                  AND status='pending_approval' AND scheduled_at IS NULL
                 """,
                 (
                     draft["caption"],
                     json.dumps(draft["hashtags"]),
                     draft["image_path"],
                     post_id,
+                    current_owner,
                 ),
             )
             if updated.rowcount != 1:
                 raise HTTPException(409, "Draft status changed before regeneration completed.")
-        log("post_regenerated", f"Draft #{post_id} regenerated.")
+        log("post_regenerated", f"Draft #{post_id} regenerated.", current_owner)
         return {"ok": True, "status": "pending_approval"}
     except HTTPException:
         raise
     except Exception as exc:
         with connect() as c:
             c.execute(
-                "UPDATE posts SET error=? WHERE id=? AND status='pending_approval'",
-                (str(exc)[:1000], post_id),
+                """
+                UPDATE posts SET error=?
+                WHERE id=? AND owner_user_id=? AND status='pending_approval'
+                """,
+                (str(exc)[:1000], post_id, current_owner),
             )
-        log("post_regenerate_error", f"Draft #{post_id}: {exc}")
+        log("post_regenerate_error", f"Draft #{post_id}: {exc}", current_owner)
         raise HTTPException(502, f"Could not regenerate this draft: {exc}")
 
 
@@ -1706,7 +2321,8 @@ def regenerate_post(post_id: int):
 # --------------------------------------------------
 
 @app.post("/api/posts/{post_id}/approve")
-def approve_post(post_id: int):
+def approve_post(post_id: int, user=Depends(require_user)):
+    current_owner = owner_id(user)
     def scheduled_result(scheduled_at):
         return {
             "ok": True,
@@ -1718,35 +2334,45 @@ def approve_post(post_id: int):
     def scheduling_error(message):
         with connect() as c:
             row = c.execute(
-                "SELECT status,scheduled_at FROM posts WHERE id=?",
-                (post_id,),
+                """
+                SELECT status,scheduled_at FROM posts
+                WHERE id=? AND owner_user_id=?
+                """,
+                (post_id, current_owner),
             ).fetchone()
+            if not row:
+                raise HTTPException(404, "Post not found.")
             if row and row["scheduled_at"] and row["status"] in ("approved", "scheduled"):
                 c.execute(
                     """
                     UPDATE posts SET status='scheduled',error=NULL
-                    WHERE id=? AND status='approved' AND scheduled_at=?
+                    WHERE id=? AND owner_user_id=?
+                      AND status='approved' AND scheduled_at=?
                     """,
-                    (post_id, row["scheduled_at"]),
+                    (post_id, current_owner, row["scheduled_at"]),
                 )
                 return scheduled_result(row["scheduled_at"])
             c.execute(
                 """
                 UPDATE posts
                 SET error=?
-                WHERE id=? AND status IN ('pending_approval','approved')
+                WHERE id=? AND owner_user_id=?
+                  AND status IN ('pending_approval','approved')
                   AND scheduled_at IS NULL
                 """,
-                (message, post_id),
+                (message, post_id, current_owner),
             )
-        log("post_approval_schedule_error", f"Post #{post_id}: {message}")
+        log("post_approval_schedule_error", f"Post #{post_id}: {message}", current_owner)
         raise HTTPException(503, message)
 
     for _ in range(3):
         with connect() as c:
             row = c.execute(
-                "SELECT status,scheduled_at FROM posts WHERE id=?",
-                (post_id,),
+                """
+                SELECT status,scheduled_at FROM posts
+                WHERE id=? AND owner_user_id=?
+                """,
+                (post_id, current_owner),
             ).fetchone()
 
         if not row:
@@ -1760,13 +2386,14 @@ def approve_post(post_id: int):
                 c.execute(
                     """
                     UPDATE posts SET status='scheduled',error=NULL
-                    WHERE id=? AND status='approved' AND scheduled_at=?
+                    WHERE id=? AND owner_user_id=?
+                      AND status='approved' AND scheduled_at=?
                     """,
-                    (post_id, row["scheduled_at"]),
+                    (post_id, current_owner, row["scheduled_at"]),
                 )
             return scheduled_result(row["scheduled_at"])
 
-        slots = next_schedule_slots(1)
+        slots = next_schedule_slots(1, current_owner)
         if not slots:
             return scheduling_error(
                 "No available schedule slots were found. Please retry approval later."
@@ -1778,10 +2405,10 @@ def approve_post(post_id: int):
                 """
                 SELECT id FROM posts
                 WHERE id!=? AND status IN ('approved','scheduled','publishing')
-                  AND scheduled_at=?
+                  AND scheduled_at=? AND owner_user_id=?
                 LIMIT 1
                 """,
-                (post_id, selected),
+                (post_id, selected, current_owner),
             ).fetchone()
             if overlap:
                 continue
@@ -1790,10 +2417,11 @@ def approve_post(post_id: int):
                 """
                 UPDATE posts
                 SET status='scheduled',scheduled_at=?,recommended_at=?,error=NULL
-                WHERE id=? AND status IN ('pending_approval','approved')
+                WHERE id=? AND owner_user_id=?
+                  AND status IN ('pending_approval','approved')
                   AND scheduled_at IS NULL
                 """,
-                (selected, selected, post_id),
+                (selected, selected, post_id, current_owner),
             )
             if result.rowcount == 1:
                 break
@@ -1802,8 +2430,8 @@ def approve_post(post_id: int):
             "Could not reserve an available schedule slot. Please retry approval."
         )
 
-    log("post_approved", f"Post #{post_id}")
-    log("post_scheduled", f"Post #{post_id} scheduled for {selected}")
+    log("post_approved", f"Post #{post_id}", current_owner)
+    log("post_scheduled", f"Post #{post_id} scheduled for {selected}", current_owner)
     return scheduled_result(selected)
 
 
@@ -1812,21 +2440,23 @@ def approve_post(post_id: int):
 # --------------------------------------------------
 
 @app.post("/api/posts/{post_id}/reject")
-def reject_post(post_id: int):
+def reject_post(post_id: int, user=Depends(require_user)):
+    current_owner = owner_id(user)
     with connect() as c:
         result = c.execute(
             """
             UPDATE posts
             SET status='rejected',error=NULL
-            WHERE id=? AND status IN ('pending_approval','approved','scheduled')
+            WHERE id=? AND owner_user_id=?
+              AND status IN ('pending_approval','approved','scheduled')
             """,
-            (post_id,)
+            (post_id, current_owner)
         )
 
         if result.rowcount != 1:
             exists = c.execute(
-                "SELECT id FROM posts WHERE id=?",
-                (post_id,)
+                "SELECT id FROM posts WHERE id=? AND owner_user_id=?",
+                (post_id, current_owner)
             ).fetchone()
 
             if not exists:
@@ -1837,7 +2467,7 @@ def reject_post(post_id: int):
                 "Post is not pending approval."
             )
 
-    log("post_rejected", f"Post #{post_id}")
+    log("post_rejected", f"Post #{post_id}", current_owner)
 
     return {
         "ok": True,
@@ -1850,7 +2480,8 @@ def reject_post(post_id: int):
 # --------------------------------------------------
 
 @app.post("/api/posts/{post_id}/reschedule")
-def reschedule(post_id: int, payload: dict):
+def reschedule(post_id: int, payload: dict, user=Depends(require_user)):
+    current_owner = owner_id(user)
     scheduled_at = str(payload.get("scheduled_at") or "").strip()
     if not scheduled_at:
         raise HTTPException(422, "scheduled_at is required.")
@@ -1870,8 +2501,8 @@ def reschedule(post_id: int, payload: dict):
 
     with connect() as c:
         row = c.execute(
-            "SELECT id,status FROM posts WHERE id=?",
-            (post_id,),
+            "SELECT id,status FROM posts WHERE id=? AND owner_user_id=?",
+            (post_id, current_owner),
         ).fetchone()
         if not row:
             raise HTTPException(404, "Post not found.")
@@ -1885,10 +2516,10 @@ def reschedule(post_id: int, payload: dict):
             """
             SELECT id FROM posts
             WHERE id!=? AND status IN ('approved','scheduled','publishing')
-              AND scheduled_at=? 
+              AND scheduled_at=? AND owner_user_id=?
             LIMIT 1
             """,
-            (post_id, selected.isoformat()),
+            (post_id, selected.isoformat(), current_owner),
         ).fetchone()
         if overlap:
             raise HTTPException(409, "This posting time is already in use.")
@@ -1898,12 +2529,13 @@ def reschedule(post_id: int, payload: dict):
             UPDATE posts
             SET scheduled_at=?, recommended_at=?,
                 status='scheduled', error=NULL
-            WHERE id=? AND status IN ('approved','scheduled')
+            WHERE id=? AND owner_user_id=?
+              AND status IN ('approved','scheduled')
             """,
-            (selected.isoformat(), selected.isoformat(), post_id),
+            (selected.isoformat(), selected.isoformat(), post_id, current_owner),
         )
 
-    log("post_scheduled", f"Post #{post_id} scheduled for {selected.isoformat()}")
+    log("post_scheduled", f"Post #{post_id} scheduled for {selected.isoformat()}", current_owner)
     return {
         "ok": True,
         "status": "scheduled",
@@ -1917,11 +2549,13 @@ def reschedule(post_id: int, payload: dict):
 # --------------------------------------------------
 
 @app.post("/api/posts/{post_id}/publish-now")
-def publish_now_immediately(post_id: int):
+def publish_now_immediately(post_id: int, user=Depends(require_user)):
+    current_owner = owner_id(user)
+    account = account_for_owner(current_owner, with_token=True)
     with connect() as c:
         row = c.execute(
-            "SELECT * FROM posts WHERE id=?",
-            (post_id,)
+            "SELECT * FROM posts WHERE id=? AND owner_user_id=?",
+            (post_id, current_owner)
         ).fetchone()
 
         if not row:
@@ -1937,10 +2571,10 @@ def publish_now_immediately(post_id: int):
             """
             UPDATE posts
             SET status='publishing',error=NULL
-            WHERE id=?
+            WHERE id=? AND owner_user_id=?
             AND status IN ('approved','scheduled')
             """,
-            (post_id,)
+            (post_id, current_owner)
         )
 
         if updated.rowcount != 1:
@@ -1952,7 +2586,15 @@ def publish_now_immediately(post_id: int):
     try:
         # Immediate publishing does not wait for schedule time.
         # Only Instagram publishing is implemented.
-        result = publish_post(dict(row))
+        result = publish_post(
+            dict(row),
+            access_token=account["access_token"],
+            ig_user_id=account["ig_user_id"],
+            image_url=signed_media_url(
+                current_owner,
+                Path(row["image_path"]).name,
+            ),
+        )
 
         with connect() as c:
             c.execute(
@@ -1962,18 +2604,20 @@ def publish_now_immediately(post_id: int):
                     instagram_id=?,
                     published_at=?,
                     error=NULL
-                WHERE id=? AND status='publishing'
+                WHERE id=? AND owner_user_id=? AND status='publishing'
                 """,
                 (
                     result.get("instagram_id"),
                     now().isoformat(),
-                    post_id
+                    post_id,
+                    current_owner,
                 )
             )
 
         log(
             "post_published_now",
-            f"Instagram post #{post_id}"
+            f"Instagram post #{post_id}",
+            current_owner,
         )
 
         return {
@@ -1989,14 +2633,15 @@ def publish_now_immediately(post_id: int):
                 """
                 UPDATE posts
                 SET status='failed',error=?
-                WHERE id=? AND status='publishing'
+                WHERE id=? AND owner_user_id=? AND status='publishing'
                 """,
-                (str(exc)[:1000], post_id)
+                (str(exc)[:1000], post_id, current_owner)
             )
 
         log(
             "publish_error",
-            f"Post #{post_id}: {exc}"
+            f"Post #{post_id}: {exc}",
+            current_owner,
         )
 
         raise HTTPException(

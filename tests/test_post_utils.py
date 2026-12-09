@@ -15,6 +15,8 @@ from post_utils import (
 )
 from publisher import publish_post
 
+TEST_USER = {"user_id": "test-user"}
+
 
 class PostHashtagTests(unittest.TestCase):
     def test_normalizes_and_deduplicates_tags_case_insensitively(self):
@@ -139,7 +141,7 @@ class PublisherTests(unittest.TestCase):
                     "caption": caption,
                     "hashtags": ["launch", "AI", "ai"],
                     "image_path": "/media/post.png",
-                })
+                }, access_token="test-token", ig_user_id="test-account")
 
         self.assertEqual(result, {"instagram_id": "instagram-id"})
         media_payload = post_request.call_args_list[0].kwargs["data"]
@@ -164,9 +166,13 @@ class PostNowWorkflowTests(unittest.TestCase):
         }
 
         with patch.object(app, "connect", return_value=connection):
-            with patch.object(app, "publish_post") as publish:
-                with self.assertRaises(HTTPException) as error:
-                    app.publish_now_immediately(9)
+            with patch.object(app, "account_for_owner", return_value={
+                "access_token": "test-token", "ig_user_id": "test-account"
+            }):
+                with patch.object(app, "signed_media_url", return_value="https://trendpilot.example/signed"):
+                    with patch.object(app, "publish_post") as publish:
+                        with self.assertRaises(HTTPException) as error:
+                            app.publish_now_immediately(9, TEST_USER)
 
         self.assertEqual(error.exception.status_code, 409)
         publish.assert_not_called()
@@ -178,6 +184,7 @@ class PostNowWorkflowTests(unittest.TestCase):
             "caption": "Post #Launch",
             "hashtags": '["AI"]',
             "image_path": "/media/post.png",
+            "owner_user_id": "test-user",
         }
         claim_connection = MagicMock()
         claim_connection.__enter__.return_value = claim_connection
@@ -194,13 +201,22 @@ class PostNowWorkflowTests(unittest.TestCase):
         with patch.object(
             app, "connect", side_effect=[claim_connection, finish_connection]
         ):
-            with patch.object(app, "publish_post", return_value={
-                "instagram_id": "published-id"
-            }) as publish:
-                with patch.object(app, "log"):
-                    result = app.publish_now_immediately(9)
+            with patch.object(app, "account_for_owner", return_value={
+                "access_token": "test-token", "ig_user_id": "test-account"
+            }):
+                with patch.object(app, "signed_media_url", return_value="https://trendpilot.example/signed"):
+                    with patch.object(app, "publish_post", return_value={
+                        "instagram_id": "published-id"
+                    }) as publish:
+                        with patch.object(app, "log"):
+                            result = app.publish_now_immediately(9, TEST_USER)
 
-        publish.assert_called_once_with(row)
+        publish.assert_called_once_with(
+            row,
+            access_token="test-token",
+            ig_user_id="test-account",
+            image_url="https://trendpilot.example/signed",
+        )
         self.assertEqual(result["status"], "published")
         self.assertEqual(result["instagram_id"], "published-id")
 
@@ -214,8 +230,8 @@ class CalendarPersistenceTests(unittest.TestCase):
                     connection.execute(
                         """
                         INSERT INTO posts(
-                            topic,caption,hashtags,image_path,status,created_at
-                        ) VALUES(?,?,?,?,?,?)
+                            topic,caption,hashtags,image_path,status,created_at,owner_user_id
+                        ) VALUES(?,?,?,?,?,?,?)
                         """,
                         (
                             "Approval test",
@@ -224,15 +240,16 @@ class CalendarPersistenceTests(unittest.TestCase):
                             "/media/approval.png",
                             "pending_approval",
                             app.now().isoformat(),
+                            "test-user",
                         ),
                     )
 
-                result = app.approve_post(1)
-                repeated_result = app.approve_post(1)
+                result = app.approve_post(1, TEST_USER)
+                repeated_result = app.approve_post(1, TEST_USER)
                 post_date = app.datetime.fromisoformat(
                     result["scheduled_at"]
                 ).date().isoformat()
-                calendar = app.calendar_posts(post_date, post_date)
+                calendar = app.calendar_posts(post_date, post_date, TEST_USER)
 
                 with app.connect() as connection:
                     post = connection.execute(
@@ -253,15 +270,15 @@ class CalendarPersistenceTests(unittest.TestCase):
                 with app.connect() as connection:
                     connection.execute(
                         """
-                        INSERT INTO posts(status,created_at)
-                        VALUES(?,?)
+                        INSERT INTO posts(status,created_at,owner_user_id)
+                        VALUES(?,?,?)
                         """,
-                        ("pending_approval", app.now().isoformat()),
+                        ("pending_approval", app.now().isoformat(), "test-user"),
                     )
 
                 with patch.object(app, "next_schedule_slots", return_value=[]):
                     with self.assertRaises(HTTPException) as error:
-                        app.approve_post(1)
+                        app.approve_post(1, TEST_USER)
 
                 with app.connect() as connection:
                     post = connection.execute(
@@ -282,8 +299,8 @@ class CalendarPersistenceTests(unittest.TestCase):
                     connection.execute(
                         """
                         INSERT INTO posts(
-                            topic,caption,hashtags,image_path,status,created_at
-                        ) VALUES(?,?,?,?,?,?)
+                            topic,caption,hashtags,image_path,status,created_at,owner_user_id
+                        ) VALUES(?,?,?,?,?,?,?)
                         """,
                         (
                             "Calendar test",
@@ -292,6 +309,7 @@ class CalendarPersistenceTests(unittest.TestCase):
                             "/media/calendar.png",
                             "approved",
                             app.now().isoformat(),
+                            "test-user",
                         ),
                     )
                 connection.close()
@@ -299,8 +317,9 @@ class CalendarPersistenceTests(unittest.TestCase):
                 result = app.reschedule(
                     1,
                     {"scheduled_at": scheduled.isoformat()},
+                    TEST_USER,
                 )
-                calendar = app.calendar_posts(post_date, post_date)
+                calendar = app.calendar_posts(post_date, post_date, TEST_USER)
 
             self.assertEqual(result["status"], "scheduled")
             self.assertEqual(len(calendar["posts"]), 1)

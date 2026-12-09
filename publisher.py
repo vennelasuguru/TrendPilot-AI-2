@@ -4,23 +4,25 @@ import requests
 from pathlib import Path
 GRAPH = "https://graph.facebook.com"
 def publishing_status():
-    token = os.getenv("META_ACCESS_TOKEN", "")
-    ig = os.getenv("IG_USER_ID", "")
     auto = os.getenv("AUTO_PUBLISH", "false").lower() in ("1", "true", "yes", "on")
     return {
         "auto_publish": auto,
         "targets": ["instagram"],
-        "instagram_configured": bool(token and ig),
+        "instagram_configured": bool(
+            os.getenv("META_APP_ID", "")
+            and os.getenv("META_APP_SECRET", "")
+            and os.getenv("META_LOGIN_CONFIG_ID", "")
+        ),
         "public_base_url_configured": os.getenv("PUBLIC_BASE_URL", "").startswith("https://"),
         "api_version": os.getenv("META_API_VERSION", "v26.0"),
     }
-def publish_post(post):
-    token = os.getenv("META_ACCESS_TOKEN", "")
-    ig = os.getenv("IG_USER_ID", "")
+def publish_post(post, *, access_token, ig_user_id, image_url=None):
+    token = str(access_token or "").strip()
+    ig = str(ig_user_id or "").strip()
     base = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
     version = os.getenv("META_API_VERSION", "v26.0")
     if not token:
-        raise RuntimeError("META_ACCESS_TOKEN is missing.")
+        raise RuntimeError("The user's Instagram authorization token is missing.")
     if not ig:
         raise RuntimeError("IG_USER_ID is missing.")
     if not base.startswith("https://"):
@@ -43,7 +45,11 @@ def publish_post(post):
         part for part in (caption, hashtag_text) if part
     )
     image_path = str(post.get("image_path") or "")
-    if image_path.startswith("https://"):
+    if image_url:
+        if not str(image_url).startswith("https://"):
+            raise RuntimeError("Instagram requires an HTTPS image URL.")
+        image_url = str(image_url)
+    elif image_path.startswith("https://"):
         image_url = image_path
     elif image_path.startswith("http://"):
         raise RuntimeError("Instagram requires an HTTPS image URL.")

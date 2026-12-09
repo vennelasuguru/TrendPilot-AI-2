@@ -22,8 +22,12 @@ Copy `.env.example` to `.env` if needed and provide the relevant credentials. Th
 - `IMAGE_API_KEY`, `IMAGE_BASE_URL`, `IMAGE_MODEL`: OpenAI-compatible image generation fallback.
 - `UNSPLASH_ACCESS_KEY`: optional Unsplash image source.
 - `PIXABAY_API_KEY` / `PEXELS_API_KEY`: optional existing stock image providers.
-- `META_ACCESS_TOKEN`, `IG_USER_ID`, `META_API_VERSION`: Instagram publishing credentials.
-- `PUBLIC_BASE_URL`: public HTTPS image URL for Instagram publishing.
+- `META_APP_ID`, `META_APP_SECRET`, `META_LOGIN_CONFIG_ID`, `META_API_VERSION`: server-only Meta Login for Business OAuth settings. The Login for Business configuration controls requested permissions. OAuth credentials and per-user access tokens are never sent to the browser.
+- TrendPilot uses the Facebook Login for Business configuration flow (`www.facebook.com/{version}/dialog/oauth`) and exchanges its code at `graph.facebook.com/{version}/oauth/access_token`. This is distinct from the separate Instagram API with Instagram Login flow; do not mix the products' app IDs or endpoints.
+- `INSTAGRAM_REDIRECT_URI`: exact HTTPS OAuth callback registered in Meta, for example `https://dorsal-surname-guise.ngrok-free.dev/auth/instagram/callback`. If unset, the app retains the legacy callback derived from `PUBLIC_BASE_URL`.
+- `TOKEN_ENCRYPTION_KEY`: stable Fernet key used to encrypt connected-account tokens at rest. Generate it with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` and store it as a secret. Do not rotate or lose it without first re-encrypting stored tokens.
+- `IG_USER_ID`: optional legacy migration hint. Existing posts are attached only after an authorized Instagram account ID exactly matches this value. It is not used as a shared account or publishing credential.
+- `PUBLIC_BASE_URL`: public HTTPS image URL for Instagram publishing and, only when `INSTAGRAM_REDIRECT_URI` is unset, the base for the OAuth callback.
 - `DATABASE_URL`: optional PostgreSQL connection URL. Leave unset locally to keep using `data/trendpilot.db`.
 - `TRENDPILOT_DATA_DIR`: optional persistent storage root. On Render, set it to the mounted disk path (for example, `/var/data`); images are stored in its `outputs` subdirectory.
 - `MEDIA_MIGRATION_TOKEN`: temporary secret used only to upload existing local images during the migration below. Remove it from Render after migration.
@@ -33,6 +37,20 @@ Copy `.env.example` to `.env` if needed and provide the relevant credentials. Th
 - `PORT=8502`: local web server port.
 
 Never commit or share `.env` credentials. Do not put API keys in the UI or logs.
+
+## Instagram sign-in and account isolation
+
+1. In the Meta Developer dashboard, configure the existing Login for Business setup with the Instagram permissions needed by the selected API features. Add the exact value of `INSTAGRAM_REDIRECT_URI` to the OAuth redirect allow-list.
+2. Set `META_APP_ID`, `META_APP_SECRET`, `META_LOGIN_CONFIG_ID`, `INSTAGRAM_REDIRECT_URI`, and `PUBLIC_BASE_URL` in the server environment. Generate `TOKEN_ENCRYPTION_KEY` once and keep it stable across restarts and deployments.
+3. Users select **Continue with Instagram** and authorize on Meta. TrendPilot validates one-time OAuth state against a browser-bound nonce, exchanges the code on the server, and stores the authorized account token encrypted in the database.
+4. The app creates an independent server-side session using an opaque, hashed session ID in an HttpOnly cookie. State-changing requests also require a CSRF token. Logout revokes that session.
+5. Account posts, media, schedules, analytics, and publishing are scoped to the connected Instagram identity. The scheduler uses each account's own encrypted token. Instagram receives only short-lived, signed HTTPS media URLs when it fetches an image for publishing.
+
+When testing through ngrok, open TrendPilot using the ngrok HTTPS hostname, not `localhost`; the browser-bound OAuth nonce cookie is host-only and will not be sent from a localhost login to an ngrok callback.
+
+Each Meta authorization must resolve to exactly one connected professional Instagram account. If the Login for Business configuration returns no account or multiple accounts, TrendPilot fails the sign-in rather than selecting one silently.
+
+Database startup adds the account/session tables and nullable post/activity ownership fields without deleting existing rows. Existing posts remain unassigned until a successful OAuth identity matches the configured `IG_USER_ID`; unassigned rows are hidden from users and excluded from publishing. Back up the database before deployment, and keep the encryption key backed up separately from the database.
 
 ## Run on Windows
 
