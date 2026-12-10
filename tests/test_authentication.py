@@ -1,12 +1,14 @@
 import os
 import tempfile
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 from unittest.mock import MagicMock, patch
 
 from cryptography.fernet import Fernet
 from fastapi import HTTPException, Response
+from PIL import Image
 from starlette.requests import Request
 
 import app
@@ -117,8 +119,8 @@ class AuthenticationTests(unittest.TestCase):
                         user_id,
                     ),
                 )
-        (self.outputs / "a.png").write_bytes(b"image-a")
-        (self.outputs / "b.png").write_bytes(b"image-b")
+        Image.new("RGB", (4, 4), "red").save(self.outputs / "a.png")
+        Image.new("RGB", (4, 4), "blue").save(self.outputs / "b.png")
 
     def test_tokens_are_encrypted_and_session_is_revocable(self):
         with app.connect() as connection:
@@ -255,6 +257,7 @@ class AuthenticationTests(unittest.TestCase):
     def test_signed_media_is_time_limited_and_owner_bound(self):
         signed = urlsplit(app.signed_media_url("user-a", "a.png"))
         signed_query = {key: values[0] for key, values in parse_qs(signed.query).items()}
+        self.assertEqual(signed_query["format"], "instagram")
         signed_request = make_request(path="/media/a.png", query=urlencode(signed_query))
         response = app.media("a.png", signed_request)
         self.assertEqual(Path(response.path), self.outputs / "a.png")
@@ -262,6 +265,20 @@ class AuthenticationTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as error:
             app.media("b.png", signed_request)
         self.assertEqual(error.exception.status_code, 404)
+
+    def test_signed_instagram_media_endpoint_serves_jpeg(self):
+        Image.new("RGB", (1024, 1536), "navy").save(self.outputs / "a.png")
+        signed = urlsplit(app.signed_media_url("user-a", "a.png"))
+        signed_query = {key: values[0] for key, values in parse_qs(signed.query).items()}
+        signed_request = make_request(
+            path="/media/a.png",
+            query=urlencode(signed_query),
+        )
+
+        response = app.media("a.png", signed_request, format="instagram")
+
+        self.assertEqual(response.media_type, "image/jpeg")
+        self.assertTrue(response.body.startswith(b"\xff\xd8\xff"))
 
     def _session_cookie(self, user_id):
         with app.connect() as connection:
@@ -293,6 +310,153 @@ class AuthenticationTests(unittest.TestCase):
             result = app.instagram_insights(user=USER_A)
         self.assertFalse(result["connected"])
         self.assertEqual(result["reason"], "Authorization revoked")
+
+    def test_insights_use_total_value_data_and_cache_real_media_posts(self):
+        published_at = (app.now() - timedelta(days=2)).isoformat()
+        account_values = {
+            "views": 200,
+            "reach": 100,
+            "accounts_engaged": 60,
+            "likes": 30,
+            "comments": 5,
+            "shares": 2,
+            "saves": 3,
+            "total_interactions": 40,
+        }
+        media_values = {
+            "views": 80,
+            "reach": 50,
+            "shares": 2,
+            "saved": 1,
+            "total_interactions": 12,
+        }
+        requests_seen = []
+
+        def graph_response(path, params, token):
+            requests_seen.append((path, params, token))
+            if path == "instagram-a":
+                return ({
+                    "id": "instagram-a",
+                    "username": "account_a",
+                    "followers_count": 150,
+                    "media_count": 1,
+                }, None)
+            if path == "instagram-a/insights":
+                metric = params["metric"]
+                if metric == "follows_and_unfollows":
+                    return ({
+                        "data": [{
+                            "name": metric,
+                            "total_value": {
+                                "value": {
+                                    "follower_count": 9,
+                                    "unfollower_count": 4,
+                                },
+                            },
+                        }],
+                    }, None)
+                if metric in ("profile_views", "website_clicks"):
+                    value = 12 if metric == "profile_views" else 4
+                    return ({
+                        "data": [{
+                            "name": metric,
+                            "total_value": {"value": value},
+                        }],
+                    }, None)
+                return ({
+                    "data": [
+                        {
+                            "name": name,
+                            "total_value": {"value": account_values[name]},
+                        }
+                        for name in metric.split(",")
+                    ],
+                }, None)
+            if path == "instagram-a/media":
+                return ({
+                    "data": [{
+                        "id": "media-a",
+                        "caption": "Original Instagram caption",
+                        "media_type": "IMAGE",
+                        "media_url": "https://cdn.example/original.jpg",
+                        "timestamp": published_at,
+                        "like_count": 9,
+                        "comments_count": 2,
+                    }, {
+                        "id": "media-a",
+                        "caption": "Duplicate media row",
+                        "media_type": "IMAGE",
+                        "media_url": "https://cdn.example/duplicate.jpg",
+                        "timestamp": published_at,
+                        "like_count": 100,
+                        "comments_count": 100,
+                    }],
+                }, None)
+            if path == "media-a/insights":
+                return ({
+                    "data": [
+                        {"name": name, "total_value": {"value": media_values[name]}}
+                        for name in params["metric"].split(",")
+                    ],
+                }, None)
+            return None, "Unexpected test Graph request."
+
+        with patch.object(app, "_graph_get", side_effect=graph_response):
+            result = app.instagram_insights(days=7, user=USER_A)
+            request_count = len(requests_seen)
+            range_result = app.instagram_insights(days=30, user=USER_A)
+            range_request_count = len(requests_seen)
+            ninety_day_result = app.instagram_insights(days=90, user=USER_A)
+            ninety_day_request_count = len(requests_seen)
+            cached = app.instagram_insights(days=90, user=USER_A)
+
+        self.assertTrue(result["connected"])
+        self.assertEqual(result["account"]["followers_count"], 150)
+        self.assertEqual(result["metrics"]["views"][-1]["value"], 200)
+        self.assertEqual(result["metrics"]["likes"][-1]["value"], 9)
+        self.assertEqual(result["metrics"]["comments"][-1]["value"], 2)
+        self.assertEqual(result["metrics"]["website_clicks"][-1]["value"], 4)
+        self.assertEqual(result["metrics"]["profile_views"][-1]["value"], 12)
+        self.assertEqual(result["metrics"]["follower_growth"][-1]["value"], 5)
+        self.assertEqual(result["metrics"]["engagement_rate"][-1]["value"], 40)
+        self.assertEqual(result["published_posts"][0]["caption"], "Original Instagram caption")
+        self.assertEqual(result["published_posts"][0]["insights"]["views"], 80)
+        self.assertEqual(len(result["published_posts"]), 1)
+        self.assertEqual(result["performance"][0]["date"], published_at[:10])
+        self.assertEqual(result["performance"][0]["likes"], 9)
+        self.assertNotIn("impressions", result["metrics"])
+        self.assertIn(
+            "impressions",
+            {item["metric"] for item in result["unavailable"]},
+        )
+        self.assertEqual(range_result["requested_days"], 30)
+        self.assertFalse(any(
+            "/media" in path or path == "media-a/insights"
+            for path, _, _ in requests_seen[request_count:range_request_count]
+        ))
+        self.assertEqual(ninety_day_result["metrics"]["views"][-1]["value"], 600)
+        self.assertEqual(ninety_day_result["metrics"]["website_clicks"][-1]["value"], 12)
+        self.assertNotIn("reach", ninety_day_result["metrics"])
+        self.assertIn(
+            "cannot be summed",
+            next(
+                item["reason"] for item in ninety_day_result["unavailable"]
+                if item["metric"] == "reach"
+            ),
+        )
+        self.assertFalse(any(
+            "/media" in path or path == "media-a/insights"
+            for path, _, _ in requests_seen[range_request_count:ninety_day_request_count]
+        ))
+        self.assertTrue(cached["cached"])
+        self.assertEqual(cached["metrics"], ninety_day_result["metrics"])
+        self.assertEqual(len(requests_seen), ninety_day_request_count)
+        account_insight_request = next(
+            request for request in requests_seen
+            if request[0] == "instagram-a/insights"
+            and "," in request[1]["metric"]
+        )
+        self.assertEqual(account_insight_request[1]["metric_type"], "total_value")
 
     def test_authentication_and_csrf_are_required(self):
         with self.assertRaises(HTTPException) as error:

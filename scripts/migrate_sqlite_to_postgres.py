@@ -19,6 +19,9 @@ TABLES = (
     "trend_history",
     "automation_state",
     "daily_generation_runs",
+    "suggested_posts",
+    "instagram_performance_cache",
+    "suggestion_generation_runs",
 )
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 
@@ -174,7 +177,7 @@ def migrate(source_path):
                 skipped = 0
                 for row in rows:
                     values = dict(row)
-                    if table == "posts":
+                    if table in ("posts", "suggested_posts"):
                         values["image_path"] = migrate_image(
                             values.get("image_path"),
                             source_outputs,
@@ -191,7 +194,7 @@ def migrate(source_path):
                         skipped += 1
                 counts[table] = (inserted, skipped)
 
-            for table in ("trends", "posts", "activity", "trend_history"):
+            for table in ("trends", "posts", "suggested_posts", "activity", "trend_history"):
                 target.raw.execute(
                     f"""
                     SELECT setval(

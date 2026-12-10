@@ -32,10 +32,10 @@ def publish_post(post, *, access_token, ig_user_id, image_url=None):
     if isinstance(tags, str):
         try:
             tags = json.loads(tags)
-        except Exception:
-            tags = []
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise RuntimeError("Stored Instagram hashtags are not valid JSON.") from exc
     if not isinstance(tags, list):
-        tags = []
+        raise RuntimeError("Stored Instagram hashtags must be a list.")
     hashtag_text = " ".join(
         tag if str(tag).startswith("#") else f"#{tag}"
         for tag in tags
@@ -44,6 +44,12 @@ def publish_post(post, *, access_token, ig_user_id, image_url=None):
     full_caption = "\n\n".join(
         part for part in (caption, hashtag_text) if part
     )
+    if len(full_caption) > 2200:
+        raise RuntimeError("Instagram captions must be 2,200 characters or fewer.")
+
+    def response_text(response, limit):
+        return str(response.text or "").replace(token, "[redacted]")[:limit]
+
     image_path = str(post.get("image_path") or "")
     if image_url:
         if not str(image_url).startswith("https://"):
@@ -78,11 +84,14 @@ def publish_post(post, *, access_token, ig_user_id, image_url=None):
         if not create.ok:
             raise RuntimeError(
                 f"Instagram media creation failed ({create.status_code}): "
-                f"{create.text[:1500]}"
+                f"{response_text(create, 1500)}"
             )
-        creation_id = create.json().get("id")
+        try:
+            creation_id = create.json().get("id")
+        except (ValueError, AttributeError) as exc:
+            raise RuntimeError("Instagram returned invalid media-creation JSON.") from exc
         if not creation_id:
-            raise RuntimeError(f"Instagram returned no creation ID: {create.text[:1000]}")
+            raise RuntimeError(f"Instagram returned no creation ID: {response_text(create, 1000)}")
         publish = requests.post(
             f"{GRAPH}/{version}/{ig}/media_publish",
             data={
@@ -94,11 +103,14 @@ def publish_post(post, *, access_token, ig_user_id, image_url=None):
         if not publish.ok:
             raise RuntimeError(
                 f"Instagram media publishing failed ({publish.status_code}): "
-                f"{publish.text[:1500]}"
+                f"{response_text(publish, 1500)}"
             )
-        instagram_id = publish.json().get("id")
+        try:
+            instagram_id = publish.json().get("id")
+        except (ValueError, AttributeError) as exc:
+            raise RuntimeError("Instagram returned invalid media-publishing JSON.") from exc
         if not instagram_id:
-            raise RuntimeError(f"Instagram returned no published ID: {publish.text[:1000]}")
+            raise RuntimeError(f"Instagram returned no published ID: {response_text(publish, 1000)}")
         return {"instagram_id": instagram_id}
     except requests.RequestException as exc:
         raise RuntimeError(f"Instagram connection error: {exc}") from exc

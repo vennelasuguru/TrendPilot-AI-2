@@ -64,10 +64,10 @@ function renderPostsPage(container) {
       <div class="posts-page">
         <div class="posts-summary">
           <div class="posts-stat"><b>${counts.all}</b><small>Total Posts</small></div>
-          <div class="posts-stat"><b>${counts.pending_approval}</b><small>Awaiting Approval</small></div>
+    
           <div class="posts-stat"><b>${counts.scheduled}</b><small>Scheduled</small></div>
           <div class="posts-stat"><b>${counts.published}</b><small>Published</small></div>
-          <div class="posts-stat"><b>${counts.failed}</b><small>Failed</small></div>
+          
         </div>
         <div class="posts-toolbar">
           <div class="posts-filters">
