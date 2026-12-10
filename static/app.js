@@ -835,7 +835,7 @@ function renderPosts() {
     const statusBadge = showStatusBadge
       ? `<span class="post-status ${esc(status.toLowerCase().replace(/[^a-z0-9_-]/g, "-"))}">${esc(status.replaceAll("_"," ").replace(/\b\w/g, letter => letter.toUpperCase()))}</span>`
       : "";
-    return `<article class="post-management-card">${image}<div class="post-management-body">${statusBadge}<b>${esc(p.topic||"Untitled Post")}</b><small>Created ${dateLabel(p.created_at)}</small>${scheduledDate}${status==="failed"&&p.error?`<small class="post-management-error">${/2207051|application request limit reached|action is blocked/i.test(String(p.error))?"Instagram temporarily blocked publishing for this account. Please wait before trying again. Avoid repeated publish attempts.":esc(p.error)}</small>`:""}<div class="post-actions">${actions}</div></div></article>`;
+    return `<article class="post-management-card">${image}<div class="post-management-body">${statusBadge}<b>${esc(p.topic||"Untitled Post")}</b><small>Created ${dateLabel(p.created_at)}</small>${scheduledDate}<div class="post-actions">${actions}</div></div></article>`;
   }).join(""):'<div class="empty-block">No posts found.</div>'}</section>`;
 }
 
