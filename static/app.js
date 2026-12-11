@@ -26,7 +26,19 @@ async function api(url, options = {}) {
   if (!response.ok) throw new Error(data.detail || "Request failed");
   return data;
 }
+window.toggleLoginInstructions = function () {
+    const content = document.getElementById("loginInstructions");
+    const dropdown = document.querySelector(".login-help-dropdown");
 
+    if (!content || !dropdown) {
+        console.error("Login instructions panel not found");
+        return;
+    }
+
+    content.hidden = !content.hidden;
+
+    dropdown.classList.toggle("active", !content.hidden);
+};
 function showLogin(message = "") {
   state.authenticated = false;
   state.csrfToken = "";
@@ -437,7 +449,7 @@ function renderDashboard() {
         <div class="recent-grid">${recent.length ? recent.map((post,index)=>postCardMini(post,index)).join("") : `<div class="empty-block">${state.insightsLoading ? "Loading recent Instagram posts…" : "No published Instagram posts found."}</div>`}</div>
       </article>
     </section>
-    <section class="panel trending-today"><div class="section-head"><div><h2>Trending Topics Today</h2></div><button class="link-btn" onclick="navigate('trends')">View More →</button></div><div class="topic-pills">${trends.slice(0,8).map(t=>`<button onclick="navigate('trends')">${esc(t.topic)}</button>`).join("") || '<span class="empty-inline">No trending topics discovered yet.</span>'}</div></section>`;
+    <section class="panel trending-today"><div class="section-head"><div><h2>Trending Topics Today</h2></div><button class="link-btn" onclick="navigate('trends')">View More →</button></div><div class="topic-pills">${trends.slice(0,8).map(t=>`<button onclick="navigate('trends')">${esc(t.display_title||t.topic)}</button>`).join("") || '<span class="empty-inline">No trending topics discovered yet.</span>'}</div></section>`;
 }
 
 function unavailableReason(data, metric) {
@@ -796,7 +808,9 @@ function renderTrends() {
     let tags=[];
     try { tags=typeof t.hashtags==="string"?JSON.parse(t.hashtags||"[]"): (t.hashtags||[]); } catch {}
     const tagText=tags.slice(0,6).map(tag=>`#${esc(tag)}`).join(" ");
-    return `<article><span>${i+1}</span><div><b>${esc(t.topic)}</b><small>${esc(t.source||"Trend source")} · ${esc(t.category||"Trending")}</small><small>${tagText||"Suggested hashtags unavailable"} · Discovered ${esc(t.discovered_at?dateLabel(t.discovered_at)+" "+timeLabel(t.discovered_at):"Recently")}</small></div><strong>${number(t.score)} popularity</strong></article>`;
+    const title=esc(t.display_title||t.topic);
+    const popularity=t.popularity!==null&&t.popularity!==undefined?`Approx. search volume ${number(t.popularity)} (Google Trends)`:"Popularity not reported by source";
+    return `<article><span>${i+1}</span><div><b title="Original headline: ${esc(t.topic)}">${title}</b><small>${esc(t.source||"Trend source")} · ${esc(t.category||"Trending")}</small><small>${tagText||"Suggested hashtags unavailable"} · Discovered ${esc(t.discovered_at?dateLabel(t.discovered_at)+" "+timeLabel(t.discovered_at):"Recently")}</small></div><strong>${popularity}</strong></article>`;
   }).join(""):'<div class="empty-block">No trends discovered yet.</div>'}</div></section>`;
 }
 
@@ -824,6 +838,7 @@ function renderPosts() {
     const busy = state.postsBusy.has(p.id);
     if (p.status==="pending_approval") actions=`<button class="approve-action" onclick="approveDraft(${p.id})">Approve &amp; Schedule</button><button class="reject-action" onclick="rejectPost(${p.id})">Reject</button>`;
     else if (p.status==="scheduled" || p.status==="approved" || p.status==="failed") actions=`<button class="publish-action" ${busy?"disabled":""} onclick="publishLocalPost(${p.id})">Post Now</button><button class="reject-action" ${busy?"disabled":""} onclick="rejectPost(${p.id})">Reject</button>`;
+    else if (p.status==="published" && p.instagram_id) actions=`<button class="delete-instagram-action" ${busy?"disabled":""} onclick="deleteInstagramPost(${p.id})">Delete</button>`;
     const image = p.image_url
       ? `<img src="${esc(p.image_url)}" alt="${esc(p.topic||"Instagram post")}" loading="lazy" decoding="async" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><div class="image-fallback" hidden>Image unavailable</div>`
       : `<div class="image-fallback">Image unavailable</div>`;
@@ -1075,6 +1090,35 @@ async function publishLocalPost(postId) {
   }
 }
 
+async function deleteInstagramPost(postId) {
+  if (state.postsBusy.has(postId)) return;
+  const post = (state.dashboard?.posts || []).find(item => item.id === postId);
+  if (!post || post.status !== "published" || !post.instagram_id) return;
+  if (!confirm("Are you sure you want to permanently delete this post from Instagram?")) return;
+  state.postsBusy.add(postId);
+  if (state.route === "posts") renderPosts();
+  try {
+    const result = await api(`/api/posts/${postId}/instagram`, {method:"DELETE"});
+    if (state.dashboard) {
+      state.dashboard.posts = (state.dashboard.posts || []).filter(item => item.id !== postId);
+    }
+    if (state.route === "posts") renderPosts();
+    showToast(result.message || "Instagram post deleted successfully.");
+    try {
+      state.dashboard = await api("/api/dashboard");
+    } catch (refreshError) {
+      console.error("Instagram post deleted; dashboard refresh failed.", refreshError);
+    }
+    if (state.route === "posts") renderPosts();
+    if (state.route === "calendar") await loadCalendarPosts(true);
+  } catch (error) {
+    alert(error.message);
+  } finally {
+    state.postsBusy.delete(postId);
+    if (state.route === "posts") renderPosts();
+  }
+}
+
 async function schedulePost(postId) {
   const actionRoute = state.route;
   const post = [...(state.calendarPosts || []), ...(state.dashboard?.posts || [])]
@@ -1249,3 +1293,15 @@ setInterval(() => {
     loadSuggestedPosts(true);
   }
 }, 5000);
+
+function toggleLoginInstructions() {
+  const dropdown = document.querySelector(".login-help-dropdown");
+  const content = document.getElementById("loginInstructions");
+
+  if (!dropdown || !content) return;
+
+  const isOpening = content.hidden;
+
+  content.hidden = !isOpening;
+  dropdown.classList.toggle("active", isOpening);
+}

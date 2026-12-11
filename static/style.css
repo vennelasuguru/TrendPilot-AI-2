@@ -2028,3 +2028,277 @@ button:hover,
     }
 }
 
+
+/* Login Instructions Dropdown */
+.login-guide-dropdown {
+  margin-top: 20px;
+  border: 1px solid rgba(167,139,250,0.25);
+  border-radius: 14px;
+  background: rgba(255,255,255,0.05);
+  overflow: hidden;
+}
+
+.login-guide-dropdown summary {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  padding: 17px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.login-guide-dropdown summary::-webkit-details-marker {
+  display: none;
+}
+
+.guide-summary-icon {
+  width: 38px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  border-radius: 11px;
+  background: rgba(139,92,246,0.18);
+  color: #c4a5ff;
+  font-size: 21px;
+}
+
+.guide-summary-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+}
+
+.guide-summary-text strong {
+  color: #fff;
+  font-size: 14px;
+}
+
+.guide-summary-text small {
+  color: #aaa7bd;
+  font-size: 11px;
+}
+
+.guide-arrow {
+  color: #c4a5ff;
+  font-size: 23px;
+  transition: transform 0.3s ease;
+}
+
+.login-guide-dropdown[open] .guide-arrow {
+  transform: rotate(180deg);
+}
+
+.login-guide-content {
+  padding: 5px 17px 18px;
+  border-top: 1px solid rgba(255,255,255,0.08);
+}
+
+.guide-step {
+  display: flex;
+  gap: 13px;
+  padding: 13px 0;
+}
+
+.guide-step > span {
+  min-width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  border-radius: 9px;
+  color: #d8c5ff;
+  background: rgba(139,92,246,0.18);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.guide-step h4 {
+  margin: 2px 0 5px;
+  color: #f5f3ff;
+  font-size: 13px;
+}
+
+.guide-step p {
+  margin: 0;
+  color: #b8b5c9;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.guide-security {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 10px;
+  background: rgba(34,197,94,0.08);
+  color: #c4e8d0;
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.guide-note {
+  margin-top: 12px;
+  color: #aaa7bd;
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+@media(max-width:600px) {
+  .login-guide-dropdown summary {
+    padding: 14px;
+  }
+}
+
+.login-help-dropdown {
+  position: relative;
+  width: 100%;
+  margin-top: 15px;
+}
+
+.login-help-toggle {
+  width: 100%;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 9px;
+  padding: 12px;
+  border-radius: 10px;
+  background: rgba(139,92,246,0.10);
+  border: 1px solid rgba(167,139,250,0.25);
+  color: #c4a5ff;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.login-help-arrow {
+  transition: transform .25s ease;
+}
+
+.login-help-dropdown.active .login-help-arrow {
+  transform: rotate(180deg);
+}
+
+.login-help-content {
+  max-height: 250px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin-top: 8px;
+  padding: 17px;
+  border-radius: 12px;
+  background: #19172a;
+  border: 1px solid rgba(167,139,250,.25);
+  scrollbar-width: thin;
+  scrollbar-color: #8062bd #242136;
+}
+
+.login-help-content[hidden] {
+  display: none;
+}
+
+.login-help-content::-webkit-scrollbar {
+  width: 5px;
+}
+
+.login-help-content::-webkit-scrollbar-thumb {
+  background: #8062bd;
+  border-radius: 10px;
+}
+
+.login-help-content h3 {
+  margin: 0;
+  color: #fff;
+  font-size: 15px;
+}
+
+.login-help-subtitle {
+  color: #aaa7bd;
+  font-size: 11px;
+  margin: 6px 0 16px;
+}
+
+.login-help-step {
+  display: flex;
+  gap: 12px;
+  margin-bottom: 17px;
+}
+
+.login-help-step b {
+  min-width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  background: rgba(139,92,246,.2);
+  color: #c4a5ff;
+  font-size: 11px;
+}
+
+.login-help-step strong {
+  color: #fff;
+  font-size: 12px;
+}
+
+.login-help-step p {
+  color: #aaa7bd;
+  font-size: 11px;
+  line-height: 1.5;
+  margin: 5px 0 0;
+}
+
+.login-help-security {
+  padding: 11px;
+  border-radius: 9px;
+  background: rgba(34,197,94,.08);
+  color: #bce8ca;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.login-help-content {
+    max-height: 250px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    margin-top: 8px;
+    padding: 17px;
+    border-radius: 12px;
+    background: #19172a;
+    border: 1px solid rgba(167,139,250,.25);
+}
+
+.login-help-content[hidden] {
+    display: none !important;
+}
+
+.login-help-content:not([hidden]) {
+    display: block;
+}
+
+.login-help-dropdown.active .login-help-arrow {
+    transform: rotate(180deg);
+}
+
+.login-help-arrow {
+    transition: transform .25s ease;
+}
+
+.post-management-card .delete-instagram-action{border:1px solid #dc3545;background:#dc3545;color:#fff;font-weight:750;transition:background .16s ease,box-shadow .16s ease,transform .16s ease}
+.post-management-card .delete-instagram-action:hover:not(:disabled){background:#bd2535;box-shadow:0 4px 12px #dc354533;transform:translateY(-1px)}
+.post-management-card .delete-instagram-action:disabled{opacity:.58;cursor:wait}
+/* Instagram Delete Button */
+.delete-instagram-action {
+    background: #dc2626 !important;
+    color: #ffffff !important;
+    border: none !important;
+    padding: 8px 18px !important;
+    border-radius: 6px !important;
+    font-size: 14px !important;
+    font-weight: 600 !important;
+    cursor: pointer !important;
+}
+
+.delete-instagram-action:hover {
+    background: #b91c1c !important;
+}
+
+.delete-instagram-action:disabled {
+    opacity: 0.5;
+    cursor: not-allowed !important;
+}

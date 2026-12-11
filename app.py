@@ -65,7 +65,12 @@ TZ = ZoneInfo(os.getenv("TIMEZONE", "Asia/Kolkata"))
 DB = DATA / "trendpilot.db"
 LOCK_FILE = DATA / "autopilot.lock"
 
-from trends import discover_trends
+from trends import (
+    discover_trends,
+    display_title,
+    diversify_topics,
+    filter_software_it_topics,
+)
 from content import generate_post
 from imagegen import (
     create_ai_post_image,
@@ -948,6 +953,7 @@ def discover_and_store():
 
     if not isinstance(found, list):
         raise RuntimeError("Trend discovery returned invalid data.")
+    found = filter_software_it_topics(found)
 
     with connect() as c:
         for t in found:
@@ -966,6 +972,7 @@ def discover_and_store():
                     score=excluded.score,
                     source=excluded.source,
                     url=excluded.url,
+                    discovered_at=excluded.discovered_at,
                     category=COALESCE(excluded.category,category),
                     hashtags=COALESCE(excluded.hashtags,hashtags)
                 """,
@@ -973,7 +980,7 @@ def discover_and_store():
                     topic,
                     t.get("source", ""),
                     t.get("url", ""),
-                    int(t.get("score", 50)),
+                    t.get("popularity", t.get("score")),
                     now().isoformat(),
                     t.get("category", "Trending"),
                     json.dumps(t.get("hashtags", []))
@@ -992,7 +999,7 @@ def discover_and_store():
                     t.get("source", ""),
                     t.get("url", ""),
                     t.get("category", "Trending"),
-                    int(t.get("score", 50)),
+                    t.get("popularity", t.get("score")),
                     now().isoformat(),
                     json.dumps(t.get("hashtags", []))
                 )
@@ -1799,9 +1806,10 @@ def _autopilot_for_user(user_id):
                 SELECT *
                 FROM trends
                 WHERE discovered_at>=?
-                ORDER BY score DESC, discovered_at DESC
-                LIMIT 150
+                ORDER BY discovered_at DESC,id DESC
+                LIMIT 300
             """, (recent_after,)).fetchall()]
+            trends = diversify_topics(filter_software_it_topics(trends), limit=150)
 
             existing_rows = c.execute(
                 "SELECT topic,caption,image_path FROM posts WHERE owner_user_id=?",
@@ -2499,14 +2507,14 @@ def dashboard(user=Depends(require_user)):
             (current_owner,),
         ).fetchall()
 
-        trends = c.execute(
+        trends = diversify_topics(filter_software_it_topics(c.execute(
             """
             SELECT *
             FROM trends
-            ORDER BY score DESC, discovered_at DESC
-            LIMIT 30
+            ORDER BY discovered_at DESC,id DESC
+            LIMIT 300
             """
-        ).fetchall()
+        ).fetchall()), limit=30)
 
         activity = c.execute(
             """
@@ -2571,7 +2579,34 @@ def dashboard(user=Depends(require_user)):
 
     return {
         "posts": [post_json(r) for r in valid_posts[:100]],
-        "trends": [dict(r) for r in trends],
+        "trends": [
+            {
+                **dict(r),
+                "display_title": display_title(r["topic"]),
+                "score": (
+                    int(r["score"])
+                    if r["source"] == "Google Trends India"
+                    and r["score"] is not None
+                    and int(r["score"]) >= 100
+                    else None
+                ),
+                "popularity": (
+                    int(r["score"])
+                    if r["source"] == "Google Trends India"
+                    and r["score"] is not None
+                    and int(r["score"]) >= 100
+                    else None
+                ),
+                "popularity_source": (
+                    "Google Trends approximate traffic"
+                    if r["source"] == "Google Trends India"
+                    and r["score"] is not None
+                    and int(r["score"]) >= 100
+                    else None
+                ),
+            }
+            for r in trends
+        ],
         "counts": counts,
         "activity": [dict(r) for r in activity],
         "health": publishing_status(),
@@ -3471,6 +3506,93 @@ def instagram_post_insights(post_id: int, user=Depends(require_user)):
     )
 
 
+@app.delete("/api/posts/{post_id}/instagram")
+def delete_instagram_post(post_id: int, user=Depends(require_user)):
+    """Delete a successfully published post from Instagram before removing it locally."""
+    current_owner = owner_id(user)
+    account = account_for_owner(current_owner, with_token=True)
+    with connect() as c:
+        row = c.execute(
+            """
+            SELECT instagram_id FROM posts
+            WHERE id=? AND owner_user_id=? AND status='published'
+              AND instagram_id IS NOT NULL AND TRIM(instagram_id)!=''
+            """,
+            (post_id, current_owner),
+        ).fetchone()
+    if not row:
+        raise HTTPException(404, "Published Instagram post not found.")
+
+    media_id = str(row["instagram_id"]).strip()
+    version = os.getenv("META_API_VERSION", "v26.0")
+    try:
+        permission_response = requests.get(
+            f"https://graph.facebook.com/{version}/me/permissions",
+            params={"access_token": account["access_token"]},
+            timeout=30,
+        )
+        permissions = permission_response.json()
+        permission_error = (permissions.get("error") or {}) if isinstance(permissions, dict) else {}
+        if not permission_response.ok or permission_error:
+            if permission_error.get("code") == 190:
+                raise HTTPException(401, "Instagram authorization expired. Reconnect the account and try again.")
+            raise HTTPException(502, "Could not verify Instagram deletion permissions with Meta.")
+        if not isinstance(permissions, dict):
+            raise HTTPException(502, "Meta returned an invalid permission response.")
+        granted = {
+            item.get("permission") for item in permissions.get("data", [])
+            if item.get("status") == "granted"
+        }
+        missing_permissions = {"instagram_basic", "instagram_manage_contents"} - granted
+        if missing_permissions:
+            raise HTTPException(
+                403,
+                "Instagram deletion requires instagram_basic and instagram_manage_contents permissions. "
+                "Update the Meta Login for Business configuration and reconnect.",
+            )
+        response = requests.delete(
+            f"https://graph.facebook.com/{version}/{media_id}",
+            params={"access_token": account["access_token"]},
+            timeout=30,
+        )
+        payload = response.json()
+    except HTTPException:
+        raise
+    except (requests.RequestException, ValueError) as exc:
+        raise HTTPException(502, "Could not contact Meta to verify permissions or confirm deletion. Try again.") from exc
+
+    if not response.ok or (isinstance(payload, dict) and payload.get("error")):
+        error = (payload.get("error") or {}) if isinstance(payload, dict) else {}
+        code = error.get("code")
+        message = str(error.get("message") or "Meta rejected the deletion request.")
+        message = message.replace(account["access_token"], "[redacted]")
+        if code in (190,):
+            detail = "Instagram authorization expired. Reconnect the account and try again."
+            status_code = 401
+        elif code in (10, 200):
+            detail = "Meta denied deletion. Check instagram_manage_contents access for this app/account."
+            status_code = 403
+        elif code in (100, 803):
+            detail = "Instagram did not recognize this media ID or does not allow this media to be deleted."
+            status_code = 422
+        else:
+            detail = f"Instagram deletion failed ({code or response.status_code}): {message[:400]}"
+            status_code = 502
+        raise HTTPException(status_code, detail)
+
+    if not isinstance(payload, dict) or payload.get("success") is not True:
+        raise HTTPException(502, "Instagram did not confirm deletion; the post remains in TrendPilot.")
+
+    with connect() as c:
+        deleted = c.execute(
+            "DELETE FROM posts WHERE id=? AND owner_user_id=? AND status='published' AND instagram_id=?",
+            (post_id, current_owner, media_id),
+        )
+        if deleted.rowcount != 1:
+            raise HTTPException(409, "Instagram deleted the post, but its local record changed. Refresh the dashboard.")
+    return {"ok": True, "message": "Instagram post deleted successfully."}
+
+
 def _claim_suggestion_generation(user_id, run_date):
     timestamp = now().isoformat()
     stale_before = (now() - SUGGESTION_RUN_STALE_AFTER).isoformat()
@@ -3686,9 +3808,10 @@ def _generate_suggestions_for_user(
                 SELECT id,topic,source,url,category,hashtags,discovered_at
                 FROM trends
                 ORDER BY discovered_at DESC,id DESC
-                LIMIT 200
+                LIMIT 500
                 """
             ).fetchall()
+        trend_rows = diversify_topics(filter_software_it_topics(trend_rows), limit=200)
 
         generated = int(today_count)
         excluded_topics = [row["topic"] for row in existing]
@@ -3698,12 +3821,11 @@ def _generate_suggestions_for_user(
             if str(row["topic"] or "").strip()
         }
         candidates = _performance_topic_candidates(analysis)
-        candidates.extend(
-            rank_trends(
-                [dict(row) for row in trend_rows],
-                excluded_topics,
-            )
+        ranked_trends = rank_trends(
+            [dict(row) for row in trend_rows],
+            excluded_topics,
         )
+        candidates.extend(diversify_topics(ranked_trends, limit=200))
 
         evergreen_ideas = [
             "Practical tips for planning useful social media content",
@@ -3733,7 +3855,6 @@ def _generate_suggestions_for_user(
             }
         ]
         candidates.extend(fallback_candidates)
-
         needed = max(0, SUGGESTED_POST_TARGET - generated)
         if needed == 0:
             _update_suggestion_generation(
@@ -4158,12 +4279,12 @@ def generate_extra_post_worker(user_id):
     try:
         discover_and_store()
         with connect() as c:
-            trends = c.execute("""
+            trends = diversify_topics(filter_software_it_topics(c.execute("""
                 SELECT *
                 FROM trends
-                ORDER BY score DESC, discovered_at DESC
-                LIMIT 100
-            """).fetchall()
+                ORDER BY discovered_at DESC,id DESC
+                LIMIT 300
+            """).fetchall()), limit=100)
             existing_rows = c.execute(
                 "SELECT topic,image_path FROM posts WHERE owner_user_id=?",
                 (user_id,),

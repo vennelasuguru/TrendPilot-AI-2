@@ -254,6 +254,69 @@ class AuthenticationTests(unittest.TestCase):
                 app.media("b.png", request_a)
         self.assertEqual(error.exception.status_code, 404)
 
+    def test_dashboard_hides_unrelated_legacy_trends_without_deleting_them(self):
+        timestamp = app.now().isoformat()
+        with app.connect() as connection:
+            for topic in ("Kubernetes release improves deployment", "Cricket final results"):
+                connection.execute(
+                    """
+                    INSERT INTO trends(topic,source,url,score,discovered_at,category,hashtags)
+                    VALUES(?,?,?,?,?,?,?)
+                    """,
+                    (topic, "legacy source", "https://example.test", 80, timestamp,
+                     "legacy category", "[]"),
+                )
+
+        dashboard = app.dashboard(USER_A)
+
+        self.assertEqual(
+            [trend["topic"] for trend in dashboard["trends"]],
+            ["Kubernetes release improves deployment"],
+        )
+        with app.connect() as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) AS n FROM trends WHERE topic='Cricket final results'"
+                ).fetchone()["n"],
+                1,
+            )
+
+    def test_dashboard_labels_source_reported_popularity_and_shortens_display_title(self):
+        timestamp = app.now().isoformat()
+        headline = (
+            "AWS announces a major new cloud computing service for software "
+            "engineering teams building enterprise applications worldwide"
+        )
+        with app.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO trends(topic,source,url,score,discovered_at,category,hashtags)
+                VALUES(?,?,?,?,?,?,?)
+                """,
+                (headline, "Google Trends India", "https://example.test/aws", 2000,
+                 timestamp, "Cloud computing", "[]"),
+            )
+            connection.execute(
+                """
+                INSERT INTO trends(topic,source,url,score,discovered_at,category,hashtags)
+                VALUES(?,?,?,?,?,?,?)
+                """,
+                ("PostgreSQL announces a release", "Google News Software and IT",
+                 "https://example.test/postgres", 80, timestamp, "Databases", "[]"),
+            )
+
+        by_topic = {item["topic"]: item for item in app.dashboard(USER_A)["trends"]}
+
+        self.assertLess(len(by_topic[headline]["display_title"]), len(headline))
+        self.assertEqual(by_topic[headline]["topic"], headline)
+        self.assertEqual(by_topic[headline]["url"], "https://example.test/aws")
+        self.assertEqual(by_topic[headline]["popularity"], 2000)
+        self.assertEqual(
+            by_topic["PostgreSQL announces a release"]["popularity"],
+            None,
+        )
+        self.assertIsNone(by_topic["PostgreSQL announces a release"]["score"])
+
     def test_signed_media_is_time_limited_and_owner_bound(self):
         signed = urlsplit(app.signed_media_url("user-a", "a.png"))
         signed_query = {key: values[0] for key, values in parse_qs(signed.query).items()}

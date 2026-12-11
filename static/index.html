@@ -30,7 +30,66 @@
       <button id="instagram-login-button" class="instagram-login" type="button">
         <span aria-hidden="true">◎</span> Continue with Instagram
       </button>
+      <div class="login-help-dropdown">
+  <button type="button"
+          class="login-help-toggle"
+          onclick="window.toggleLoginInstructions()">
+    <span>ⓘ</span>
+    Before You Connect
+    <span class="login-help-arrow">⌄</span>
+  </button>
+
+  <div class="login-help-content" id="loginInstructions" hidden>
+    <h3>Instagram Login Instructions</h3>
+    <p>Follow these steps to connect your account.</p>
+
+    <div class="login-help-step">
+      <b>01</b>
+      <div>
+        <strong>Professional Account</strong>
+        <p>Use an eligible Instagram Business or Creator account.</p>
+      </div>
+    </div>
+
+    <div class="login-help-step">
+      <b>02</b>
+      <div>
+        <strong>Instagram Login</strong>
+        <p>Sign in through the official Instagram/Meta authorization page.</p>
+      </div>
+    </div>
+
+    <div class="login-help-step">
+      <b>03</b>
+      <div>
+        <strong>Grant Permissions</strong>
+        <p>Review and approve the requested Metapermissions.</p>
+      </div>
+    </div>
+
+    <div class="login-help-step">
+      <b>04</b>
+      <div>
+        <strong>Connect Account</strong>
+        <p>Return to TrendPilot AI after authorization.</p>
+      </div>
+    </div>
+
+    <div class="login-help-step">
+      <b>05</b>
+      <div>
+        <strong>Access Dashboard</strong>
+        <p>Start Automating captions, managing posts and viewing available analytics.</p>
+      </div>
+    </div>
+
+    <div class="login-help-security">
+      🛡️ Your Instagram password is entered on Instagram/Meta, not directly in TrendPilot AI.
+    </div>
+  </div>
+</div>
       <p id="auth-error" class="auth-error" role="alert" hidden></p>
+      
       <p class="auth-privacy">You’ll authorize securely through Meta. TrendPilot never asks for your Instagram password.</p>
       <small class="auth-terms">Your account connection is private and can be revoked at any time.</small>
     </div>
