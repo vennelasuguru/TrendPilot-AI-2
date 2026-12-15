@@ -143,14 +143,14 @@ Render's default service filesystem is not persistent. To retain generated posts
    - `AUTO_PUBLISH`: `false` unless automatic publishing of explicitly scheduled posts is intended.
    - `SCHEDULER_ENABLED`: `false` until the local data migration finishes.
    - Existing AI and Instagram credentials required by the features you use.
-4. Set the build command to `pip install -r requirements.txt` and the start command to `uvicorn app:app --host 0.0.0.0 --port $PORT`. Deploy and check `/api/health`; it should report `postgresql`.
+4. Set the build command to `pip install -r backend/requirements.txt` and the start command to `uvicorn app:app --app-dir backend --host 0.0.0.0 --port $PORT`. Deploy and check `/api/health`; it should report `postgresql`.
 5. To retain images already on this computer, back up `data\trendpilot.db` and `outputs\` first. Generate a long random one-time token and temporarily set `MEDIA_MIGRATION_TOKEN` on Render. For the migration command, use the PostgreSQL **External Database URL** locally and temporarily allow your current public IP in the database's networking/access settings. Keep using the **Internal Database URL** in the Render web service. After redeploying with the migration token, run this in PowerShell from the project directory, filling the values locally (do not commit them):
 
    ```powershell
    $env:DATABASE_URL = "<Render PostgreSQL External Database URL>"
    $env:PUBLIC_BASE_URL = "https://<your-render-service>.onrender.com"
    $env:MEDIA_MIGRATION_TOKEN = "<same one-time token configured on Render>"
-   .venv\Scripts\python.exe scripts\migrate_sqlite_to_postgres.py --source data\trendpilot.db
+   .venv\Scripts\python.exe backend\scripts\migrate_sqlite_to_postgres.py --source data\trendpilot.db
    ```
 
    The command copies all supported tables and IDs, including Suggested Posts and cached Instagram metrics, leaves conflicting PostgreSQL records unchanged, and uploads available local or remote post and suggestion images to the persistent disk. It does not modify the SQLite source. It is safe to rerun. Warnings identify any legacy image file that is no longer available locally.

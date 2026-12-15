@@ -6,5 +6,5 @@ if not exist .venv\Scripts\python.exe (
   exit /b 1
 )
 call .venv\Scripts\activate
-python app.py
+python backend\app.py
 pause

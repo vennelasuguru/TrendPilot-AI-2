@@ -14,7 +14,8 @@ from dotenv import load_dotenv
 load_dotenv()
 UNSPLASH_API = "https://api.unsplash.com/search/photos"
 BASE = Path(__file__).resolve().parent
-OUTPUTS = Path(os.getenv("OUTPUTS_DIR", str(BASE / "outputs")))
+PROJECT_ROOT = BASE.parent
+OUTPUTS = Path(os.getenv("OUTPUTS_DIR", str(PROJECT_ROOT / "outputs")))
 CF_MODEL = "@cf/black-forest-labs/flux-1-schnell"
 
 

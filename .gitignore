@@ -28,3 +28,7 @@ data/
 # Backup source files
 *backup*
 
+
+# Editor backup files
+*.bak
+*.before_single_post_fix

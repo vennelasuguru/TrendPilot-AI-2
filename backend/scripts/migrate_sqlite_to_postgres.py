@@ -9,6 +9,8 @@ from urllib.parse import quote, urlparse
 import requests
 from dotenv import load_dotenv
 
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BACKEND_DIR))
 load_dotenv()
 
 

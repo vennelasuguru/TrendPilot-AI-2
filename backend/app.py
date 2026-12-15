@@ -46,6 +46,7 @@ load_dotenv()
 # --------------------------------------------------
 
 BASE = Path(__file__).resolve().parent
+PROJECT_ROOT = BASE.parent
 IS_VERCEL = os.getenv("VERCEL") == "1"
 PERSISTENT_DATA_DIR = os.getenv("TRENDPILOT_DATA_DIR", "").strip()
 if PERSISTENT_DATA_DIR:
@@ -55,9 +56,9 @@ elif IS_VERCEL:
     DATA = Path("/tmp/trendpilot-data")
     OUTPUTS = Path("/tmp/trendpilot-outputs")
 else:
-    DATA = BASE / "data"
-    OUTPUTS = BASE / "outputs"
-STATIC = BASE / "static"
+    DATA = PROJECT_ROOT / "data"
+    OUTPUTS = PROJECT_ROOT / "outputs"
+STATIC = PROJECT_ROOT / "frontend" / "static"
 DATA.mkdir(parents=True, exist_ok=True)
 OUTPUTS.mkdir(parents=True, exist_ok=True)
 
