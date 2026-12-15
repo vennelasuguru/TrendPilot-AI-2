@@ -43,8 +43,8 @@ class ScheduledPublishingTests(unittest.TestCase):
                 """
                 INSERT INTO posts(
                     id,topic,caption,hashtags,image_path,scheduled_at,status,
-                    created_at,owner_user_id,publishing_started_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                    created_at,owner_user_id,publishing_started_at,approved_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     post_id,
@@ -57,6 +57,7 @@ class ScheduledPublishingTests(unittest.TestCase):
                     self.current.isoformat(),
                     "test-user",
                     publishing_started_at.isoformat() if publishing_started_at else None,
+                    self.current.isoformat() if status in ("approved", "scheduled", "published", "publishing") else None,
                 ),
             )
 
@@ -218,8 +219,8 @@ class ScheduledPublishingTests(unittest.TestCase):
             post = connection.execute(
                 "SELECT status,publish_next_attempt_at FROM posts WHERE id=1"
             ).fetchone()
-        self.assertEqual(post["status"], "failed")
-        self.assertIsNone(post["publish_next_attempt_at"])
+        self.assertEqual(post["status"], "scheduled")
+        self.assertIsNotNone(post["publish_next_attempt_at"])
 
 
 if __name__ == "__main__":

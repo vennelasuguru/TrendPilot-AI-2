@@ -1,6 +1,7 @@
 ﻿import os
 import json
 import requests
+import time
 from pathlib import Path
 GRAPH = "https://graph.facebook.com"
 def publishing_status():
@@ -49,6 +50,70 @@ def publish_post(post, *, access_token, ig_user_id, image_url=None):
 
     def response_text(response, limit):
         return str(response.text or "").replace(token, "[redacted]")[:limit]
+
+    if str(post.get("post_type") or "post").casefold() == "reel":
+        if not image_url or not str(image_url).startswith("https://"):
+            raise RuntimeError("Instagram Reels require a public HTTPS video URL.")
+        try:
+            create = requests.post(
+                f"{GRAPH}/{version}/{ig}/media",
+                data={
+                    "media_type": "REELS",
+                    "video_url": str(image_url),
+                    "caption": full_caption,
+                    "share_to_feed": "true",
+                    "access_token": token,
+                },
+                timeout=60,
+            )
+            if not create.ok:
+                raise RuntimeError(
+                    f"Instagram Reel container creation failed ({create.status_code}): "
+                    f"{response_text(create, 1500)}"
+                )
+            container_id = create.json().get("id")
+            if not container_id:
+                raise RuntimeError("Instagram returned no Reel container ID.")
+            deadline = time.monotonic() + 180
+            while time.monotonic() < deadline:
+                status = requests.get(
+                    f"{GRAPH}/{version}/{container_id}",
+                    params={"fields": "status_code,status", "access_token": token},
+                    timeout=30,
+                )
+                if not status.ok:
+                    raise RuntimeError(
+                        f"Instagram Reel processing check failed ({status.status_code}): "
+                        f"{response_text(status, 1000)}"
+                    )
+                status_data = status.json()
+                status_code = status_data.get("status_code")
+                if status_code == "FINISHED":
+                    break
+                if status_code in ("ERROR", "EXPIRED"):
+                    raise RuntimeError(
+                        f"Instagram could not process the Reel: "
+                        f"{status_data.get('status') or status_code}"
+                    )
+                time.sleep(5)
+            else:
+                raise RuntimeError("Instagram Reel processing timed out. Retry after checking the account.")
+            publish = requests.post(
+                f"{GRAPH}/{version}/{ig}/media_publish",
+                data={"creation_id": container_id, "access_token": token},
+                timeout=60,
+            )
+            if not publish.ok:
+                raise RuntimeError(
+                    f"Instagram Reel publishing failed ({publish.status_code}): "
+                    f"{response_text(publish, 1500)}"
+                )
+            media_id = publish.json().get("id")
+            if not media_id:
+                raise RuntimeError("Instagram did not return a published Reel media ID.")
+            return {"instagram_id": str(media_id)}
+        except requests.RequestException as exc:
+            raise RuntimeError(f"Instagram Reel connection error: {exc}") from exc
 
     image_path = str(post.get("image_path") or "")
     if image_url:

@@ -356,12 +356,13 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
         publish.assert_called_once()
         with app.connect() as connection:
             rows = connection.execute(
-                "SELECT status,instagram_id FROM posts WHERE suggestion_id=?",
+                "SELECT status,instagram_id,approved_at FROM posts WHERE suggestion_id=?",
                 (suggestion_id,),
             ).fetchall()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["status"], "published")
         self.assertEqual(rows[0]["instagram_id"], "published-id")
+        self.assertTrue(rows[0]["approved_at"])
 
     def test_post_now_can_manually_publish_a_failed_post_immediately(self):
         scheduled_at = (app.now() + timedelta(days=2)).isoformat()
@@ -370,8 +371,8 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
                 """
                 INSERT INTO posts(
                     topic,caption,hashtags,image_path,scheduled_at,status,error,
-                    created_at,owner_user_id
-                ) VALUES(?,?,?,?,?,'failed','Previous attempt failed',?,?)
+                    created_at,owner_user_id,approved_at
+                ) VALUES(?,?,?,?,?,'failed','Previous attempt failed',?,?,?)
                 """,
                 (
                     "Manual retry",
@@ -381,6 +382,7 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
                     scheduled_at,
                     app.now().isoformat(),
                     "test-user",
+                    app.now().isoformat(),
                 ),
             )
             post_id = cursor.lastrowid
@@ -412,8 +414,8 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
             cursor = connection.execute(
                 """
                 INSERT INTO posts(
-                    topic,caption,hashtags,image_path,status,created_at,owner_user_id
-                ) VALUES(?,?,?,?,?,?,?)
+                    topic,caption,hashtags,image_path,status,created_at,owner_user_id,approved_at
+                ) VALUES(?,?,?,?,?,?,?,?)
                 """,
                 (
                     "Confirmed publish",
@@ -423,6 +425,7 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
                     "approved",
                     app.now().isoformat(),
                     "test-user",
+                    app.now().isoformat(),
                 ),
             )
             post_id = cursor.lastrowid
@@ -486,8 +489,8 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
             cursor = connection.execute(
                 """
                 INSERT INTO posts(
-                    topic,caption,hashtags,image_path,status,created_at,owner_user_id
-                ) VALUES(?,?,?,?,?,?,?)
+                    topic,caption,hashtags,image_path,status,created_at,owner_user_id,approved_at
+                ) VALUES(?,?,?,?,?,?,?,?)
                 """,
                 (
                     "Immediate failure",
@@ -497,6 +500,7 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
                     "approved",
                     app.now().isoformat(),
                     "test-user",
+                    app.now().isoformat(),
                 ),
             )
             post_id = cursor.lastrowid
@@ -544,7 +548,7 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
 
         self.assertTrue(app._daily_generation_completed(run_date, "test-user"))
 
-    def test_suggestion_generation_uses_unsplash_and_preserves_attribution(self):
+    def test_suggestion_generation_uses_metered_cloudflare_image(self):
         generated = {
             "suggested_topic": "Fresh perspective on audience Q&A",
             "caption": "A different caption.",
@@ -555,19 +559,10 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
             "recommendation_reason": "It addresses a useful topic.",
             "reach_potential": "Moderate",
         }
-        photo = {
-            "photo_id": "unsplash-photo-1",
-            "image_url": "https://images.unsplash.com/photo-1",
-            "photographer_name": "A. Photographer",
-            "photographer_url": "https://unsplash.com/@photographer",
-            "source_url": "https://unsplash.com/photos/photo-1",
-        }
+        image_path = self.outputs / "suggested-image.jpg"
+        write_test_image(image_path, "green")
         with patch.object(app, "generate_post", return_value=generated):
-            with patch.object(
-                app,
-                "search_unsplash_photo",
-                return_value=photo,
-            ) as photo_search:
+            with patch.object(app, "create_post_image", return_value=str(image_path)) as image_generation:
                 result = app.generate_suggestion_assets(
                     "A separate useful topic",
                     "Current trend source",
@@ -575,17 +570,12 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
                     "test-user",
                 )
 
-        photo_search.assert_called_once_with(
-            generated["suggested_topic"],
-            set(),
-        )
-        self.assertEqual(result["image_path"], photo["image_url"])
-        self.assertEqual(result["image_source_id"], photo["photo_id"])
-        self.assertEqual(result["photographer_name"], photo["photographer_name"])
-        self.assertEqual(result["photographer_url"], photo["photographer_url"])
-        self.assertEqual(result["image_source_url"], photo["source_url"])
+        image_generation.assert_called_once_with(generated["image_prompt"], generated["suggested_topic"])
+        self.assertEqual(result["image_path"], "/media/suggested-image.jpg")
+        self.assertIsNone(result["image_source_id"])
+        self.assertEqual(app.daily_image_generation_status("test-user")["generated"], 1)
 
-    def test_suggestion_generation_fails_explicitly_when_unsplash_has_no_photo(self):
+    def test_suggestion_generation_stops_when_daily_image_quota_is_exhausted(self):
         generated = {
             "suggested_topic": "A new approach to audience questions",
             "caption": "Another unique caption.",
@@ -597,13 +587,9 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
             "reach_potential": "Moderate",
         }
         with patch.object(app, "generate_post", return_value=generated):
-            with patch.object(
-                app,
-                "search_unsplash_photo",
-                side_effect=RuntimeError("No relevant Unsplash photo found."),
-            ) as photo_search:
-                with patch.object(app, "create_ai_post_image") as ai_image_generation:
-                    with self.assertRaisesRegex(RuntimeError, "No relevant Unsplash photo"):
+            with patch.object(app, "reserve_daily_image_generation", side_effect=RuntimeError("Daily image limit reached (15/15).")):
+                with patch.object(app, "create_post_image") as image_generation:
+                    with self.assertRaisesRegex(RuntimeError, "Daily image limit"):
                         app.generate_suggestion_assets(
                             "A different topic",
                             "Current trend source",
@@ -611,8 +597,7 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
                             "test-user",
                         )
 
-        photo_search.assert_called_once()
-        ai_image_generation.assert_not_called()
+        image_generation.assert_not_called()
 
     def test_suggestion_generation_keeps_ai_text_and_recommendation_metadata(self):
         generated = {
@@ -625,17 +610,10 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
             "recommendation_reason": "It aligns with the supplied topic.",
             "reach_potential": "Moderate",
         }
-        photo = {
-            "photo_id": "unsplash-photo-2",
-            "image_url": "https://images.unsplash.com/photo-2",
-            "photographer_name": "A. Photographer",
-            "photographer_url": "https://unsplash.com/@photographer",
-            "source_url": "https://unsplash.com/photos/photo-2",
-        }
+        image_path = self.outputs / "suggestion-metadata.jpg"
+        write_test_image(image_path, "blue")
         with patch.object(app, "generate_post", return_value=generated) as text_generation:
-            with patch.object(
-                app, "search_unsplash_photo", return_value=photo
-            ) as photo_search:
+            with patch.object(app, "create_post_image", return_value=str(image_path)):
                 result = app.generate_suggestion_assets(
                     "A useful trend",
                     "Current trend source",
@@ -645,11 +623,7 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
 
         text_generation.assert_called_once()
         self.assertIn("recommendation_context", text_generation.call_args.kwargs)
-        photo_search.assert_called_once_with(
-            generated["suggested_topic"],
-            set(),
-        )
-        self.assertEqual(result["image_path"], photo["image_url"])
+        self.assertEqual(result["image_path"], "/media/suggestion-metadata.jpg")
         self.assertEqual(result["suggested_topic"], generated["suggested_topic"])
         self.assertEqual(result["visual_style"], "Documentary editorial photography")
         self.assertEqual(result["ai_reach_potential"], "Moderate")

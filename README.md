@@ -1,5 +1,47 @@
 # TrendPilot AI 2.0
 
+## Automated Reel Suggestions
+
+Reel Suggestions automatically select trending topics from Google Trends and
+RSS feeds and create up to two single-topic, 8-second vertical Reels per
+connected account each day. Each Reel uses four original images from the
+existing Cloudflare FLUX Schnell provider,
+then FFmpeg adds animated zoom and pan, transitions, animated topic text,
+English offline speech, synchronized subtitles, and an original low-volume music
+bed. The final H.264 MP4 is 1080 × 1920. Reels share the existing 15-image daily
+quota; the scheduler reserves three image slots per target Reel before normal
+post generation. All text and music are created locally. No paid video or
+voice API is called.
+
+Install a full FFmpeg build that includes `ffmpeg.exe` and `ffprobe.exe`, then
+add its `bin` folder to `PATH` or set `FFMPEG_PATH` in `.env`. Narration uses
+offline Windows SAPI speech with FFmpeg's Flite voice as a local fallback.
+Generated Reels are saved under `outputs/reels/` and remain ready for review
+until a person approves them. A Reel is marked ready only after FFprobe verifies its dimensions and
+duration and FFmpeg decodes the complete video and audio. Only approved and
+scheduled Reels enter the existing Instagram publisher.
+The scheduler checks the Reel's active approval again immediately before
+publishing.
+
+The default target is two Reels per connected account each day. Generation runs
+in a separate background job, serially, to keep memory use suitable for an 8 GB
+Windows laptop. Interrupted jobs release their image reservations and retry up
+to four times with increasing delays. Set `REEL_AUTO_GENERATION=false` to pause the daily job;
+`REEL_DAILY_TARGET=0` also disables it.
+FFmpeg renders locally from FLUX generated images; video model downloads and
+paid video services are not used. Reels never publish until the account owner
+approves the completed Reel.
+
+### Windows setup for Reels
+
+1. Install FFmpeg with both FFmpeg and FFprobe executables and add its `bin`
+   directory to the Windows `PATH`.
+2. Restart TrendPilot after changing `PATH`, or set `FFMPEG_PATH` to the full
+   path of `ffmpeg.exe` in `.env` (with `ffprobe.exe` beside it).
+3. Keep `REEL_AUTO_GENERATION=true` and `REEL_DAILY_TARGET=2` to create up to two
+   Reel drafts per account each day. Open **Suggested Reels** to preview them,
+   edit captions or hashtags, then approve and schedule or reject each Reel.
+
 TrendPilot AI discovers current topics, generates Instagram post drafts with captions, hashtags, and images, and lets you review, edit, regenerate, reject, schedule, or explicitly publish those drafts. Suggested Posts analyzes available Instagram Insights and trending topics to produce separate image-and-caption recommendations for review.
 
 ## Daily draft generation
@@ -10,26 +52,24 @@ TrendPilot AI discovers current topics, generates Instagram post drafts with cap
 - The generator uses the configured trend feeds and existing AI/image integrations. Failed topics are logged and do not prevent remaining topics from being processed.
 - New content is saved as `pending_approval` drafts with no scheduled date. The Calendar shows only posts that have actually been scheduled.
 - Approve & Schedule selects available future slots using timestamped historical Instagram post performance when available; otherwise it uses the existing suitable-time windows as an estimate. The approval response exposes this distinction as `schedule_basis` (`instagram_historical_performance` or `estimated_fallback`). The current Insights integration does not provide audience active-hour data, so scheduling does not fabricate it.
-- Drafts are never automatically published. `Post Now` is an explicit action. Scheduled publishing applies only to posts you explicitly scheduled; keep `AUTO_PUBLISH=false` to require manual publishing for every post.
-- After the daily draft run reaches its target, TrendPilot generates up to five separate Suggested Posts per connected account by default. Change `SUGGESTED_POST_TARGET` to adjust this target. Suggested captions and recommendation details use the configured AI text provider; each topic gets a relevant Unsplash photo, displayed via Unsplash's hotlink URL with photographer attribution.
+- New drafts are generated automatically and wait for account-owner approval. Approval assigns the next available configured publishing slot; with `AUTO_PUBLISH=true`, the background publisher publishes the approved post when due. Rejected posts are never eligible for publishing.
+- Suggested Posts are generated automatically after the daily post run. Their images use Cloudflare FLUX too, and share the same per-account limit of 15 successful image generations per configured local calendar day.
 - When available, actual Instagram Insights rank successful topics and categories primarily by reach and views, with impressions and engagement used only when returned. AI creates a fresh topic angle, caption, hashtags, and image from those themes. The app caches observed metrics; if live metrics are unavailable, it uses cached metrics, historical post topics, and current trends while explicitly making no performance claim. Reach potential is a qualitative AI prediction (not a reported or guaranteed reach figure).
-- Instagram does not provide historical visual-style performance labels, so the app does not claim a visual style is proven to perform well; each suggestion instead gets a fresh AI-generated visual concept paired with a relevant Unsplash photo.
-- Failed or stale Suggested Posts runs show their error and can be retried from the page. A retry preserves saved suggestions, recovers stale process locks, and is guarded against duplicate runs.
-- Suggested Posts remain separate from Posts until you approve, reject, or explicitly choose Post Now. Approve & Schedule and Reject use the existing post workflow; Post Now requires confirmation and uses the existing Instagram publisher. Nothing is published or scheduled without an explicit user action.
+- Instagram does not provide historical visual-style performance labels, so the app does not claim a visual style is proven to perform well; each suggestion gets a fresh AI-generated visual concept and FLUX image.
+- Failed or stale Suggested Posts runs preserve saved suggestions and recover automatically when the background worker next runs.
+- Suggested Posts remain separate from Posts until you approve or reject. Approval uses the existing schedule and publishing workflow; rejected items cannot be published.
 
 ## Configuration
 
 Copy `.env.example` to `.env` if needed and provide the relevant credentials. The example uses safe defaults.
 
 - `DAILY_GENERATION_TIME=08:00`: daily run time in 24-hour `HH:MM` format.
-- `DAILY_POST_TARGET=15`: target number of drafts per day (the app enforces a minimum of 15).
+- `DAILY_POST_TARGET=10`: target number of automatically generated post drafts. The app reserves quota for the configured Suggested Posts target so their combined image generation remains within 15 per day.
 - `SUGGESTED_POST_TARGET=5`: daily target for separate suggested posts per connected account.
 - `TIMEZONE=Asia/Kolkata`: timezone for the daily scheduler and post scheduling.
 - `MIN_SCHEDULE_GAP_MINUTES=60`: minimum spacing between automatically scheduled posts. The scheduler enforces a 30-minute minimum even if configured lower.
 - `AI_API_KEY`, `AI_BASE_URL`, `AI_MODEL`: OpenAI-compatible text generation.
-- `IMAGE_API_KEY`, `IMAGE_BASE_URL`, `IMAGE_MODEL`: OpenAI-compatible image generation for regular post drafts.
-- `UNSPLASH_ACCESS_KEY`: server-side Unsplash API key used for Suggested Posts. Suggested photos are hotlinked, credited to the photographer, and tracked through Unsplash's download endpoint.
-- `PIXABAY_API_KEY` / `PEXELS_API_KEY`: optional existing stock image providers.
+- `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`: server-side credentials for Cloudflare Workers AI FLUX Schnell image generation. The app does not fall back to stock images or paid image providers.
 - `META_APP_ID`, `META_APP_SECRET`, `META_LOGIN_CONFIG_ID`, `META_API_VERSION`: server-only Meta Login for Business OAuth settings. The Login for Business configuration controls requested permissions. OAuth credentials and per-user access tokens are never sent to the browser.
 - TrendPilot uses the Facebook Login for Business configuration flow (`www.facebook.com/{version}/dialog/oauth`) and exchanges its code at `graph.facebook.com/{version}/oauth/access_token`. This is distinct from the separate Instagram API with Instagram Login flow; do not mix the products' app IDs or endpoints.
 - `INSTAGRAM_REDIRECT_URI`: exact HTTPS OAuth callback registered in Meta, for example `https://comfy-evident-chirpy.ngrok-free.dev/auth/instagram/callback`. If unset, the app retains the legacy callback derived from `PUBLIC_BASE_URL`.
@@ -40,7 +80,7 @@ Copy `.env.example` to `.env` if needed and provide the relevant credentials. Th
 - `TRENDPILOT_DATA_DIR`: optional persistent storage root. On Render, set it to the mounted disk path (for example, `/var/data`); images are stored in its `outputs` subdirectory.
 - `MEDIA_MIGRATION_TOKEN`: temporary secret used only to upload existing local images during the migration below. Remove it from Render after migration.
 - `RENDER_MEDIA_URL`: optional public app URL for the migration script; otherwise the script uses `PUBLIC_BASE_URL`.
-- `AUTO_PUBLISH=false`: default. If enabled, only posts that have been explicitly scheduled can be automatically published at their confirmed time; pending drafts are never eligible.
+- `AUTO_PUBLISH=true`: default. Approved posts are assigned a slot and automatically published when due. Set to `false` to pause automatic publishing; pending approval and rejected posts are never eligible.
 - `SCHEDULER_ENABLED=true`: runs trend discovery, daily draft and suggested-post generation, and scheduled publishing. Temporarily set it to `false` while importing local records into a new Render database, then restore `true`.
 - `PORT=8502`: local web server port.
 
@@ -78,15 +118,14 @@ For Facebook Login for Business, these reads require `instagram_basic`, `instagr
 
 The background scheduler runs inside this service. A closed application tab does not stop it, but a stopped service does.
 
-## Verify the daily draft workflow
+## Automatic post workflow
 
-1. In `.env`, set `DAILY_GENERATION_TIME` to a convenient upcoming time and confirm `TIMEZONE=Asia/Kolkata`.
-2. Keep the service running through that time. The dashboard activity feed and daily-run status show the outcome; generated drafts appear on the Posts page.
-3. Select a draft and test Edit, Regenerate, Approve, Schedule, Reject, or Post Now. Post Now asks for confirmation before contacting Instagram.
-4. Confirm new drafts have no scheduled time and do not appear in the Calendar until scheduled.
-5. To test restart recovery, stop and restart the service after the configured time, before the daily target has been met.
+1. Configure `TIMEZONE`, `DAILY_GENERATION_TIME`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, and the existing AI text provider in `.env`.
+2. Keep the backend running. It discovers RSS and Google Trends topics at `TREND_DISCOVERY_INTERVAL_MINUTES` and generates daily drafts at `DAILY_GENERATION_TIME`; the dashboard reports the local-day image usage and provider status.
+3. Review the complete drafts on Posts and choose Approve or Reject. Approval schedules automatically. Publishing requires a connected Instagram account and a public HTTPS `PUBLIC_BASE_URL` so Meta can fetch the image.
+4. The scheduler resumes approved unscheduled posts after restart and publishes due approved posts only while the backend is running. A stopped laptop or backend cannot run background jobs.
 
-Publishing requires an eligible Instagram professional account and valid Meta permissions. Keep `AUTO_PUBLISH=false` unless you intend explicitly scheduled posts to publish automatically.
+Cloudflare quota exhaustion stops new image generation and is shown in status. Fifteen is a hard application limit, not a guarantee that Cloudflare's free neuron allowance will cover that many requests. The optional manual ZIP import feature remains available for existing workflows; the quota display reports application generated-image usage, not Cloudflare neuron consumption.
 
 ## Render persistence and migration
 

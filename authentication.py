@@ -227,7 +227,10 @@ def oauth_nonce_cookie_options(request):
         "httponly": True,
         "secure": secure_cookie_for(request),
         "samesite": "lax",
-        "path": "/auth/instagram",
+        # Keep the browser binding available to the callback after Meta's
+        # top-level redirect. A root path also avoids cookie path handling
+        # differences across reverse proxies and callback URL rewrites.
+        "path": "/",
         "max_age": int(OAUTH_STATE_TTL.total_seconds()),
     }
 

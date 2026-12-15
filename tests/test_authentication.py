@@ -187,7 +187,7 @@ class AuthenticationTests(unittest.TestCase):
         self.assertIn("HttpOnly", nonce_cookie)
         self.assertIn("Secure", nonce_cookie)
         self.assertIn("SameSite=lax", nonce_cookie)
-        self.assertIn("Path=/auth/instagram", nonce_cookie)
+        self.assertIn("Path=/", nonce_cookie)
         self.assertNotIn("Domain=", nonce_cookie)
         diagnostic = "\n".join(captured.output)
         self.assertIn("request_scheme=https", diagnostic)

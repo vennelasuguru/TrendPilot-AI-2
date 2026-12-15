@@ -1,11 +1,13 @@
 ﻿import os
 import re
 import time
-import base64
 import hashlib
 import random
 import uuid
 import requests
+import io
+import json
+import base64
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 from dotenv import load_dotenv
@@ -13,6 +15,135 @@ load_dotenv()
 UNSPLASH_API = "https://api.unsplash.com/search/photos"
 BASE = Path(__file__).resolve().parent
 OUTPUTS = Path(os.getenv("OUTPUTS_DIR", str(BASE / "outputs")))
+CF_MODEL = "@cf/black-forest-labs/flux-1-schnell"
+
+
+class CloudflareImageGenerationError(RuntimeError):
+    """A safe, classified Cloudflare image error for bounded caller retries."""
+
+    def __init__(self, message, *, status_code=None, permanent=False):
+        super().__init__(message)
+        self.status_code = status_code
+        self.permanent = permanent
+
+
+def stable_diffusion_dimensions(image_format="portrait"):
+    if image_format == "portrait":
+        return 512, 640
+    if image_format == "square":
+        return 512, 512
+    raise ValueError("Image format must be portrait or square.")
+
+
+def cloudflare_image_status():
+    """Return safe configuration state; never return credentials."""
+    return {
+        "provider": "cloudflare-workers-ai",
+        "model": CF_MODEL,
+        "configured": bool(
+            os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+            and os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
+        ),
+    }
+
+
+def _topic_specific_image_prompt(prompt, topic):
+    """Keep FLUX focused on the story subject and vary its visual framing."""
+    topic = str(topic or "current affairs").strip()
+    prompt = str(prompt or "").strip()
+    framing = random.choice((
+        "Use a cinematic wide editorial frame with a clear foreground subject.",
+        "Use an intimate close editorial frame with tactile details.",
+        "Use a documentary street-level frame with natural, candid lighting.",
+        "Use a refined studio still-life frame with strong, simple shapes.",
+        "Use an architectural frame with layered depth and natural light.",
+        "Use an atmospheric environmental portrait with an expressive setting.",
+    ))
+    return (
+        f"News topic: {topic}. Create an original vertical 4:5 editorial photograph "
+        "that clearly depicts the central real subject, event, product, place, or "
+        "activity in this specific topic. Make the subject unmistakable and choose "
+        "visual details that belong to this story; do not substitute an unrelated "
+        "generic technology or office scene. When the topic names a company, show "
+        "its relevant product, service, facility, or recognizable industry context. "
+        "When it concerns technology, show the specific device, system, or real-world "
+        "application. Never default to a person at a laptop, coding, or an office. "
+        f"Art direction for this image: {framing} "
+        f"Additional visual direction: {prompt}. Single coherent scene, photorealistic, "
+        "no text, letters, logos, collage, grid, or watermark."
+    )
+
+
+def cloudflare_flux_image(prompt, topic="", image_format="portrait"):
+    """Generate one validated Instagram image with Cloudflare Workers AI only."""
+    from PIL import Image, UnidentifiedImageError
+
+    account_id = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    api_token = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
+    if not account_id or not api_token:
+        raise RuntimeError("Cloudflare FLUX image generation is not configured.")
+    if image_format not in ("portrait", "square"):
+        raise ValueError("Image format must be portrait or square.")
+    endpoint = (
+        "https://api.cloudflare.com/client/v4/accounts/"
+        f"{account_id}/ai/run/{CF_MODEL}"
+    )
+    response = requests.post(
+        endpoint,
+        headers={"Authorization": f"Bearer {api_token}", "Content-Type": "application/json"},
+        json={
+            "prompt": _topic_specific_image_prompt(prompt, topic),
+            "steps": 4,
+        },
+        timeout=(15, 120),
+    )
+    if response.status_code == 429:
+        raise CloudflareImageGenerationError(
+            "Cloudflare Workers AI quota is exhausted or rate limited; image generation paused.",
+            status_code=429,
+        )
+    if not response.ok:
+        # Avoid response headers and request details: these can contain credentials.
+        detail = "Cloudflare rejected the image request."
+        try:
+            errors = response.json().get("errors") or []
+            if errors:
+                detail = str(errors[0].get("message") or detail)[:400]
+        except (ValueError, AttributeError):
+            pass
+        detail = detail.replace(api_token, "[redacted]")
+        if response.status_code in (401, 403):
+            detail = "Cloudflare rejected the configured API token or account access."
+        if response.status_code in (402, 403) or "quota" in detail.casefold() or "billing" in detail.casefold():
+            raise CloudflareImageGenerationError(
+                f"Cloudflare image generation unavailable: {detail}",
+                status_code=response.status_code,
+                permanent=response.status_code != 429,
+            )
+        raise CloudflareImageGenerationError(
+            f"Cloudflare image generation failed (HTTP {response.status_code}): {detail}",
+            status_code=response.status_code,
+            permanent=400 <= response.status_code < 500 and response.status_code != 429,
+        )
+    try:
+        payload = response.json()
+        encoded = (payload.get("result") or {}).get("image")
+        if not payload.get("success", True) or not encoded:
+            raise ValueError("missing image data")
+        image_bytes = base64.b64decode(encoded, validate=True)
+        with Image.open(io.BytesIO(image_bytes)) as image:
+            image.verify()
+        with Image.open(io.BytesIO(image_bytes)) as image:
+            image = image.convert("RGB")
+            if image.width < 320 or image.height < 400:
+                raise ValueError("image dimensions are too small")
+            # Save as a real, validated JPEG suitable for Instagram media upload.
+            OUTPUTS.mkdir(parents=True, exist_ok=True)
+            path = OUTPUTS / f"trendpilot_cf_{uuid.uuid4().hex}.jpg"
+            image.save(path, format="JPEG", quality=92, optimize=True)
+        return str(path)
+    except (ValueError, TypeError, UnidentifiedImageError, OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError("Cloudflare returned an invalid image response.") from exc
 
 
 def persist_image(image_url):
@@ -306,94 +437,25 @@ def unsplash_search(topic, excluded_images=None):
     if last_error:
         print(f"Unsplash exhausted retries: {last_error}")
     return None
-def openai_image_fallback(prompt, topic):
-    api_key = (
-        os.getenv("IMAGE_API_KEY")
-        or os.getenv("OPENAI_API_KEY")
-        or os.getenv("AI_API_KEY")
-    )
-    base = os.getenv(
-        "IMAGE_BASE_URL",
-        "https://api.openai.com/v1"
-    ).rstrip("/")
-    model = os.getenv("IMAGE_MODEL", "gpt-image-1").strip()
-    if not api_key:
-        raise RuntimeError(
-            "Image fallback unavailable: IMAGE_API_KEY or OPENAI_API_KEY is missing."
-        )
-    endpoint = (
-        base if base.endswith("/images/generations")
-        else base + "/images/generations"
-    )
-    OUTPUTS.mkdir(parents=True, exist_ok=True)
-    response = requests.post(
-        endpoint,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-        json={
-            "model": model,
-            "prompt": (
-                f"{prompt}\n"
-                "Create one original photorealistic editorial Instagram image. "
-                "Vertical 4:5 composition. No text, logos, collage or grid."
-            ),
-            "size": "1024x1536",
-            "n": 1,
-        },
-        timeout=180,
-    )
-    if not response.ok:
-        raise RuntimeError(
-            f"Image API HTTP {response.status_code}: {response.text[:1500]}"
-        )
-    result = response.json()
-    images = result.get("data", [])
-    if not images:
-        raise RuntimeError("Image API returned no image.")
-    image_data = images[0].get("b64_json")
-    if not image_data:
-        image_url = images[0].get("url")
-        if image_url and image_url.startswith("https://"):
-            return image_url
-        raise RuntimeError("Image API returned neither image data nor a usable URL.")
-    try:
-        decoded = base64.b64decode(image_data, validate=True)
-    except (ValueError, TypeError) as exc:
-        raise RuntimeError("Image API returned invalid base64 image data.") from exc
-    if decoded.startswith(b"\xff\xd8\xff"):
-        extension = ".jpg"
-    elif decoded.startswith(b"\x89PNG\r\n\x1a\n"):
-        extension = ".png"
-    elif len(decoded) >= 12 and decoded[:4] == b"RIFF" and decoded[8:12] == b"WEBP":
-        extension = ".webp"
-    else:
-        raise RuntimeError("Image API returned an unsupported image format.")
-    filename = f"trendpilot_{int(time.time())}_{random.randint(1000,9999)}{extension}"
-    output_path = OUTPUTS / filename
-    output_path.write_bytes(decoded)
-    print(f"OpenAI image generated: {output_path}")
-    return str(output_path)
-
-
 def create_ai_post_image(prompt, topic):
-    image = openai_image_fallback(prompt, topic)
-    if str(image).startswith("https://"):
-        image = persist_image(image)
+    image = cloudflare_flux_image(prompt, topic, image_format="portrait")
     path = Path(image)
     if not path.is_file() or path.stat().st_size == 0:
         raise RuntimeError("AI image generation did not produce a usable image file.")
     return str(path)
 def create_post_image(prompt, topic, excluded_images=None):
-    try:
-        image = unsplash_search(topic, excluded_images)
-        if image:
-            return image
-    except Exception as exc:
-        print(f"Unsplash unavailable: {exc}")
-    print("Trying OpenAI image-generation fallback...")
-    image = openai_image_fallback(prompt, topic)
-    if str(image).startswith("https://"):
-        return persist_image(image)
-    return image
+    provider = os.getenv("IMAGE_PROVIDER", "cloudflare").strip().lower()
+    if provider not in ("cloudflare", "cloudflare-workers-ai", "flux-1-schnell"):
+        raise RuntimeError(
+            "Image generation is restricted to Cloudflare Workers AI FLUX Schnell. "
+            "Set IMAGE_PROVIDER=cloudflare; no other provider will be used."
+        )
+    return cloudflare_flux_image(prompt, topic, image_format="portrait")
+
+
+def create_reel_image(prompt, topic):
+    """Generate a Reel scene with the configured free Cloudflare FLUX provider."""
+    provider = os.getenv("IMAGE_PROVIDER", "cloudflare").strip().lower()
+    if provider not in ("cloudflare", "cloudflare-workers-ai", "flux-1-schnell"):
+        raise RuntimeError("Reel image generation is restricted to Cloudflare Workers AI FLUX Schnell.")
+    return cloudflare_flux_image(prompt, topic, image_format="portrait")

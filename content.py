@@ -37,6 +37,14 @@ Rules:
 - Return relevant hashtags only; do not repeat or pad them with unrelated tags.
 - Image prompt must describe ONE original photorealistic
   editorial social-media image.
+- Make the image unmistakably specific to the trend: depict its named company,
+  product, person, place, event, or activity and use accurate story-related
+  visual details. For company news, show relevant products, facilities, or
+  industry context; for technology news, show the specific technology or its
+  real-world use. Never use a generic person-at-a-laptop, coding, or office scene
+  unless that is genuinely the subject of the trend.
+- Choose a different camera framing, setting, and visual treatment for each
+  topic, based on what best illustrates that story.
 - No collage, grid, slides, text or logos.
 - Vertical 4:5 composition.
 """

@@ -1,5 +1,6 @@
 const state = {
   dashboard: null, insights: null, insightsDays: 30, route: "dashboard",
+  reelSuggestions: [], reelsLoading: false, reelsBusy: new Set(), reelProvider: null,
   suggestedPosts: [], suggestionsGeneration: null, suggestionsLoading: false,
   suggestionsError: "", suggestionsFilter: "active", suggestionsBusy: new Set(),
   suggestionsRequest: false, suggestionsRetrying: false,
@@ -252,14 +253,14 @@ function sparkline(values = []) {
   return `<svg class="spark" viewBox="0 0 100 36" preserveAspectRatio="none" aria-hidden="true"><polyline points="${points}" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 }
 
-function lineChart(seriesMap) {
+function lineChart(seriesMap, premium = false) {
   const keys = Object.keys(seriesMap);
   const dateKeys = [...new Set(keys.flatMap(key => (seriesMap[key] || []).map(point => point.date).filter(Boolean)))].sort();
   const all = keys.flatMap(key => (seriesMap[key] || []).map(p => Number(p.value)).filter(Number.isFinite));
   if (!all.length) return `<div class="chart-empty">No Instagram metric history is available for this period.</div>`;
   const max = Math.max(...all, 1);
   const width = 720, height = 220, left = 48, top = 12, right = 10, bottom = 30;
-  const colors = {views:"#4f72e8", likes:"#ec4d84", comments:"#20ad74", reach:"#7551df"};
+  const colors = {views:"#805bc5", likes:"#d96eaa", comments:"#a77bc9", reach:"#6842ad"};
   const dateNumbers = dateKeys.map(key => Date.parse(`${key}T00:00:00Z`)).filter(Number.isFinite);
   const minDate = Math.min(...dateNumbers);
   const maxDate = Math.max(...dateNumbers);
@@ -269,6 +270,7 @@ function lineChart(seriesMap) {
     grid += `<line x1="${left}" y1="${y}" x2="${width-right}" y2="${y}" stroke="#ececf4"/><text x="5" y="${y+4}" fill="#8b8da2" font-size="10">${number(Math.round(max*(4-i)/4))}</text>`;
   }
   let paths = "";
+  const gradients = `<defs>${keys.map(key => `<linearGradient id="tp-line-${key}" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="${colors[key]}"/><stop offset="100%" stop-color="${key === "likes" ? "#a84f88" : "#6842ad"}"/></linearGradient><linearGradient id="tp-area-${key}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${colors[key]}" stop-opacity=".23"/><stop offset="100%" stop-color="${colors[key]}" stop-opacity=".015"/></linearGradient>`).join("")}</defs>`;
   const xForDate = (date, index) => {
     const timestamp = Date.parse(`${date}T00:00:00Z`);
     if (dateNumbers.length && Number.isFinite(timestamp)) {
@@ -279,14 +281,27 @@ function lineChart(seriesMap) {
   };
   keys.forEach(key => {
     let segment = [];
+    let segmentDetails = [];
     const appendSegment = () => {
       if (segment.length > 1) {
-        paths += `<polyline points="${segment.join(" ")}" fill="none" stroke="${colors[key]}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>`;
-      } else if (segment.length === 1) {
-        const [x,y] = segment[0].split(",");
-        paths += `<circle cx="${x}" cy="${y}" r="3" fill="${colors[key]}"/>`;
+        const points = segment.join(" ");
+        const coordinates = segmentDetails.map(point => ({x:Number(point.x), y:Number(point.y)}));
+        let curve = `M ${coordinates[0].x} ${coordinates[0].y}`;
+        for (let index = 1; index < coordinates.length; index++) {
+          const previous = coordinates[index - 1];
+          const current = coordinates[index];
+          const midpointX = (previous.x + current.x) / 2;
+          const midpointY = (previous.y + current.y) / 2;
+          curve += ` Q ${previous.x} ${previous.y} ${midpointX} ${midpointY}`;
+        }
+        const firstX = coordinates[0].x;
+        const last = coordinates[coordinates.length - 1];
+        curve += ` T ${last.x} ${last.y}`;
+        paths += `<path class="area-fill ${key}" d="${curve} L ${last.x} ${height-bottom} L ${firstX} ${height-bottom} Z" fill="url(#tp-area-${key})"/>`;
+        paths += `<path class="premium-line ${key}" d="${curve}" fill="none" stroke="url(#tp-line-${key})" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>`;
       }
       segment = [];
+      segmentDetails = [];
     };
     (seriesMap[key] || []).forEach((point,index) => {
       if (point.value === null || point.value === undefined || !Number.isFinite(Number(point.value))) {
@@ -296,6 +311,7 @@ function lineChart(seriesMap) {
       const x = xForDate(point.date, index);
       const y = top + (height-top-bottom) * (1 - Number(point.value)/max);
       segment.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+      segmentDetails.push({x:x.toFixed(1), y:y.toFixed(1), value:Number(point.value), date:point.date});
     });
     appendSegment();
   });
@@ -311,7 +327,7 @@ function lineChart(seriesMap) {
       labels += `<text x="${x}" y="${height-5}" text-anchor="middle" fill="#8b8da2" font-size="10">${esc(label)}</text>`;
     });
   }
-  return `<svg class="line-chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="Instagram post views, likes and comments by publish date">${grid}${paths}${labels}</svg>`;
+  return `<svg class="line-chart${premium ? " premium-line-chart" : ""}" viewBox="0 0 ${width} ${height}" role="img" aria-label="Instagram post views, likes and comments by publish date">${gradients}${grid}${paths}${labels}</svg>`;
 }
 
 function setConnection(data) {
@@ -410,17 +426,24 @@ function renderDashboard() {
   const recent = posts.slice(0, 3);
   const trends = state.dashboard?.trends || [];
   const counts = state.dashboard?.counts || {};
-  const todayGenerated = state.dashboard?.daily_generated ?? 0;
-  const target = state.dashboard?.daily_target ?? 15;
+  const imageUsage = state.dashboard?.daily_image_usage || {};
+  const todayGenerated = imageUsage.generated ?? 0;
+  const target = imageUsage.target ?? 15;
+  const imageGenerationNotice = imageUsage.error
+    ? `<div class="api-warning"><b>Image generation paused</b><p>${esc(imageUsage.error)}</p></div>`
+    : todayGenerated >= target
+      ? `<div class="api-warning"><b>Daily image limit reached</b><p>No more images will be generated today (${todayGenerated}/${target}).</p></div>`
+      : "";
   const trendRefresh = state.dashboard?.trend_last_refresh;
   const engagementRate = latestMetric(metrics.engagement_rate);
   const engagementReason = unavailableReason(state.insights, "engagement_rate");
   $("app-content").innerHTML = `
     ${pageHeader("Welcome back, Vennela Sagar!", "Here's your Instagram performance overview",
-      `<button class="primary" onclick="runExtraPost()">✦ Generate Extra Post</button><button class="secondary" onclick="navigate('calendar')">View Calendar &nbsp;→</button>`)}
+      `<button class="secondary" onclick="navigate('calendar')">View Calendar &nbsp;→</button>`)}
     ${state.insights?.stale ? `<div class="api-warning"><b>Showing cached Instagram data</b><p>${esc(state.insights.stale_reason || "The latest metrics could not be refreshed.")}</p></div>` : ""}
+    ${imageGenerationNotice}
     <section class="summary-grid">
-      <article class="summary-card purple"><div class="summary-icon">✦</div><div><b>${todayGenerated} / ${target}</b><small>Today&apos;s Generation</small></div></article>
+      <article class="summary-card purple"><div class="summary-icon">✦</div><div><b>${todayGenerated} / ${target}</b><small>Images Generated Today</small></div></article>
       <article class="summary-card green"><div class="summary-icon">◷</div><div><b>${counts.pending_approval || 0}</b><small>Pending Approval</small></div></article>
       ${dashboardSummaryCards(posts, metrics)}
       <article class="summary-card blue"><div class="summary-icon">↻</div><div><b>${trendRefresh ? dateLabel(trendRefresh) : "Starting"}</b><small>Trend Refresh</small></div></article>
@@ -457,11 +480,10 @@ function unavailableReason(data, metric) {
 }
 
 function displayedPostMetric(data, metric) {
-  const accountValue = latestMetric(data?.metrics?.[metric]);
   return {
-    label:metric[0].toUpperCase()+metric.slice(1),
-    value:accountValue,
-    reason:unavailableReason(data, metric)
+    label: metric[0].toUpperCase() + metric.slice(1),
+    value: latestMetric(data?.metrics?.[metric]),
+    reason: unavailableReason(data, metric)
   };
 }
 
@@ -469,20 +491,43 @@ function instagramStat(icon, label, value, reason) {
   return `<div class="instagram-stat"><span>${icon}</span><div><b>${value === null || value === undefined ? metricUnavailable(reason) : number(value)}</b><small>${label}</small></div></div>`;
 }
 
-function renderPostChart(performance, loading = false) {
+function renderPostChart(performance, loading = false, premium = false) {
   if (loading && !performance.length) return `<div class="chart-empty">Loading Instagram performance…</div>`;
   if (!performance.length) return `<div class="chart-empty">No published Instagram posts are available for charting in this period.</div>`;
   const data = {
-    views: performance.map(point=>({date:point.date,value:point.views})),
-    likes: performance.map(point=>({date:point.date,value:point.likes})),
-    comments: performance.map(point=>({date:point.date,value:point.comments}))
+    views: performance.map(point => ({date:point.date,value:point.views})),
+    likes: performance.map(point => ({date:point.date,value:point.likes})),
+    comments: performance.map(point => ({date:point.date,value:point.comments}))
   };
-  return lineChart(data);
+  if (!premium) return lineChart(data);
+  const totals = ["views", "likes", "comments"].map(key => ({
+    key,
+    label: key[0].toUpperCase() + key.slice(1),
+    value: performance.reduce((sum, point) => {
+      const value = Number(point[key]);
+      return sum + (Number.isFinite(value) ? Math.max(0, value) : 0);
+    }, 0)
+  }));
+  const total = totals.reduce((sum, item) => sum + item.value, 0);
+  const circumference = 2 * Math.PI * 42;
+  let offset = 0;
+  const arcs = totals.map(item => {
+    const length = total ? item.value / total * circumference : 0;
+    const arc = `<circle class="donut-segment ${item.key}" cx="60" cy="60" r="42" stroke-dasharray="${length} ${circumference - length}" stroke-dashoffset="${-offset}"><title>${item.label}: ${number(item.value)}</title></circle>`;
+    offset += length;
+    return arc;
+  }).join("");
+  const maximum = Math.max(...totals.map(item => item.value), 1);
+  const bars = totals.map((item, index) => {
+    const y = 29 + index * 43;
+    const width = item.value / maximum * 255;
+    return `<g class="metric-bar ${item.key}"><text x="0" y="${y + 4}">${item.label}</text><rect x="88" y="${y - 10}" width="255" height="16" rx="8" class="bar-track"/><rect x="88" y="${y - 10}" width="${width}" height="16" rx="8" class="bar-fill"/><text x="355" y="${y + 4}" class="bar-value">${number(item.value)}</text><title>${item.label}: ${number(item.value)}</title></g>`;
+  }).join("");
+  return `<div class="premium-chart-suite"><div class="premium-chart-main"><div class="chart-legend"><span class="views">● Views</span><span class="likes">● Likes</span><span class="comments">● Comments</span></div>${lineChart(data, true)}</div><div class="premium-chart-details"><article class="premium-chart-card"><div class="premium-chart-heading"><h3>Performance mix</h3><small>Totals across loaded posts</small></div><div class="donut-chart-wrap"><svg class="donut-chart" viewBox="0 0 120 120" role="img" aria-label="Views, likes and comments share">${arcs}<circle class="donut-center" cx="60" cy="60" r="29"/><text class="donut-total" x="60" y="58" text-anchor="middle">${number(total)}</text><text class="donut-caption" x="60" y="72" text-anchor="middle">combined metrics</text></svg><div class="donut-legend">${totals.map(item => `<span class="${item.key}"><i></i><b>${item.label}</b><small>${number(item.value)}</small></span>`).join("")}</div></div></article><article class="premium-chart-card"><div class="premium-chart-heading"><h3>Metric comparison</h3><small>Totals across loaded posts</small></div><svg class="horizontal-bars" viewBox="0 0 440 150" role="img" aria-label="Horizontal comparison of views, likes and comments">${bars}</svg></article></div></div>`;
 }
 
 function renderTopPost(post) {
-  return `<article class="panel top-post"><div class="section-head"><div><h2>Top Performing Post</h2></div><span class="top-badge">🔥 Top Post</span></div>
-    <div class="top-post-body">${post.image_url ? `<img src="${esc(post.image_url)}" alt="${esc(post.caption || "Instagram post")}">` : `<div class="image-fallback">Image unavailable</div>`}<div class="top-post-info"><b>${esc(post.caption || "Caption unavailable")}</b><small>${dateLabel(post.published_at)}</small><div class="post-metrics"><span>◉ ${number(post.insights?.views)}</span><span>♥ ${number(post.likes)}</span><span>○ ${number(post.comments)}</span></div></div></div></article>`;
+  return `<article class="panel top-post"><div class="section-head"><div><h2>Top Performing Post</h2></div><span class="top-badge">🔥 Top Post</span></div><div class="top-post-body">${post.image_url ? `<img src="${esc(post.image_url)}" alt="${esc(post.caption || "Instagram post")}">` : `<div class="image-fallback">Image unavailable</div>`}<div class="top-post-info"><b>${esc(post.caption || "Caption unavailable")}</b><small class="top-post-date">${dateLabel(post.published_at)}</small><div class="post-metrics"><span class="metric-views"><i>◉</i><b>${number(post.insights?.views)}</b><small>Views</small></span><span class="metric-likes"><i>♥</i><b>${number(post.likes)}</b><small>Likes</small></span><span class="metric-comments"><i>○</i><b>${number(post.comments)}</b><small>Comments</small></span></div></div></div></article>`;
 }
 
 function postCardMini(post, index) {
@@ -502,46 +547,18 @@ function renderInsights() {
   const metrics = data.metrics || {};
   const likes = displayedPostMetric(data, "likes");
   const comments = displayedPostMetric(data, "comments");
-  const unavailableReasons = (data.unavailable || []).map(x=>`<li><b>${esc(x.metric)}</b>: ${esc(x.reason)}</li>`).join("");
+  const unavailableReasons = (data.unavailable || []).map(item => `<li><b>${esc(item.metric)}</b>: ${esc(item.reason)}</li>`).join("");
   if (state.insightsLoading && !state.insights) {
     $("app-content").innerHTML = `${pageHeader("Instagram Insights","Loading account and post performance…")}<div class="chart-empty" role="status">Loading Instagram Insights…</div>`;
     return;
   }
-  $("app-content").innerHTML = `
-    ${pageHeader("Instagram Insights", data.connected ? `Last refreshed ${dateLabel(data.refreshed_at)} · ${timeLabel(data.refreshed_at)}` : "Instagram connection unavailable",
-      `<div class="insight-controls"><select onchange="changeInsightsDays(this.value)"><option value="7" ${state.insightsDays===7?"selected":""}>Last 7 Days</option><option value="30" ${state.insightsDays===30?"selected":""}>Last 30 Days</option><option value="90" ${state.insightsDays===90?"selected":""}>Last 90 Days</option></select><button class="secondary" onclick="refreshInsights()">↻ Refresh Insights</button></div>`)}
-    ${data.connected ? "" : `<div class="api-warning"><b>Instagram metrics unavailable</b><p>${esc(data.reason || "Reconnect Instagram and verify that the account has granted the required insights permissions.")}</p></div>`}
-    ${data.stale ? `<div class="api-warning"><b>Showing cached Instagram data</b><p>${esc(data.stale_reason || "The latest metrics could not be refreshed.")}</p></div>` : ""}
-    ${unavailableReasons ? `<details class="permission-details"><summary>Permission or API availability details</summary><ul>${unavailableReasons}</ul></details>` : ""}
-    &#x20;\<section class="insights-cards" style="display\:grid;grid-template-columns\:repeat(4,minmax(0,1fr));gap:13px;margin:16px 0;">
-
-&#x20; \<div style="background\:linear-gradient(135deg,rgba(204,119,164,0.88),rgba(226,165,194,0.78));backdrop-filter\:blur(14px);-webkit-backdrop-filter\:blur(14px);border:1px solid rgba(255,255,255,0.55);border-radius:17px;padding:12px 15px;min-height:88px;box-shadow:0 5px 16px rgba(155,83,125,0.18),inset 0 1px 2px rgba(255,255,255,0.5);color:#fff;">
-&#x20;   \<div style="font-size:21px;margin-bottom:3px;">◉\</div>
-&#x20;   \<div style="font-size:29px;font-weight:800;line-height:1.15;">${latestMetric(metrics.views)}\</div>
-&#x20;   \<div style="font-size:15px;font-weight:700;margin-top:3px;">Views\</div>
-&#x20; \</div>
-
-&#x20; \<div style="background\:linear-gradient(135deg,rgba(99,139,190,0.88),rgba(151,185,222,0.78));backdrop-filter\:blur(14px);-webkit-backdrop-filter\:blur(14px);border:1px solid rgba(255,255,255,0.55);border-radius:17px;padding:12px 15px;min-height:88px;box-shadow:0 5px 16px rgba(75,112,160,0.18),inset 0 1px 2px rgba(255,255,255,0.5);color:#fff;">     \<div style="font-size:21px;margin-bottom:3px;">◎\</div>     \<div style="font-size:29px;font-weight:800;line-height:1.15;">${latestMetric(metrics.reach)}\</div>     \<div style="font-size:15px;font-weight:700;margin-top:3px;">Accounts Reached\</div>   \</div>
-
-&#x20; \<div style="background\:linear-gradient(135deg,rgba(196,133,83,0.88),rgba(229,181,139,0.8));backdrop-filter\:blur(14px);-webkit-backdrop-filter\:blur(14px);border:1px solid rgba(255,255,255,0.55);border-radius:17px;padding:12px 15px;min-height:88px;box-shadow:0 5px 16px rgba(160,105,60,0.18),inset 0 1px 2px rgba(255,255,255,0.5);color:#fff;">     \<div style="font-size:21px;margin-bottom:3px;">♥\</div>     \<div style="font-size:29px;font-weight:800;line-height:1.15;">${likes.value}\</div>     \<div style="font-size:15px;font-weight:700;margin-top:3px;">${likes.label}\</div>   \</div>
-
-&#x20; \<div style="background\:linear-gradient(135deg,rgba(91,145,116,0.88),rgba(150,193,164,0.8));backdrop-filter\:blur(14px);-webkit-backdrop-filter\:blur(14px);border:1px solid rgba(255,255,255,0.55);border-radius:17px;padding:12px 15px;min-height:88px;box-shadow:0 5px 16px rgba(65,120,88,0.18),inset 0 1px 2px rgba(255,255,255,0.5);color:#fff;">     \<div style="font-size:21px;margin-bottom:3px;">○\</div>     \<div style="font-size:29px;font-weight:800;line-height:1.15;">${comments.value}\</div>     \<div style="font-size:15px;font-weight:700;margin-top:3px;">${comments.label}\</div>   \</div>
-
-\</section>
-
-    <section class="insights-grid">
-      <article class="panel performance-card"><div class="section-head"><h2>Performance Overview</h2></div><div class="chart-legend"><span class="views">● Views</span><span class="likes">● Likes</span><span class="comments">● Comments</span></div>${renderPostChart(data.performance || [], state.insightsLoading)}</article>
-      <article class="panel engagement-card"><div class="section-head"><h2>Engagement</h2></div><div class="engagement-metrics">
-        ${engagementMini("Engagement Rate",latestMetric(metrics.engagement_rate),unavailableReason(data,"engagement_rate"),"percent")}
-        ${engagementMini("Total Followers",data.account?.followers_count ?? null,unavailableReason(data,"total_followers"))}
-        ${engagementMini("Profile Visits",latestMetric(metrics.profile_views),unavailableReason(data,"profile_views"))}
-        ${engagementMini("Website Clicks",latestMetric(metrics.website_clicks),unavailableReason(data,"website_clicks"))}
-        ${engagementMini("Shares",latestMetric(metrics.shares),unavailableReason(data,"shares"))}
-        ${engagementMini("Saves",latestMetric(metrics.saves),unavailableReason(data,"saves"))}
-        ${engagementMini("Accounts Engaged",latestMetric(metrics.accounts_engaged),unavailableReason(data,"accounts_engaged"))}
-      </div></article>
-    </section>
-    <section class="panel post-performance"><div class="section-head"><div><h2>Post Performance</h2><small>Recently published Instagram posts</small></div></div><div class="published-grid">${posts.length ? posts.map((post,index)=>postPerformanceCard(post,index)).join("") : `<div class="empty-block">No published Instagram posts are available.</div>`}</div></section>`;
+  const cards = [
+    ["◉", "Views", latestMetric(metrics.views), metrics.views, unavailableReason(data, "views"), "views"],
+    ["◎", "Accounts Reached", latestMetric(metrics.reach), metrics.reach, unavailableReason(data, "reach"), "reach"],
+    ["♥", likes.label, likes.value, metrics.likes, likes.reason, "likes"],
+    ["○", comments.label, comments.value, metrics.comments, comments.reason, "comments"]
+  ];
+  $("app-content").innerHTML = `${pageHeader("Instagram Insights", data.connected ? `Last refreshed ${dateLabel(data.refreshed_at)} · ${timeLabel(data.refreshed_at)}` : "Instagram connection unavailable", `<div class="insight-controls"><select onchange="changeInsightsDays(this.value)"><option value="7" ${state.insightsDays===7?"selected":""}>Last 7 Days</option><option value="30" ${state.insightsDays===30?"selected":""}>Last 30 Days</option><option value="90" ${state.insightsDays===90?"selected":""}>Last 90 Days</option></select><button class="secondary" onclick="refreshInsights()">↻ Refresh Insights</button></div>`)}${data.connected ? "" : `<div class="api-warning"><b>Instagram metrics unavailable</b><p>${esc(data.reason || "Reconnect Instagram and verify that the account has granted the required insights permissions.")}</p></div>`}${data.stale ? `<div class="api-warning"><b>Showing cached Instagram data</b><p>${esc(data.stale_reason || "The latest metrics could not be refreshed.")}</p></div>` : ""}${unavailableReasons ? `<details class="permission-details"><summary>Permission or API availability details</summary><ul>${unavailableReasons}</ul></details>` : ""}<section class="insights-cards">${cards.map(card => insightCard(...card)).join("")}</section><section class="insights-grid"><article class="panel performance-card"><div class="section-head"><h2>Performance Overview</h2></div>${renderPostChart(data.performance || [], state.insightsLoading, true)}</article><article class="panel engagement-card"><div class="section-head"><h2>Engagement</h2></div><div class="engagement-metrics">${engagementMini("Engagement Rate",latestMetric(metrics.engagement_rate),unavailableReason(data,"engagement_rate"),"percent")}${engagementMini("Total Followers",data.account?.followers_count ?? null,unavailableReason(data,"total_followers"))}${engagementMini("Profile Visits",latestMetric(metrics.profile_views),unavailableReason(data,"profile_views"))}${engagementMini("Website Clicks",latestMetric(metrics.website_clicks),unavailableReason(data,"website_clicks"))}${engagementMini("Shares",latestMetric(metrics.shares),unavailableReason(data,"shares"))}${engagementMini("Saves",latestMetric(metrics.saves),unavailableReason(data,"saves"))}${engagementMini("Accounts Engaged",latestMetric(metrics.accounts_engaged),unavailableReason(data,"accounts_engaged"))}</div></article></section><section class="panel post-performance"><div class="section-head"><div><h2>Post Performance</h2><small>Recently published Instagram posts</small></div></div><div class="published-grid">${posts.length ? posts.map((post,index)=>postPerformanceCard(post,index)).join("") : `<div class="empty-block">No published Instagram posts are available.</div>`}</div></section>`;
 }
 
 function insightCard(icon,title,value,series,reason,metricColor) {
@@ -708,8 +725,11 @@ function calendarPostCard(post) {
   const caption = postCaption(post);
   const busy = state.calendarBusy.has(post.id);
   const scheduledTime = scheduledTimeLabel(post.scheduled_at);
+  const isReel = post.post_type === "reel";
   return `<article class="calendar-post-card">
-    <div class="calendar-post-image">${post.image_url
+    <div class="calendar-post-image">${isReel && post.video_url
+      ? `<video muted playsinline preload="metadata" src="${esc(post.video_url)}"></video>`
+      : post.image_url
       ? `<img src="${esc(post.image_url)}" alt="Scheduled post image" onerror="this.style.display='none';this.nextElementSibling.style.display='grid'"><div class="calendar-image-fallback" style="display:none">Image unavailable</div>`
       : `<div class="calendar-image-fallback">Image unavailable</div>`}</div>
     <div class="calendar-post-content">
@@ -718,11 +738,13 @@ function calendarPostCard(post) {
       <p class="calendar-post-caption">${esc(caption || "Caption unavailable")}</p>
       ${post.status === "failed" && post.error ? `<small class="post-management-error">${esc(post.error)}</small>` : ""}
     </div>
-    <div class="calendar-post-actions">
-      <button class="schedule-action" ${busy?"disabled":""} onclick="schedulePost(${post.id})">${post.scheduled_at?"Change Schedule":"Schedule"}</button>
-      <button class="publish-action" ${busy?"disabled":""} onclick="publishCalendarPost(${post.id})">Post Now</button>
+    ${isReel ? `<div class="calendar-post-actions">
+      ${["approved","scheduled"].includes(post.status) && !post.instagram_id ? `<button class="publish-action" ${busy?"disabled":""} onclick="publishCalendarPost(${post.id})">${busy?"Publishing…":"Post Now"}</button>` : ""}
+      <button class="reject-action" ${busy?"disabled":""} onclick="rejectCalendarReel(${post.id},${post.reel_id})">Reject</button>
+    </div>` : `<div class="calendar-post-actions">
+      ${["approved","scheduled","failed"].includes(post.status) && !post.instagram_id ? `<button class="publish-action" ${busy?"disabled":""} onclick="publishCalendarPost(${post.id})">${busy?"Publishing…":"Post Now"}</button>` : ""}
       <button class="reject-action" ${busy?"disabled":""} onclick="rejectCalendarPost(${post.id})">Reject</button>
-    </div>
+    </div>`}
   </article>`;
 }
 
@@ -819,7 +841,7 @@ function renderAnalytics() {
   const data = state.insights || {};
   const likes = displayedPostMetric(data, "likes");
   const comments = displayedPostMetric(data, "comments");
-  $("app-content").innerHTML = `${pageHeader("Analytics","Publishing and Instagram performance analytics")}<section class="insights-cards">${insightCard("◉","Views",latestMetric(metrics.views),metrics.views,unavailableReason(data,"views"),"views")}${insightCard("♥",likes.label,likes.value,metrics.likes,likes.reason,"likes")}${insightCard("○",comments.label,comments.value,metrics.comments,comments.reason,"comments")}${insightCard("◎","Accounts Reached",latestMetric(metrics.reach),metrics.reach,unavailableReason(data,"reach"),"reach")}</section><section class="panel performance-card"><div class="section-head"><h2>Publishing Performance</h2></div>${renderPostChart(data.performance || [], state.insightsLoading)}</section>`;
+  $("app-content").innerHTML = `${pageHeader("Analytics","Publishing and Instagram performance analytics")}<section class="insights-cards">${insightCard("◉","Views",latestMetric(metrics.views),metrics.views,unavailableReason(data,"views"),"views")}${insightCard("♥",likes.label,likes.value,metrics.likes,likes.reason,"likes")}${insightCard("○",comments.label,comments.value,metrics.comments,comments.reason,"comments")}${insightCard("◎","Accounts Reached",latestMetric(metrics.reach),metrics.reach,unavailableReason(data,"reach"),"reach")}</section><section class="panel performance-card"><div class="section-head"><h2>Publishing Performance</h2></div>${renderPostChart(data.performance || [], state.insightsLoading, true)}</section>`;
 }
 
 function renderPosts() {
@@ -833,11 +855,11 @@ function renderPosts() {
     all:"All", pending_approval:"Pending Approval",
     scheduled:"Scheduled", published:"Published", rejected:"Rejected"
   };
-  $("app-content").innerHTML = `${pageHeader("Posts","Manage generated and published Instagram posts")}<section class="posts-page-toolbar"><div>${filters.map(s=>`<button class="${state.postsFilter===s?"active":""}" onclick="setPostsFilter('${s}')">${filterLabels[s]}</button>`).join("")}</div><input type="search" placeholder="Search posts..." oninput="state.search=this.value.toLowerCase();renderPosts()"></section><section class="posts-management-grid">${filtered.length?filtered.map(p=>{
+  $("app-content").innerHTML = `${pageHeader("Posts","Manage generated and published Instagram posts")}<section class="posts-page-toolbar"><div>${filters.map(s=>`<button class="${state.postsFilter===s?"active":""}" onclick="setPostsFilter('${s}')">${filterLabels[s]}</button>`).join("")}</div><div><button onclick="document.getElementById('generated-image-zip').click()">Import image ZIP</button><input id="generated-image-zip" type="file" accept=".zip,application/zip" hidden onchange="importGeneratedImageZip(this)"><input type="search" placeholder="Search posts..." oninput="state.search=this.value.toLowerCase();renderPosts()"></div></section><section class="posts-management-grid">${filtered.length?filtered.map(p=>{
     let actions = "";
     const busy = state.postsBusy.has(p.id);
-    if (p.status==="pending_approval") actions=`<button class="approve-action" onclick="approveDraft(${p.id})">Approve &amp; Schedule</button><button class="reject-action" onclick="rejectPost(${p.id})">Reject</button>`;
-    else if (p.status==="scheduled" || p.status==="approved" || p.status==="failed") actions=`<button class="publish-action" ${busy?"disabled":""} onclick="publishLocalPost(${p.id})">Post Now</button><button class="reject-action" ${busy?"disabled":""} onclick="rejectPost(${p.id})">Reject</button>`;
+    if (p.status==="pending_approval") actions=`<button class="secondary" onclick="previewGeneratedPost(${p.id})">Preview</button><button class="secondary" onclick="editGeneratedPost(${p.id})">Edit</button><button class="approve-action" onclick="approveDraft(${p.id})">Approve &amp; Schedule</button><button class="reject-action" onclick="rejectPost(${p.id})">Reject</button>`;
+    else if (p.status==="scheduled" || p.status==="approved") actions=`<button class="approve-action" ${busy?"disabled":""} onclick="publishLocalPost(${p.id})">Post Now</button><button class="reject-action" ${busy?"disabled":""} onclick="rejectPost(${p.id})">Reject</button>`;
     else if (p.status==="published" && p.instagram_id) actions=`<button class="delete-instagram-action" ${busy?"disabled":""} onclick="deleteInstagramPost(${p.id})">Delete</button>`;
     const image = p.image_url
       ? `<img src="${esc(p.image_url)}" alt="${esc(p.topic||"Instagram post")}" loading="lazy" decoding="async" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><div class="image-fallback" hidden>Image unavailable</div>`
@@ -852,6 +874,56 @@ function renderPosts() {
       : "";
     return `<article class="post-management-card">${image}<div class="post-management-body">${statusBadge}<b>${esc(p.topic||"Untitled Post")}</b><small>Created ${dateLabel(p.created_at)}</small>${scheduledDate}<div class="post-actions">${actions}</div></div></article>`;
   }).join(""):'<div class="empty-block">No posts found.</div>'}</section>`;
+}
+
+async function importGeneratedImageZip(input) {
+  const file = input.files?.[0];
+  if (!file) return;
+  const form = new FormData();
+  form.append("file", file);
+  try {
+    const response = await fetch("/api/posts/import-zip", {
+      method:"POST", body:form, credentials:"same-origin",
+      headers: state.csrfToken ? {"X-CSRF-Token":state.csrfToken} : {}
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.detail || "Image ZIP import failed.");
+    state.dashboard = await api("/api/dashboard");
+    if (state.route === "posts") renderPosts();
+    showToast(`${result.imported} image${result.imported === 1 ? "" : "s"} imported to drafts for review.`);
+  } catch (error) { alert(error.message); }
+  finally { input.value = ""; }
+}
+
+function previewGeneratedPost(postId) {
+  const post = (state.dashboard?.posts || []).find(item => item.id === postId);
+  if (!post) return;
+  const modal = document.createElement("div");
+  modal.className = "detail-modal";
+  modal.innerHTML = `<div class="detail-backdrop" onclick="this.parentElement.remove()"></div><article class="detail-dialog"><button class="detail-close" onclick="this.closest('.detail-modal').remove()">×</button><div class="detail-dialog-grid">${post.image_url ? `<img src="${esc(post.image_url)}" alt="${esc(post.topic || "Instagram draft")}">` : `<div class="image-fallback">Image unavailable</div>`}<div><small class="dialog-label">Pending human review</small><h2>${esc(post.topic || "Instagram draft")}</h2><p>${esc(post.caption || "Caption unavailable")}</p><p>${esc((post.hashtags || []).map(tag => `#${tag}`).join(" "))}</p><button class="approve-action" onclick="this.closest('.detail-modal').remove();approveDraft(${post.id})">Approve &amp; Schedule</button></div></div></article>`;
+  document.body.appendChild(modal);
+}
+
+function editGeneratedPost(postId) {
+  const post = (state.dashboard?.posts || []).find(item => item.id === postId);
+  if (!post || post.status !== "pending_approval") return;
+  const modal = document.createElement("div");
+  modal.className = "detail-modal";
+  modal.innerHTML = `<div class="detail-backdrop" onclick="this.parentElement.remove()"></div><article class="detail-dialog image-edit-dialog"><button class="detail-close" onclick="this.closest('.detail-modal').remove()">×</button><h2>Edit draft</h2><label>Topic<input id="edit-image-topic" value="${esc(post.topic || "")}"></label><label>Caption<textarea id="edit-image-caption">${esc(post.caption || "")}</textarea></label><label>Hashtags (comma separated)<input id="edit-image-hashtags" value="${esc((post.hashtags || []).join(", "))}"></label><button class="approve-action" onclick="saveGeneratedPostEdit(${post.id},this)">Save changes</button></article>`;
+  document.body.appendChild(modal);
+}
+
+async function saveGeneratedPostEdit(postId, button) {
+  const dialog = button.closest(".detail-modal");
+  try {
+    await api(`/api/posts/${postId}`, {method:"PATCH", body:JSON.stringify({
+      topic:dialog.querySelector("#edit-image-topic").value.trim(),
+      caption:dialog.querySelector("#edit-image-caption").value.trim(),
+      hashtags:dialog.querySelector("#edit-image-hashtags").value.split(",").map(tag=>tag.trim().replace(/^#/,"")).filter(Boolean)
+    })});
+    state.dashboard = await api("/api/dashboard");
+    dialog.remove(); renderPosts(); showToast("Draft changes saved. Human approval is still required.");
+  } catch (error) { alert(error.message); }
 }
 
 async function loadSuggestedPosts(silent = false) {
@@ -907,7 +979,7 @@ function renderSuggestedPosts() {
   const generationMessage = generation?.status === "running"
     ? `<div class="suggestion-generation" role="status"><span class="suggestion-spinner" aria-hidden="true"></span><span>Generating suggestions from recent Instagram performance and trending topics. This may take a few minutes.</span></div>`
     : generation?.error
-      ? `<div class="suggestion-generation suggestion-generation-error" role="alert">${esc(generation.error)}${["failed","incomplete"].includes(generation.status) ? ` <button onclick="retrySuggestionGeneration()" ${state.suggestionsRetrying ? "disabled" : ""}>${state.suggestionsRetrying ? "Retrying…" : "Retry generation"}</button>` : ""}</div>`
+      ? `<div class="suggestion-generation suggestion-generation-error" role="alert">${esc(generation.error)}. Automatic recovery will retry eligible work.</div>`
       : "";
   const errorMessage = state.suggestionsError
     ? `<div class="suggestion-generation suggestion-generation-error" role="alert">${esc(state.suggestionsError)} <button onclick="loadSuggestedPosts()">Retry</button></div>`
@@ -924,7 +996,6 @@ function renderSuggestedPosts() {
       if (!postStatus || postStatus === "pending_approval") {
         actions += `<button class="approve-action" ${busy ? "disabled" : ""} onclick="runSuggestionAction(${id},'approve')">Approve &amp; Schedule</button>`;
       }
-      actions += `<button class="publish-action" ${busy ? "disabled" : ""} onclick="runSuggestionAction(${id},'publish-now')">Post Now</button>`;
       actions += `<button class="reject-action" ${busy ? "disabled" : ""} onclick="runSuggestionAction(${id},'reject')">Reject</button>`;
     }
     const hashtags = (post.hashtags || []).map(tag => `#${esc(tag)}`).join(" ");
@@ -968,6 +1039,121 @@ function renderSuggestedPosts() {
       <small>Predicted reach is an AI estimate, never a reported Instagram metric.</small>
     </section>
     <section class="suggested-posts-grid">${cards || empty}</section>`;
+}
+
+async function loadReelSuggestions() {
+  if (!state.authenticated || state.reelsLoading) return;
+  state.reelsLoading = true;
+  renderReelSuggestions();
+  try {
+    const result = await api("/api/reel-suggestions");
+    state.reelSuggestions = result.reels || [];
+    state.reelProvider = result;
+  } catch (error) {
+    alert(error.message);
+  } finally {
+    state.reelsLoading = false;
+    if (state.route === "reels") renderReelSuggestions();
+  }
+}
+
+function renderReelSuggestions() {
+  const topics = state.dashboard?.trends || [];
+  const provider = state.reelProvider || {};
+  const labels = {
+    trend_discovered:"Queued", prompt_ready:"Queued", awaiting_video:"Processing",
+    processing:"Processing", ready_for_review:"READY · Awaiting your approval", approved:"Approved",
+    rejected:"Rejected", scheduled:"Scheduled", publishing:"Publishing", published:"Published", failed:"Failed"
+  };
+  const cards = (state.reelSuggestions || []).map(reel => {
+    const id = Number(reel.id), busy = state.reelsBusy.has(id);
+    const tags = (reel.hashtags || []).map(tag => `#${esc(tag)}`).join(" ");
+    const video = reel.video_url
+      ? `<video class="reel-preview" controls playsinline preload="metadata" poster="${esc(reel.thumbnail_url || "")}" src="${esc(reel.video_url)}"></video>`
+      : `<div class="reel-video-placeholder">${reel.status === "failed" ? "Generation failed. Automatic recovery will retry when available." : "Reel is being generated automatically."}</div>`;
+    let actions = "";
+    if (reel.status === "processing" || reel.status === "trend_discovered") actions += `<span class="reel-processing">Working… this page will refresh automatically.</span>`;
+    if (reel.status === "ready_for_review") {
+      actions += `<button class="approve-action" ${busy?"disabled":""} onclick="reelAction(${id},'approve')">APPROVE &amp; SCHEDULE</button>`;
+      actions += `<button class="reject-action" ${busy?"disabled":""} onclick="reelAction(${id},'reject')">REJECT</button>`;
+    }
+    if (reel.status === "scheduled" || (reel.status === "failed" && reel.linked_post_id)) {
+      actions += `<button class="publish-action" ${busy?"disabled":""} onclick="publishReelNow(${id})">${busy?"Publishing…":"POST NOW"}</button>`;
+      actions += `<button class="reject-action" ${busy?"disabled":""} onclick="reelAction(${id},'reject')">REJECT</button>`;
+    }
+    if (reel.video_url) actions += `<a class="secondary" href="${esc(reel.video_url)}" download="trendpilot-reel-${id}.mp4">DOWNLOAD MP4</a>`;
+    const status = labels[reel.status] || reel.status;
+    return `<article class="reel-card panel">
+      <div class="reel-card-media">${video}</div>
+      <div class="reel-card-content">
+        <div class="reel-card-status"><span class="reel-status ${esc(reel.status)}">${esc(status)}</span><small>${esc(dateLabel(reel.created_at))} · ${esc(reel.resolution)} · ${esc(reel.duration_label||`${reel.duration}s`)}</small></div>
+        <h2>${esc(reel.topic)}</h2>
+        <label class="reel-edit-label">Caption<textarea id="reel-caption-${id}" ${reel.status==="ready_for_review"?"":"disabled"} onchange="saveReelText(${id})">${esc(reel.caption)}</textarea></label>
+        <label class="reel-edit-label">Hashtags<input id="reel-tags-${id}" value="${esc((reel.hashtags||[]).map(tag=>`#${tag}`).join(" "))}" ${reel.status==="ready_for_review"?"":"disabled"} onchange="saveReelText(${id})"></label>
+        ${reel.scheduled_at?`<small>Scheduled: ${esc(scheduledDateLabel(reel.scheduled_at))} ${esc(scheduledTimeLabel(reel.scheduled_at))}</small>`:""}
+        ${reel.error?`<div class="reel-error">${esc(reel.error)}</div>`:""}
+        <div class="reel-actions">${actions}</div>
+      </div>
+    </article>`;
+  }).join("");
+  const empty = state.reelsLoading ? "Loading Reel suggestions…" : (provider.video_generation_available
+    ? "Up to two topic-specific Reels are generated automatically each day."
+    : (provider.video_generation_message || "Automatic Reel generation is not configured."));
+  $("app-content").innerHTML = `${pageHeader("Suggested Reels","Up to two automatically generated topic-specific Reels, ready for your review")}${!provider.video_generation_available?`<div class="reel-provider-note"><b>Automatic Reel generation unavailable:</b> ${esc(empty)}</div>`:""}<section class="reel-suggestions-grid">${cards||`<div class="reel-empty panel">${esc(empty)}</div>`}</section>`;
+}
+
+async function reelAction(id, action) {
+  if (state.reelsBusy.has(id)) return;
+  if (action === "reject" && !confirm("Reject this Reel? It will not be scheduled or published.")) return;
+  state.reelsBusy.add(id); renderReelSuggestions();
+  try {
+    await api(`/api/reel-suggestions/${id}/${action}`, {method:"POST"});
+    showToast(action === "approve" ? "Reel approved and added to the existing schedule." : action === "reject" ? "Reel rejected and archived." : "Reel processing started.");
+    await loadReelSuggestions();
+  } catch (error) { alert(error.message); }
+  finally { state.reelsBusy.delete(id); if (state.route==="reels") renderReelSuggestions(); }
+}
+
+async function saveReelText(id) {
+  const caption = document.getElementById(`reel-caption-${id}`)?.value || "";
+  const hashtags = (document.getElementById(`reel-tags-${id}`)?.value || "").split(/[ ,]+/).map(tag=>tag.replace(/^#/ ,"")).filter(Boolean);
+  try {
+    await api(`/api/reel-suggestions/${id}`, {method:"PATCH",body:JSON.stringify({caption,hashtags})});
+    showToast("Reel caption and hashtags saved.");
+    await loadReelSuggestions();
+  } catch (error) { alert(error.message); }
+}
+
+async function scheduleReel(id) {
+  const value = document.getElementById(`reel-time-${id}`)?.value;
+  if (!value) return alert("Choose a date and time first.");
+  try {
+    const scheduled_at = new Date(value).toISOString();
+    await api(`/api/reel-suggestions/${id}/schedule`, {method:"POST",body:JSON.stringify({scheduled_at})});
+    showToast("Approved Reel scheduled. It will publish at the selected time.");
+    await loadReelSuggestions();
+  } catch (error) { alert(error.message); }
+}
+
+async function publishReelNow(id) {
+  if (state.reelsBusy.has(id) || !confirm("Publish this approved Reel to Instagram now?")) return;
+  state.reelsBusy.add(id);
+  renderReelSuggestions();
+  try {
+    const result = await api(`/api/reel-suggestions/${id}/publish-now`, {method:"POST"});
+    showToast(result.message || "Reel published successfully.");
+    await loadReelSuggestions();
+  } catch (error) { alert(error.message); }
+  finally {
+    state.reelsBusy.delete(id);
+    if (state.route === "reels") renderReelSuggestions();
+  }
+}
+
+async function deleteReel(id) {
+  if (!confirm("Delete this Reel and its local media files?")) return;
+  try { await api(`/api/reel-suggestions/${id}`, {method:"DELETE"}); showToast("Reel deleted."); await loadReelSuggestions(); }
+  catch (error) { alert(error.message); }
 }
 
 function handleSuggestedImageError(image) {
@@ -1172,6 +1358,7 @@ async function rejectPost(postId) {
 }
 
 async function publishCalendarPost(postId) {
+  if (state.calendarBusy.has(postId)) return;
   if (!confirm("Publish this post to Instagram now?")) return;
   state.calendarBusy.add(postId);
   renderCalendar();
@@ -1180,6 +1367,11 @@ async function publishCalendarPost(postId) {
     try {
       result = await api(`/api/posts/${postId}/publish-now`, {method:"POST"});
     } catch (error) {
+      try {
+        await loadCalendarPosts(true);
+      } catch (refreshError) {
+        console.error("Could not refresh calendar after a publishing error.", refreshError);
+      }
       alert(error.message);
       return;
     }
@@ -1215,6 +1407,23 @@ async function rejectCalendarPost(postId) {
   }
 }
 
+async function rejectCalendarReel(postId, reelId) {
+  if (!confirm("Reject this scheduled Reel? It will be removed from the calendar and will not publish.")) return;
+  state.calendarBusy.add(postId);
+  renderCalendar();
+  try {
+    await api(`/api/reel-suggestions/${reelId}/reject`, {method:"POST"});
+    state.dashboard = await api("/api/dashboard");
+    showToast("Reel rejected and removed from the schedule.");
+    await loadCalendarPosts();
+  } catch (error) {
+    alert(error.message);
+  } finally {
+    state.calendarBusy.delete(postId);
+    if (state.route === "calendar") renderCalendar();
+  }
+}
+
 async function refreshTrends() {
   try {
     await api("/api/trends/refresh", {method:"POST"});
@@ -1237,7 +1446,7 @@ function navigate(route) {
 async function renderRoute() {
   if (!state.authenticated) return;
   state.route = location.hash.replace("#","") || "dashboard";
-  if (!["dashboard","calendar","trends","analytics","insights","posts","suggested"].includes(state.route)) state.route = "dashboard";
+  if (!["dashboard","calendar","trends","analytics","insights","posts","suggested","reels"].includes(state.route)) state.route = "dashboard";
   document.body.classList.toggle("calendar-route", state.route === "calendar");
   document.querySelectorAll(".sidebar nav a").forEach(link => link.classList.toggle("active", link.dataset.route === state.route));
   if (state.route === "dashboard") renderDashboard();
@@ -1256,6 +1465,10 @@ async function renderRoute() {
   if (state.route === "suggested") {
     renderSuggestedPosts();
     loadSuggestedPosts();
+  }
+  if (state.route === "reels") {
+    renderReelSuggestions();
+    loadReelSuggestions();
   }
   window.scrollTo({top:0,behavior:"smooth"});
 }
@@ -1282,6 +1495,7 @@ setInterval(async () => {
     await loadDashboard();
     if (state.route === "trends") renderTrends();
     if (state.route === "dashboard") renderDashboard();
+    if (state.route === "reels") loadReelSuggestions();
   } catch (error) {
     console.error("Automatic TrendPilot refresh failed:", error);
   }
@@ -1291,6 +1505,13 @@ setInterval(() => {
   if (state.authenticated && state.route === "suggested" &&
       state.suggestionsGeneration?.status === "running") {
     loadSuggestedPosts(true);
+  }
+}, 5000);
+
+setInterval(() => {
+  if (state.authenticated && state.route === "reels" &&
+      (state.reelSuggestions || []).some(reel => ["trend_discovered", "processing"].includes(reel.status))) {
+    loadReelSuggestions();
   }
 }, 5000);
 

@@ -672,16 +672,15 @@ class CalendarPersistenceTests(unittest.TestCase):
                     )
 
                 with patch.object(app, "next_schedule_slots", return_value=[]):
-                    with self.assertRaises(HTTPException) as error:
-                        app.approve_post(1, TEST_USER)
+                    result = app.approve_post(1, TEST_USER)
 
                 with app.connect() as connection:
                     post = connection.execute(
                         "SELECT status,error FROM posts WHERE id=1"
                     ).fetchone()
 
-            self.assertEqual(error.exception.status_code, 503)
-            self.assertEqual(post["status"], "pending_approval")
+            self.assertEqual(result["status"], "approved")
+            self.assertEqual(post["status"], "approved")
             self.assertIn("No available schedule slots", post["error"])
 
     def test_rescheduling_a_post_updates_the_calendar_record(self):

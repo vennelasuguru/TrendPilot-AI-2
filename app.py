@@ -4,6 +4,8 @@ from __future__ import annotations
 import os
 import json
 import io
+import csv
+import zipfile
 import hashlib
 import logging
 import math
@@ -12,6 +14,7 @@ import re
 import time
 import errno
 import sqlite3
+import shutil
 import threading
 import uuid
 import requests
@@ -22,7 +25,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, UploadFile, File, Form
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv
@@ -70,15 +73,20 @@ from trends import (
     display_title,
     diversify_topics,
     filter_software_it_topics,
+    is_software_it_topic,
+    _topics_are_similar,
 )
 from content import generate_post
 from imagegen import (
     create_ai_post_image,
     create_post_image,
+    create_reel_image,
     persist_image,
     search_unsplash_photo,
+    cloudflare_image_status,
 )
 from publisher import publish_post, publishing_status
+import reels as reel_tools
 
 
 # --------------------------------------------------
@@ -93,7 +101,7 @@ _thread_lock = threading.Lock()
 _process_lock_fd = None
 
 AUTO_PUBLISH = os.getenv(
-    "AUTO_PUBLISH", "false"
+    "AUTO_PUBLISH", "true"
 ).lower() in ("1", "true", "yes", "on")
 SCHEDULER_ENABLED = os.getenv(
     "SCHEDULER_ENABLED", "true"
@@ -103,8 +111,21 @@ MIN_SCHEDULE_GAP_MINUTES = max(
 )
 MEDIA_MIGRATION_TOKEN = os.getenv("MEDIA_MIGRATION_TOKEN", "")
 
-DAILY_TARGET = max(15, int(os.getenv("DAILY_POST_TARGET", "15")))
-SUGGESTED_POST_TARGET = max(1, int(os.getenv("SUGGESTED_POST_TARGET", "5")))
+DAILY_IMAGE_LIMIT = 15
+REEL_IMAGE_COUNT = 4
+REEL_DAILY_TARGET = max(0, min(2, int(os.getenv("REEL_DAILY_TARGET", "2"))))
+TREND_DISCOVERY_INTERVAL_MINUTES = max(1, int(os.getenv("TREND_DISCOVERY_INTERVAL_MINUTES", "10")))
+SUGGESTED_POST_TARGET = max(
+    0, min(DAILY_IMAGE_LIMIT - 1,
+           int(os.getenv("SUGGESTED_POST_TARGET", "5")))
+)
+DAILY_TARGET = max(
+    1,
+    min(
+        DAILY_IMAGE_LIMIT - SUGGESTED_POST_TARGET,
+        int(os.getenv("DAILY_POST_TARGET", str(DAILY_IMAGE_LIMIT - SUGGESTED_POST_TARGET))),
+    ),
+)
 SUGGESTION_RUN_STALE_AFTER = timedelta(minutes=30)
 STALE_SUGGESTION_ERROR = (
     "Generation stopped before completion; existing suggestions were preserved."
@@ -267,6 +288,26 @@ def init_db():
             )
         """)
         c.execute("""
+            CREATE TABLE IF NOT EXISTS daily_image_generation_usage(
+                owner_user_id TEXT NOT NULL,
+                run_date TEXT NOT NULL,
+                generated_count INTEGER NOT NULL DEFAULT 0,
+                reserved_count INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(owner_user_id,run_date)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS reel_image_generation_usage(
+                owner_user_id TEXT NOT NULL,
+                run_date TEXT NOT NULL,
+                generated_count INTEGER NOT NULL DEFAULT 0,
+                reserved_count INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(owner_user_id,run_date)
+            )
+        """)
+        c.execute("""
             CREATE TABLE IF NOT EXISTS users(
                 id TEXT PRIMARY KEY,
                 created_at TEXT NOT NULL
@@ -360,6 +401,41 @@ def init_db():
                 PRIMARY KEY(owner_user_id,run_date)
             )
         """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS reel_suggestions(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_user_id TEXT NOT NULL,
+                topic_key TEXT NOT NULL,
+                trend_id INTEGER,
+                topic TEXT NOT NULL,
+                source_url TEXT,
+                video_prompt TEXT NOT NULL DEFAULT '',
+                narration TEXT NOT NULL DEFAULT '',
+                video_path TEXT,
+                voiceover_path TEXT,
+                subtitles_path TEXT,
+                final_video_path TEXT,
+                caption TEXT NOT NULL DEFAULT '',
+                hashtags TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'trend_discovered',
+                scheduled_at TEXT,
+                linked_post_id INTEGER,
+                instagram_id TEXT,
+                error TEXT,
+                provider TEXT NOT NULL DEFAULT 'local_motion_graphics',
+                scenes_json TEXT NOT NULL DEFAULT '[]',
+                thumbnail_path TEXT,
+                generation_attempts INTEGER NOT NULL DEFAULT 0,
+                next_retry_at TEXT,
+                reservation_owner TEXT,
+                reservation_date TEXT,
+                reserved_images INTEGER NOT NULL DEFAULT 0,
+                generated_images INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(owner_user_id,topic_key)
+            )
+        """)
 
         def ensure_column(table, column, definition):
             if USE_POSTGRES:
@@ -381,6 +457,8 @@ def init_db():
         ensure_column("posts", "publish_attempts", "INTEGER NOT NULL DEFAULT 0")
         ensure_column("posts", "publish_next_attempt_at", "TEXT")
         ensure_column("posts", "publishing_started_at", "TEXT")
+        ensure_column("posts", "approved_at", "TEXT")
+        ensure_column("posts", "rejected_at", "TEXT")
         ensure_column(
             "suggested_posts",
             "visual_style",
@@ -393,6 +471,9 @@ def init_db():
         ensure_column("activity", "owner_user_id", "TEXT")
         c.execute(
             "CREATE INDEX IF NOT EXISTS idx_posts_owner_schedule ON posts(owner_user_id,status,scheduled_at)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_trends_discovered ON trends(discovered_at,processed)"
         )
         c.execute(
             "CREATE INDEX IF NOT EXISTS idx_activity_owner_created ON activity(owner_user_id,created_at)"
@@ -414,6 +495,25 @@ def init_db():
             "CREATE INDEX IF NOT EXISTS idx_suggestions_owner_status "
             "ON suggested_posts(owner_user_id,status,created_at)"
         )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_reels_owner_status "
+            "ON reel_suggestions(owner_user_id,status,created_at)"
+        )
+        ensure_column("posts", "post_type", "TEXT NOT NULL DEFAULT 'post'")
+        ensure_column("posts", "reel_id", "INTEGER")
+        ensure_column("reel_suggestions", "provider", "TEXT NOT NULL DEFAULT 'local_motion_graphics'")
+        ensure_column("reel_suggestions", "scenes_json", "TEXT NOT NULL DEFAULT '[]'")
+        ensure_column("reel_suggestions", "thumbnail_path", "TEXT")
+        ensure_column("reel_suggestions", "generation_attempts", "INTEGER NOT NULL DEFAULT 0")
+        ensure_column("reel_suggestions", "next_retry_at", "TEXT")
+        ensure_column("reel_suggestions", "reservation_owner", "TEXT")
+        ensure_column("reel_suggestions", "reservation_date", "TEXT")
+        ensure_column("reel_suggestions", "reserved_images", "INTEGER NOT NULL DEFAULT 0")
+        ensure_column("reel_suggestions", "generated_images", "INTEGER NOT NULL DEFAULT 0")
+        # Preserve the approval invariant for legacy queued posts during migration.
+        c.execute("UPDATE posts SET approved_at=COALESCE(approved_at,created_at) WHERE status IN ('approved','scheduled','publishing','published') AND rejected_at IS NULL")
+        c.execute("UPDATE posts SET rejected_at=COALESCE(rejected_at,created_at) WHERE status='rejected'")
+        c.execute("UPDATE reel_suggestions SET provider='local_motion_graphics' WHERE provider LIKE '%Google Flow%'")
         stale_before = (now() - SUGGESTION_RUN_STALE_AFTER).isoformat()
         c.execute(
             """
@@ -424,6 +524,13 @@ def init_db():
             WHERE status='running' AND updated_at<?
             """,
             (now().isoformat(), now().isoformat(), STALE_SUGGESTION_ERROR, stale_before),
+        )
+        c.execute(
+            """UPDATE reel_suggestions SET status='failed',
+               error=COALESCE(error,'Instagram publishing was interrupted; retry the approved Reel.'),
+               updated_at=? WHERE status='publishing' AND linked_post_id IN
+               (SELECT id FROM posts WHERE status='failed')""",
+            (now().isoformat(),),
         )
 
 
@@ -1110,6 +1217,108 @@ def count_daily_generated(run_date, user_id):
     return sum(1 for row in rows if _post_image_is_valid(row["image_path"]))
 
 
+def daily_image_generation_status(user_id):
+    run_date = now().date().isoformat()
+    baseline = count_daily_generated(run_date, user_id)
+    with connect() as c:
+        lock_clause = " FOR UPDATE" if USE_POSTGRES else ""
+        row = c.execute(
+            """SELECT generated_count,reserved_count
+               FROM daily_image_generation_usage
+               WHERE owner_user_id=? AND run_date=?""" + lock_clause,
+            (str(user_id), run_date),
+        ).fetchone()
+    generated = max(baseline, int(row["generated_count"]) if row else 0)
+    reserved = int(row["reserved_count"]) if row else 0
+    image_provider = cloudflare_image_status()
+    with connect() as c:
+        provider_error = c.execute(
+            "SELECT value FROM automation_state WHERE key='cloudflare_image_error'"
+        ).fetchone()
+    return {
+        "date": run_date,
+        "target": DAILY_IMAGE_LIMIT,
+        "generated": generated,
+        "reserved": reserved,
+        "remaining": max(0, DAILY_IMAGE_LIMIT - generated - reserved),
+        **image_provider,
+        "error": provider_error["value"] if provider_error else None,
+    }
+
+
+def reserve_daily_image_generation(user_id, count=1):
+    """Atomically reserve capacity so concurrent generators cannot exceed 15."""
+    count = int(count)
+    if count < 1:
+        raise ValueError("Image reservation count must be positive.")
+    run_date = now().date().isoformat()
+    baseline = count_daily_generated(run_date, user_id)
+    timestamp = now().isoformat()
+    with connect() as c:
+        if not USE_POSTGRES:
+            c.execute("BEGIN IMMEDIATE")
+        c.execute(
+            """INSERT INTO daily_image_generation_usage(
+                   owner_user_id,run_date,generated_count,reserved_count,updated_at
+               ) VALUES(?,?,?,0,?) ON CONFLICT(owner_user_id,run_date) DO NOTHING""",
+            (str(user_id), run_date, baseline, timestamp),
+        )
+        if USE_POSTGRES:
+            row = c.execute(
+                """SELECT generated_count,reserved_count
+                   FROM daily_image_generation_usage
+                   WHERE owner_user_id=? AND run_date=? FOR UPDATE""",
+                (str(user_id), run_date),
+            ).fetchone()
+        else:
+            row = c.execute(
+                """SELECT generated_count,reserved_count
+                   FROM daily_image_generation_usage
+                   WHERE owner_user_id=? AND run_date=?""",
+                (str(user_id), run_date),
+            ).fetchone()
+        generated = max(baseline, int(row["generated_count"]))
+        reserved = int(row["reserved_count"])
+        if generated + reserved + count > DAILY_IMAGE_LIMIT:
+            raise RuntimeError(
+                f"Daily image limit reached ({generated + reserved}/{DAILY_IMAGE_LIMIT})."
+            )
+        c.execute(
+            """UPDATE daily_image_generation_usage
+               SET generated_count=?,reserved_count=?,updated_at=?
+               WHERE owner_user_id=? AND run_date=?""",
+            (generated, reserved + count, timestamp, str(user_id), run_date),
+        )
+    return run_date
+
+
+def complete_daily_image_generation(user_id, run_date, reserved_count=1, succeeded=0):
+    reserved_count, succeeded = int(reserved_count), int(succeeded)
+    with connect() as c:
+        if not USE_POSTGRES:
+            c.execute("BEGIN IMMEDIATE")
+        row = c.execute(
+            """SELECT generated_count,reserved_count
+               FROM daily_image_generation_usage
+               WHERE owner_user_id=? AND run_date=?""",
+            (str(user_id), run_date),
+        ).fetchone()
+        if not row:
+            return
+        c.execute(
+            """UPDATE daily_image_generation_usage
+               SET generated_count=?,reserved_count=?,updated_at=?
+               WHERE owner_user_id=? AND run_date=?""",
+            (
+                int(row["generated_count"]) + succeeded,
+                max(0, int(row["reserved_count"]) - reserved_count),
+                now().isoformat(),
+                str(user_id),
+                run_date,
+            ),
+        )
+
+
 def _image_reference_key(value):
     value = str(value or "").strip()
     parsed = urlsplit(value)
@@ -1202,7 +1411,7 @@ def _used_image_signatures(user_id, exclude_post_id=None):
     return signatures
 
 
-def generate_draft_assets(
+def _generate_draft_assets_unmetered(
     topic, source, excluded_images=None, exclude_post_id=None, user_id=None
 ):
     generated = generate_post(topic, source or "")
@@ -1302,6 +1511,43 @@ def generate_draft_assets(
     }
 
 
+def generate_draft_assets(
+    topic, source, excluded_images=None, exclude_post_id=None, user_id=None,
+    enforce_limit=False,
+):
+    if not user_id or not enforce_limit:
+        return _generate_draft_assets_unmetered(
+            topic, source, excluded_images, exclude_post_id, user_id
+        )
+    run_date = reserve_daily_image_generation(user_id)
+    succeeded = False
+    try:
+        draft = _generate_draft_assets_unmetered(
+            topic, source, excluded_images, exclude_post_id, user_id
+        )
+        succeeded = True
+        with connect() as c:
+            c.execute("DELETE FROM automation_state WHERE key='cloudflare_image_error'")
+        return draft
+    except Exception as exc:
+        message = str(exc)
+        if any(word in message.casefold() for word in ("quota", "rate limited", "exceeded")):
+            with connect() as c:
+                c.execute(
+                    "INSERT INTO automation_state(key,value,updated_at) VALUES(?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                    ("cloudflare_image_error", message[:500], now().isoformat()),
+                )
+        raise
+    finally:
+        complete_daily_image_generation(
+            user_id,
+            run_date,
+            reserved_count=1,
+            succeeded=1 if succeeded else 0,
+        )
+
+
 def _used_unsplash_photo_ids(user_id):
     with connect() as c:
         rows = c.execute(
@@ -1376,20 +1622,32 @@ def generate_suggestion_assets(topic, source, analysis, user_id, variation_index
     if duplicate:
         raise RuntimeError("AI returned a caption already used by this account.")
 
-    photo = search_unsplash_photo(
-        suggested_topic,
-        _used_unsplash_photo_ids(user_id),
-    )
-    if not _post_image_is_valid(photo.get("image_url")):
-        raise RuntimeError("Unsplash did not return a usable HTTPS photo.")
-    required_attribution = (
-        "photo_id",
-        "photographer_name",
-        "photographer_url",
-        "source_url",
-    )
-    if any(not str(photo.get(key) or "").strip() for key in required_attribution):
-        raise RuntimeError("Unsplash returned incomplete photo attribution.")
+    # Recommendation images use the same free Cloudflare-only provider and
+    # persistent per-account daily quota as ordinary generated drafts.
+    run_date = reserve_daily_image_generation(user_id)
+    succeeded = False
+    try:
+        image_path = create_post_image(image_prompt, suggested_topic)
+        if not image_path or not _post_image_is_valid(image_path):
+            raise RuntimeError("Cloudflare returned a missing or invalid suggested image.")
+        image_path = f"/media/{Path(image_path).name}"
+        succeeded = True
+        with connect() as c:
+            c.execute("DELETE FROM automation_state WHERE key='cloudflare_image_error'")
+    except Exception as exc:
+        message = str(exc)
+        if any(word in message.casefold() for word in ("quota", "rate limited", "exceeded")):
+            with connect() as c:
+                c.execute(
+                    "INSERT INTO automation_state(key,value,updated_at) VALUES(?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                    ("cloudflare_image_error", message[:500], now().isoformat()),
+                )
+        raise
+    finally:
+        complete_daily_image_generation(
+            user_id, run_date, reserved_count=1, succeeded=1 if succeeded else 0
+        )
 
     included = hashtags_in_caption(caption)
     hashtags = [tag for tag in hashtags if tag.casefold() not in included]
@@ -1397,11 +1655,11 @@ def generate_suggestion_assets(topic, source, analysis, user_id, variation_index
         "suggested_topic": suggested_topic,
         "caption": caption,
         "hashtags": hashtags,
-        "image_path": photo["image_url"],
-        "image_source_id": photo["photo_id"],
-        "photographer_name": photo["photographer_name"],
-        "photographer_url": photo["photographer_url"],
-        "image_source_url": photo["source_url"],
+        "image_path": image_path,
+        "image_source_id": None,
+        "photographer_name": None,
+        "photographer_url": None,
+        "image_source_url": None,
         "content_category": content_category,
         "visual_style": visual_style,
         "recommendation_reason": recommendation_reason,
@@ -1726,6 +1984,43 @@ def next_schedule_slots(count, user_id, post=None):
     return slots
 
 
+def schedule_approved_pending():
+    """Assign persisted approved posts to newly available configured slots."""
+    with connect() as c:
+        pending = c.execute(
+            "SELECT id,owner_user_id,topic,caption,hashtags FROM posts "
+            "WHERE status='approved' AND scheduled_at IS NULL AND approved_at IS NOT NULL "
+            "AND rejected_at IS NULL AND owner_user_id IS NOT NULL ORDER BY approved_at,id"
+        ).fetchall()
+    scheduled_count = 0
+    for item in pending:
+        try:
+            slots = next_schedule_slots(1, item["owner_user_id"], post=dict(item))
+            if not slots:
+                continue
+            selected = slots[0].astimezone(TZ).isoformat()
+            with connect() as c:
+                overlap = c.execute(
+                    "SELECT id FROM posts WHERE id!=? AND owner_user_id=? "
+                    "AND scheduled_at=? AND status IN ('approved','scheduled','publishing') LIMIT 1",
+                    (item["id"], item["owner_user_id"], selected),
+                ).fetchone()
+                if overlap:
+                    continue
+                changed = c.execute(
+                    "UPDATE posts SET status='scheduled',scheduled_at=?,recommended_at=?,error=NULL "
+                    "WHERE id=? AND owner_user_id=? AND status='approved' AND scheduled_at IS NULL "
+                    "AND approved_at IS NOT NULL AND rejected_at IS NULL",
+                    (selected, selected, item["id"], item["owner_user_id"]),
+                )
+            if changed.rowcount == 1:
+                scheduled_count += 1
+                log("post_scheduled", f"Approved post #{item['id']} scheduled for {selected}", item["owner_user_id"])
+        except Exception as exc:
+            log("post_schedule_retry_error", f"Post #{item['id']}: {str(exc)[:500]}", item["owner_user_id"])
+    return scheduled_count
+
+
 # --------------------------------------------------
 # DAILY SUCCESSFUL POST GENERATION
 # --------------------------------------------------
@@ -1747,17 +2042,21 @@ def autopilot():
                 "SELECT user_id FROM instagram_accounts ORDER BY created_at"
             ).fetchall()
         ]
+    completed_any = False
     for user_id in owners:
         run_date = now().date().isoformat()
         _autopilot_for_user(user_id)
         if _daily_generation_completed(run_date, user_id):
             _generate_suggestions_for_user(user_id)
+            completed_any = True
         else:
             log(
                 "suggestion_generation_skipped",
                 f"Daily post generation for {run_date} is not complete.",
                 user_id,
             )
+    if completed_any:
+        generate_daily_reel_suggestions()
 
 
 def _autopilot_for_user(user_id):
@@ -1896,6 +2195,7 @@ def _autopilot_for_user(user_id):
                     trend.get("source", ""),
                     excluded_images=existing_images,
                     user_id=user_id,
+                    enforce_limit=True,
                 )
 
                 with connect() as c:
@@ -1965,6 +2265,13 @@ def _autopilot_for_user(user_id):
                     f"Attempt {attempts}/{MAX_GENERATION_ATTEMPTS}: {exc}",
                     user_id,
                 )
+                message = str(exc).casefold()
+                if getattr(exc, "permanent", False):
+                    log("image_generation_permanent_error", str(exc)[:500], user_id)
+                    break
+                if "quota" in message or "rate limited" in message:
+                    log("image_generation_paused", str(exc)[:500], user_id)
+                    break
 
         complete = existing + created >= DAILY_TARGET
         run_status = "complete" if complete else "incomplete"
@@ -2025,7 +2332,7 @@ def publish_due():
                 publish_next_attempt_at=NULL,
                 error=COALESCE(
                     error,
-                    'Publishing was interrupted. Automatic retry stopped; use Post Now to publish manually.'
+                    'Automatic retry stopped because Instagram publishing was interrupted with an uncertain result. Check Instagram before retrying.'
                 )
             WHERE status='publishing'
               AND scheduled_at IS NOT NULL
@@ -2036,19 +2343,11 @@ def publish_due():
             (stale_before,),
         )
         c.execute(
-            """
-            UPDATE posts
-            SET status='failed',
-                publish_next_attempt_at=NULL,
-                error=COALESCE(
-                    error,
-                    'A previous publishing attempt failed. Automatic retry stopped; use Post Now to publish manually.'
-                )
-            WHERE status='scheduled'
-              AND publish_next_attempt_at IS NOT NULL
-              AND owner_user_id IS NOT NULL
-              AND (instagram_id IS NULL OR TRIM(instagram_id)='')
-            """
+            """UPDATE reel_suggestions SET status='failed',
+               error=COALESCE(error,'Instagram publishing was interrupted; retry the approved Reel.'),
+               updated_at=? WHERE status='publishing' AND linked_post_id IN
+               (SELECT id FROM posts WHERE status='failed')""",
+            (current.isoformat(),),
         )
         rows = c.execute(
             """
@@ -2056,10 +2355,13 @@ def publish_due():
             FROM posts
             WHERE status IN ('approved','scheduled')
               AND scheduled_at IS NOT NULL
+              AND (publish_next_attempt_at IS NULL OR publish_next_attempt_at<=?)
+              AND approved_at IS NOT NULL AND rejected_at IS NULL
               AND owner_user_id IS NOT NULL
               AND (instagram_id IS NULL OR TRIM(instagram_id)='')
             ORDER BY scheduled_at ASC
-            """
+            """,
+            (current.isoformat(),),
         ).fetchall()
 
     for row in rows:
@@ -2084,28 +2386,60 @@ def publish_due():
                         publish_next_attempt_at=NULL
                     WHERE id=? AND owner_user_id=?
                       AND status IN ('approved','scheduled')
+                      AND approved_at IS NOT NULL AND rejected_at IS NULL
+                      AND (publish_next_attempt_at IS NULL OR publish_next_attempt_at<=?)
                       AND (instagram_id IS NULL OR TRIM(instagram_id)='')
                     """,
                     (
                         current.isoformat(),
                         row["id"],
                         row["owner_user_id"],
+                        current.isoformat(),
                     )
                 )
 
                 if updated.rowcount != 1:
                     continue
+                if row["post_type"] == "reel" and row["reel_id"]:
+                    approved = c.execute(
+                        "UPDATE reel_suggestions SET status='publishing',error=NULL,updated_at=? WHERE id=? AND owner_user_id=? AND status='scheduled' AND provider='verified_free_ai_video'",
+                        (current.isoformat(), row["reel_id"], row["owner_user_id"]),
+                    )
+                    if approved.rowcount != 1:
+                        c.execute("UPDATE posts SET status='failed',error='Reel approval is no longer active.',publishing_started_at=NULL WHERE id=? AND owner_user_id=? AND status='publishing'",
+                                  (row["id"], row["owner_user_id"]))
+                        continue
 
             try:
+                with connect() as c:
+                    approval = c.execute(
+                        "SELECT status,approved_at,rejected_at,scheduled_at FROM posts WHERE id=? AND owner_user_id=?",
+                        (row["id"], row["owner_user_id"]),
+                    ).fetchone()
+                if (
+                    not approval or approval["status"] != "publishing"
+                    or not approval["approved_at"] or approval["rejected_at"]
+                    or not approval["scheduled_at"]
+                    or datetime.fromisoformat(approval["scheduled_at"]) > current
+                ):
+                    raise RuntimeError("Approval or scheduled eligibility changed; publishing stopped.")
+                if row["post_type"] == "reel" and row["reel_id"]:
+                    with connect() as c:
+                        approval = c.execute("SELECT status,linked_post_id,provider FROM reel_suggestions WHERE id=? AND owner_user_id=?",
+                                             (row["reel_id"], row["owner_user_id"])).fetchone()
+                    if not approval or approval["provider"] != "verified_free_ai_video" or approval["status"] != "publishing" or int(approval["linked_post_id"] or 0) != int(row["id"]):
+                        raise RuntimeError("Reel approval is no longer active; publishing was stopped.")
                 account = account_for_owner(row["owner_user_id"], with_token=True)
+                media_url = (
+                    signed_reel_url(row["owner_user_id"], int(row["reel_id"]))
+                    if row["post_type"] == "reel" and row["reel_id"]
+                    else signed_media_url(row["owner_user_id"], Path(row["image_path"]).name)
+                )
                 result = publish_post(
                     dict(row),
                     access_token=account["access_token"],
                     ig_user_id=account["ig_user_id"],
-                    image_url=signed_media_url(
-                        row["owner_user_id"],
-                        Path(row["image_path"]).name,
-                    ),
+                    image_url=media_url,
                 )
                 instagram_id = str((result or {}).get("instagram_id") or "").strip()
                 if not instagram_id:
@@ -2131,6 +2465,11 @@ def publish_due():
                             row["owner_user_id"],
                         )
                     )
+                    if row["post_type"] == "reel" and row["reel_id"]:
+                        c.execute(
+                            "UPDATE reel_suggestions SET status='published',instagram_id=?,updated_at=? WHERE id=? AND owner_user_id=?",
+                            (instagram_id, now().isoformat(), row["reel_id"], row["owner_user_id"]),
+                        )
 
                 _log_publishing_event(
                     "scheduled_published",
@@ -2139,23 +2478,43 @@ def publish_due():
                 )
 
             except Exception as exc:
+                error_text = str(exc)[:1000]
+                # Retry only explicit transient HTTP responses. Connection timeouts and
+                # ambiguous publish results remain failed for reconciliation first.
+                transient = bool(re.search(r"\((429|500|502|503|504)\)", error_text))
+                attempts = int(row["publish_attempts"] or 0) + 1
+                retry_at = None
+                retryable = transient and attempts < 3 and not any(
+                    marker in error_text.casefold()
+                    for marker in ("authentication", "token", "permission", "unauthorized")
+                )
+                if retryable:
+                    retry_at = (now() + timedelta(minutes=(2, 10)[min(attempts - 1, 1)])).isoformat()
                 with connect() as c:
                     c.execute(
                         """
                         UPDATE posts
-                        SET status='failed',
+                        SET status=?,
                             error=?,
-                            publish_attempts=COALESCE(publish_attempts,0)+1,
-                            publish_next_attempt_at=NULL,
+                            publish_attempts=?,
+                            publish_next_attempt_at=?,
                             publishing_started_at=NULL
                         WHERE id=? AND owner_user_id=? AND status='publishing'
                         """,
                         (
-                            str(exc)[:1000],
+                            'scheduled' if retry_at else 'failed',
+                            error_text,
+                            attempts,
+                            retry_at,
                             row["id"],
                             row["owner_user_id"],
                         )
                     )
+                    if row["post_type"] == "reel" and row["reel_id"]:
+                        c.execute(
+                            "UPDATE reel_suggestions SET status='failed',error=?,updated_at=? WHERE id=? AND owner_user_id=?",
+                            (str(exc)[:1000], now().isoformat(), row["reel_id"], row["owner_user_id"]),
+                        )
 
                 _log_publishing_event(
                     "publish_error",
@@ -2218,6 +2577,9 @@ def post_json(row, preserve_content=False):
 @app.on_event("startup")
 def startup():
     init_db()
+    recovered_reels = recover_interrupted_reel_jobs()
+    if recovered_reels:
+        log("reel_recovery_summary", f"Recovered {recovered_reels} interrupted Reel job(s).")
 
     if SCHEDULER_ENABLED and not scheduler.running:
         scheduler.add_job(
@@ -2235,7 +2597,7 @@ def startup():
         scheduler.add_job(
             discover_and_store,
             "interval",
-            minutes=10,
+            minutes=TREND_DISCOVERY_INTERVAL_MINUTES,
             id="trend_discovery",
             replace_existing=True,
             max_instances=1,
@@ -2243,10 +2605,42 @@ def startup():
         )
 
         scheduler.add_job(
+            generate_daily_reel_suggestions,
+            "interval",
+            minutes=max(5, TREND_DISCOVERY_INTERVAL_MINUTES),
+            id="automatic_reel_generation",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            next_run_time=now(),
+        )
+
+        scheduler.add_job(
+            recover_interrupted_reel_jobs,
+            "interval",
+            minutes=5,
+            id="reel_worker_recovery",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+
+        scheduler.add_job(
             publish_due,
             "interval",
             seconds=45,
             id="publisher",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            next_run_time=now(),
+        )
+
+        scheduler.add_job(
+            schedule_approved_pending,
+            "interval",
+            seconds=60,
+            id="approved_post_scheduler",
             replace_existing=True,
             max_instances=1,
             coalesce=True,
@@ -2463,6 +2857,867 @@ async def upload_migration_media(filename: str, request: Request):
 
 
 # --------------------------------------------------
+# AUTOMATED LOCAL REEL SUGGESTIONS
+# --------------------------------------------------
+
+REEL_AUTO_GENERATION = os.getenv("REEL_AUTO_GENERATION", "true").lower() in ("1", "true", "yes", "on")
+REEL_OUTPUTS = OUTPUTS / "reels"
+_reel_job_lock = threading.Lock()
+_reel_render_lock = threading.BoundedSemaphore(1)
+_reel_jobs: set[tuple[str, str]] = set()
+
+
+def _reel_folder(user_id: str, reel_id: int) -> Path:
+    owner_key = hashlib.sha256(str(user_id).encode("utf-8")).hexdigest()[:20]
+    return REEL_OUTPUTS / owner_key / str(int(reel_id))
+
+
+def _reel_view(row: dict, user_id: str) -> dict:
+    result = dict(row)
+    result["hashtags"] = json.loads(result.get("hashtags") or "[]")
+    result.pop("owner_user_id", None)
+    verified_video = result.get("provider") == "verified_free_ai_video"
+    has_final = bool(result.get("final_video_path")) and verified_video
+    has_source = bool(result.get("video_path")) and verified_video
+    if not verified_video and result.get("status") == "ready_for_review":
+        result["status"] = "failed"
+        result["error"] = "This legacy video was not created by a verified AI video model and cannot be approved."
+    has_voiceover = bool(result.get("voiceover_path"))
+    has_subtitles = bool(result.get("subtitles_path"))
+    for private_path in ("video_path", "voiceover_path", "subtitles_path", "final_video_path"):
+        result.pop(private_path, None)
+    thumbnail_path = result.pop("thumbnail_path", None)
+    try:
+        scenes = json.loads(result.get("scenes_json") or "[]")
+        result["scenes"] = [
+            {key: value for key, value in scene.items() if key != "image_path"}
+            for scene in scenes if isinstance(scene, dict)
+        ]
+    except (ValueError, TypeError):
+        result["scenes"] = []
+    result.pop("scenes_json", None)
+    result["duration"] = 8 if has_final else None
+    result["duration_label"] = "8 s" if has_final else "Target: 8 s"
+    result["resolution"] = "1080 × 1920 · 9:16" if has_final else "Not verified"
+    result["provider"] = result.get("provider") or "Local motion graphics"
+    result["video_url"] = (
+        f"/api/reel-suggestions/{result['id']}/video?kind=final"
+        if has_final else None
+    )
+    result["thumbnail_url"] = (
+        f"/api/reel-suggestions/{result['id']}/video?kind=thumbnail"
+        if has_final and thumbnail_path and Path(thumbnail_path).is_file() else None
+    )
+    result["source_video_url"] = (
+        f"/api/reel-suggestions/{result['id']}/video?kind=source"
+        if has_source else None
+    )
+    result["voiceover_url"] = (
+        f"/api/reel-suggestions/{result['id']}/video?kind=voiceover"
+        if has_voiceover else None
+    )
+    result["voiceover_status"] = "ready" if has_voiceover else "not generated"
+    result["subtitle_status"] = "ready" if has_subtitles else "not generated"
+    result["created_at"] = result.get("created_at") or ""
+    return result
+
+
+def _reel_ffmpeg_available() -> bool:
+    try:
+        reel_tools.ffmpeg_tools()
+        return True
+    except RuntimeError:
+        return False
+
+
+REEL_MAX_GENERATION_ATTEMPTS = 4
+REEL_STALE_AFTER = timedelta(minutes=30)
+
+
+def recover_interrupted_reel_jobs():
+    """Release durable image reservations and make abandoned work retryable."""
+    stale_before = (now() - REEL_STALE_AFTER).isoformat()
+    timestamp = now().isoformat()
+    account = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip() or "shared-cloudflare-account"
+    recovered = []
+    with connect() as c:
+        stale = c.execute(
+            "SELECT id,owner_user_id,updated_at,reservation_owner,reservation_date,"
+            "reserved_images,generated_images FROM reel_suggestions "
+            "WHERE status IN ('trend_discovered','processing') AND updated_at<?",
+            (stale_before,),
+        ).fetchall()
+        for row in stale:
+            reel = dict(row)
+            reserved = max(0, int(reel.get("reserved_images") or 0))
+            generated = max(0, int(reel.get("generated_images") or 0))
+            # Pre-upgrade workers had no per-job marker. Their fixed reservation was four.
+            if not reserved and not reel.get("reservation_date"):
+                reserved = REEL_IMAGE_COUNT
+            usage_owner = reel.get("reservation_owner") or account
+            usage_date = reel.get("reservation_date") or str(reel.get("updated_at") or timestamp)[:10]
+            c.execute(
+                "UPDATE reel_image_generation_usage SET "
+                "reserved_count=CASE WHEN reserved_count>=? THEN reserved_count-? ELSE 0 END, "
+                "generated_count=generated_count+?,updated_at=? WHERE owner_user_id=? AND run_date=?",
+                (reserved, reserved, generated, timestamp, usage_owner, usage_date),
+            )
+            c.execute(
+                "UPDATE reel_suggestions SET status='failed',error=?,next_retry_at=?,updated_at=?,"
+                "reservation_owner=NULL,reservation_date=NULL,reserved_images=0 "
+                "WHERE id=? AND owner_user_id=? AND status IN ('trend_discovered','processing')",
+                ("Reel worker stopped before completion; automatic retry queued.", timestamp,
+                 timestamp, reel["id"], reel["owner_user_id"]),
+            )
+            recovered.append((reel["id"], reel["owner_user_id"]))
+        # Reconcile counters from durable per-job markers; this also clears leaked
+        # reservations written by versions predating those markers.
+        usage_rows = c.execute(
+            "SELECT owner_user_id,run_date FROM reel_image_generation_usage"
+        ).fetchall()
+        for usage in usage_rows:
+            c.execute(
+                "UPDATE reel_image_generation_usage SET reserved_count=("
+                "SELECT COALESCE(SUM(reserved_images),0) FROM reel_suggestions "
+                "WHERE reservation_owner=? AND reservation_date=?),updated_at=? "
+                "WHERE owner_user_id=? AND run_date=?",
+                (usage["owner_user_id"], usage["run_date"], timestamp,
+                 usage["owner_user_id"], usage["run_date"]),
+            )
+        # Queue failed generation records from older app versions, which had no
+        # retry timestamp and would otherwise stay hidden from automatic recovery.
+        c.execute(
+            "UPDATE reel_suggestions SET next_retry_at=?,error=COALESCE(error,?) "
+            "WHERE status='failed' AND next_retry_at IS NULL AND linked_post_id IS NULL "
+            "AND generation_attempts<?",
+            (timestamp, "Automatic generation retry queued after app recovery.",
+             REEL_MAX_GENERATION_ATTEMPTS),
+        )
+    for reel_id, user_id in recovered:
+        log("reel_worker_recovered", f"Reel #{reel_id} queued for automatic retry.", user_id)
+    return len(recovered)
+
+
+def _reel_generation_status() -> tuple[bool, str]:
+    provider = os.getenv("IMAGE_PROVIDER", "cloudflare").strip().lower()
+    if provider not in ("cloudflare", "cloudflare-workers-ai", "flux-1-schnell"):
+        return False, "Set IMAGE_PROVIDER=cloudflare to keep Reel images on the existing FLUX provider."
+    if not cloudflare_image_status().get("configured"):
+        return False, "Configure the existing Cloudflare Workers AI FLUX credentials to generate Reel images."
+    if not _reel_ffmpeg_available():
+        return False, "Install FFmpeg and FFprobe or configure FFMPEG_PATH to generate Reel videos."
+    if not reel_tools.offline_voiceover_available():
+        return False, "Install local Windows speech support or an FFmpeg build with the Flite voice filter."
+    return True, "Automatic local Reel generation is ready. Uses FLUX, FFmpeg, and offline Windows speech only."
+
+
+def _reel_record(reel_id: int, user_id: str):
+    with connect() as c:
+        row = c.execute(
+            "SELECT * FROM reel_suggestions WHERE id=? AND owner_user_id=?",
+            (reel_id, user_id),
+        ).fetchone()
+    if not row:
+        raise HTTPException(404, "Reel suggestion not found.")
+    return dict(row)
+
+
+def _reel_topic_exists(user_id: str, topic: str) -> bool:
+    key = topic_key(topic)
+    with connect() as c:
+        rows = c.execute(
+            "SELECT topic_key,topic FROM reel_suggestions WHERE owner_user_id=?",
+            (user_id,),
+        ).fetchall()
+    return any(
+        row["topic_key"] == key or _topics_are_similar(topic, row["topic"])
+        for row in rows
+    )
+
+
+def _generate_reel_artifacts(user_id: str, reel_id: int, topic: str, source_context: str = ""):
+    available, message = _reel_generation_status()
+    if not available:
+        raise RuntimeError(message)
+    assets = reel_tools.generate_reel_assets(topic, source_context)
+    scenes = list(assets.get("scenes") or [])
+    generated_images = 0
+    if len(scenes) != REEL_IMAGE_COUNT:
+        raise RuntimeError("A Reel must have exactly four unique image scenes.")
+    scenes = scenes[:REEL_IMAGE_COUNT]
+    reel_date = now().astimezone(ZoneInfo("UTC")).date().isoformat()
+    reel_usage_owner = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip() or "shared-cloudflare-account"
+    with connect() as c:
+        if not USE_POSTGRES:
+            c.execute("BEGIN IMMEDIATE")
+        reel_row = c.execute(
+            "SELECT reserved_images FROM reel_suggestions WHERE id=? AND owner_user_id=?",
+            (reel_id, user_id),
+        ).fetchone()
+        if not reel_row:
+            raise RuntimeError("Reel suggestion disappeared before generation started.")
+        if int(reel_row["reserved_images"] or 0):
+            raise RuntimeError("This Reel already has an active image reservation.")
+        c.execute("""INSERT INTO reel_image_generation_usage(
+            owner_user_id,run_date,generated_count,reserved_count,updated_at)
+            VALUES(?,?,0,0,?) ON CONFLICT(owner_user_id,run_date) DO NOTHING""",
+            (reel_usage_owner, reel_date, now().isoformat()))
+        c.execute("UPDATE reel_image_generation_usage SET reserved_count=reserved_count+4,updated_at=? WHERE owner_user_id=? AND run_date=?",
+                  (now().isoformat(), reel_usage_owner, reel_date))
+        c.execute("UPDATE reel_suggestions SET reservation_owner=?,reservation_date=?,reserved_images=4,generated_images=0 WHERE id=? AND owner_user_id=?",
+                  (reel_usage_owner, reel_date, reel_id, user_id))
+    try:
+        assets["hashtags"] = normalize_hashtags(assets.get("hashtags", []))
+        with connect() as c:
+            c.execute(
+                """UPDATE reel_suggestions SET video_prompt=?,narration=?,caption=?,hashtags=?,scenes_json=?,
+                   provider=?,status='processing',error=NULL,updated_at=? WHERE id=? AND owner_user_id=?""",
+                (assets["video_prompt"], assets["narration"], assets["caption"],
+                 json.dumps(assets["hashtags"]), json.dumps(scenes),
+                 reel_tools.select_video_provider(), now().isoformat(), reel_id, user_id),
+            )
+        folder = _reel_folder(user_id, reel_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        scene_signatures = set()
+        with _reel_render_lock:
+            for index, scene in enumerate(scenes):
+                prompt = str(scene.get("image_prompt") or scene.get("description") or topic)
+                with connect() as c:
+                    c.execute("UPDATE reel_suggestions SET updated_at=? WHERE id=? AND owner_user_id=? AND status='processing'",
+                              (now().isoformat(), reel_id, user_id))
+                try:
+                    image_path = Path(create_reel_image(prompt, topic))
+                    if not _post_image_is_valid(image_path):
+                        raise RuntimeError("FLUX returned an invalid Reel image.")
+                    signature = hashlib.sha256(image_path.read_bytes()).hexdigest()
+                    if signature in scene_signatures:
+                        raise RuntimeError("Cloudflare returned a duplicate Reel scene image.")
+                    scene_signatures.add(signature)
+                    saved_image = folder / f"scene-{index + 1}{image_path.suffix or '.jpg'}"
+                    shutil.copy2(image_path, saved_image)
+                    scene["image_path"] = str(saved_image.resolve())
+                    generated_images += 1
+                    with connect() as c:
+                        c.execute("UPDATE reel_suggestions SET scenes_json=?,generated_images=?,updated_at=? WHERE id=? AND owner_user_id=? AND status='processing'",
+                                  (json.dumps(scenes), generated_images, now().isoformat(), reel_id, user_id))
+                except Exception:
+                    raise
+            if generated_images != REEL_IMAGE_COUNT:
+                raise RuntimeError("Exactly four topic-specific FLUX images are required for a Reel.")
+            with connect() as c:
+                c.execute("UPDATE reel_suggestions SET scenes_json=?,updated_at=? WHERE id=? AND owner_user_id=?",
+                          (json.dumps(scenes), now().isoformat(), reel_id, user_id))
+            source_path = reel_tools.create_motion_video(topic, scenes, folder / "source.mp4")
+            with connect() as c:
+                c.execute("UPDATE reel_suggestions SET video_path=?,updated_at=? WHERE id=? AND owner_user_id=? AND status='processing'",
+                          (str(source_path), now().isoformat(), reel_id, user_id))
+            _process_reel_files(user_id, reel_id)
+    finally:
+        with connect() as c:
+            reservation = c.execute(
+                "SELECT reservation_owner,reservation_date,reserved_images,generated_images "
+                "FROM reel_suggestions WHERE id=? AND owner_user_id=?", (reel_id, user_id),
+            ).fetchone()
+            if reservation and reservation["reservation_owner"]:
+                c.execute("""UPDATE reel_image_generation_usage
+                    SET reserved_count=CASE WHEN reserved_count>=? THEN reserved_count-? ELSE 0 END,
+                        generated_count=generated_count+?,updated_at=?
+                    WHERE owner_user_id=? AND run_date=?""",
+                    (reservation["reserved_images"], reservation["reserved_images"],
+                     reservation["generated_images"], now().isoformat(),
+                     reservation["reservation_owner"], reservation["reservation_date"]))
+                c.execute("""UPDATE reel_suggestions SET reservation_owner=NULL,reservation_date=NULL,
+                    reserved_images=0 WHERE id=? AND owner_user_id=?""", (reel_id, user_id))
+
+
+def _create_reel_prompt(user_id: str, trend: dict):
+    topic = str(trend.get("topic") or "").strip()
+    if not topic:
+        return
+    key = topic_key(topic)
+    if _reel_topic_exists(user_id, topic):
+        return
+    with connect() as c:
+        inserted = c.execute(
+            """INSERT INTO reel_suggestions(owner_user_id,topic_key,trend_id,topic,
+               source_url,status,created_at,updated_at)
+               VALUES(?,?,?,?,?,'trend_discovered',?,?)
+               ON CONFLICT(owner_user_id,topic_key) DO NOTHING""",
+            (user_id, key, trend.get("id"), topic, trend.get("url"),
+             now().isoformat(), now().isoformat()),
+        )
+        if inserted.rowcount != 1:
+            return
+        reel_row = c.execute(
+            "SELECT id FROM reel_suggestions WHERE owner_user_id=? AND topic_key=?",
+            (user_id, key),
+        ).fetchone()
+        reel_id = reel_row["id"]
+    return reel_id
+
+
+def _start_reel_worker(user_id: str, trend: dict, reel_id: int):
+    job = (str(user_id), topic_key(trend.get("topic", "")))
+    with _reel_job_lock:
+        # Four sequential FLUX calls plus FFmpeg are safe on the supported 8 GB laptop.
+        if job in _reel_jobs or _reel_jobs:
+            return False
+        _reel_jobs.add(job)
+
+    with connect() as c:
+        claimed = c.execute(
+            "UPDATE reel_suggestions SET status='processing',error=NULL,next_retry_at=NULL,"
+            "generation_attempts=generation_attempts+1,updated_at=? "
+            "WHERE id=? AND owner_user_id=? AND status IN ('trend_discovered','failed','rejected','awaiting_video') "
+            "AND generation_attempts<?",
+            (now().isoformat(), reel_id, user_id, REEL_MAX_GENERATION_ATTEMPTS),
+        )
+    if claimed.rowcount != 1:
+        with _reel_job_lock:
+            _reel_jobs.discard(job)
+        return False
+
+    def worker():
+        quota_exhausted = False
+        try:
+            _generate_reel_artifacts(user_id, reel_id, trend["topic"], trend.get("source", ""))
+            with connect() as c:
+                status = c.execute("SELECT status FROM reel_suggestions WHERE id=? AND owner_user_id=?",
+                                   (reel_id, user_id)).fetchone()
+            if not status or status["status"] != "ready_for_review":
+                raise RuntimeError("Reel rendering did not pass final MP4 validation.")
+        except Exception as exc:
+            quota_exhausted = "quota is exhausted" in str(exc).casefold() or "daily free allocation" in str(exc).casefold()
+            with connect() as c:
+                row = c.execute("SELECT generation_attempts FROM reel_suggestions WHERE id=? AND owner_user_id=?",
+                                (reel_id, user_id)).fetchone()
+                attempts = int(row["generation_attempts"] or 1) if row else REEL_MAX_GENERATION_ATTEMPTS
+                retry_at = None
+                if attempts < REEL_MAX_GENERATION_ATTEMPTS:
+                    delay = min(60 * (2 ** max(0, attempts - 1)), 15 * 60)
+                    retry_at = (now() + timedelta(seconds=delay)).isoformat()
+                c.execute("UPDATE reel_suggestions SET status='failed',error=?,next_retry_at=?,updated_at=? WHERE id=? AND owner_user_id=? AND status!='ready_for_review'",
+                          (str(exc)[:1000], retry_at, now().isoformat(), reel_id, user_id))
+            log("reel_generation_error", f"Reel #{reel_id}: {exc}", user_id)
+        finally:
+            with _reel_job_lock:
+                _reel_jobs.discard(job)
+            if not quota_exhausted and _reel_auto_enabled():
+                threading.Thread(target=generate_daily_reel_suggestions,
+                                 name="reel-generation-continuation", daemon=True).start()
+
+    threading.Thread(target=worker, name=f"reel-generation-{reel_id}", daemon=True).start()
+    return True
+
+
+def generate_daily_reel_suggestions():
+    """Fill the Reel queue from distinct trends until provider quota is exhausted."""
+    if not _reel_auto_enabled():
+        return
+    try:
+        recover_interrupted_reel_jobs()
+        available, message = _reel_generation_status()
+        if not available:
+            log("reel_generation_unavailable", message)
+            return
+        with connect() as c:
+            retry_rows = [dict(row) for row in c.execute(
+                "SELECT id,owner_user_id,topic,source_url FROM reel_suggestions "
+                "WHERE status='failed' AND next_retry_at IS NOT NULL AND next_retry_at<=? "
+                "AND generation_attempts<? ORDER BY next_retry_at,id",
+                (now().isoformat(), REEL_MAX_GENERATION_ATTEMPTS),
+            ).fetchall()]
+        for row in retry_rows:
+            _start_reel_worker(row["owner_user_id"],
+                               {"topic": row["topic"], "source": row.get("source_url") or "Automatic retry"},
+                               int(row["id"]))
+            if _reel_jobs:
+                return
+        discover_and_store()
+        with connect() as c:
+            users = [row["user_id"] for row in c.execute(
+                "SELECT user_id FROM instagram_accounts ORDER BY created_at"
+            ).fetchall()]
+            trends = diversify_topics([dict(row) for row in c.execute(
+                "SELECT * FROM trends ORDER BY discovered_at DESC,id DESC LIMIT 300"
+            ).fetchall()], limit=100)
+        for user_id in users:
+            with connect() as c:
+                count = c.execute(
+                    "SELECT COUNT(*) AS n FROM reel_suggestions WHERE owner_user_id=? AND substr(created_at,1,10)=?",
+                    (user_id, now().date().isoformat()),
+                ).fetchone()["n"]
+                existing = [dict(row) for row in c.execute(
+                    "SELECT topic_key,topic FROM reel_suggestions WHERE owner_user_id=?",
+                    (user_id,),
+                ).fetchall()]
+            for trend in trends:
+                if count >= REEL_DAILY_TARGET:
+                    break
+                if any(row["topic_key"] == topic_key(trend["topic"])
+                       or _topics_are_similar(trend["topic"], row["topic"])
+                       for row in existing):
+                    continue
+                selected = dict(trend)
+                reel_id = _create_reel_prompt(user_id, selected)
+                if reel_id and _start_reel_worker(user_id, selected, reel_id):
+                    existing.append({"topic_key": topic_key(trend["topic"]), "topic": trend["topic"]})
+                    count += 1
+                    # The worker continues the queue when it finishes. Keep each scan bounded.
+                    if len(_reel_jobs) >= 2:
+                        break
+                elif reel_id:
+                    # Another process may be handling a durable job; leave it queued.
+                    break
+    except Exception as exc:
+        log("reel_daily_generation_error", str(exc))
+
+
+@app.get("/api/reel-suggestions")
+def list_reel_suggestions(user=Depends(require_user)):
+    current_owner = owner_id(user)
+    with connect() as c:
+        rows = c.execute(
+            "SELECT * FROM reel_suggestions WHERE owner_user_id=? ORDER BY created_at DESC,id DESC",
+            (current_owner,),
+        ).fetchall()
+    generation_available, generation_message = _reel_generation_status()
+    return {"reels": [_reel_view(dict(row), current_owner) for row in rows],
+            "daily_target": REEL_DAILY_TARGET, "auto_generation": _reel_auto_enabled(),
+            "video_provider": reel_tools.select_video_provider(),
+            "video_generation_available": generation_available,
+            "video_generation_message": generation_message,
+            "hardware": reel_tools.hardware_report(REEL_OUTPUTS),
+            "paid_video_generation": False, "ffmpeg_available": _reel_ffmpeg_available()}
+
+
+@app.get("/api/reel-suggestions/{reel_id}/colab-job")
+def get_colab_reel_job(reel_id: int, user=Depends(require_user)):
+    reel = _reel_record(reel_id, owner_id(user))
+    if reel["status"] not in ("awaiting_video", "failed"):
+        raise HTTPException(409, "Only an unfinished Reel can be sent to the Colab notebook.")
+    return {
+        "job_id": reel_id,
+        "topic": reel["topic"],
+        "source_url": reel.get("source_url") or "",
+        "created_at": reel["created_at"],
+        "requirements": {"duration_seconds": 8, "width": 1080, "height": 1920, "format": "mp4"},
+    }
+
+
+@app.post("/api/reel-suggestions/{reel_id}/import-ai-video")
+async def import_colab_reel_video(
+    reel_id: int,
+    file: UploadFile = File(...),
+    caption: str = Form(...),
+    hashtags: str = Form(...),
+    video_prompt: str = Form(...),
+    job_id: int = Form(...),
+    user=Depends(require_user),
+):
+    current_owner = owner_id(user)
+    reel = _reel_record(reel_id, current_owner)
+    if job_id != reel_id:
+        raise HTTPException(409, "The Colab result belongs to a different Reel job.")
+    if reel["status"] not in ("awaiting_video", "failed"):
+        raise HTTPException(409, "This Reel is not awaiting a generated video.")
+    if Path(file.filename or "").suffix.casefold() != ".mp4":
+        raise HTTPException(415, "Upload the generated MP4 file.")
+    try:
+        tags = normalize_hashtags(json.loads(hashtags))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(422, "Hashtags must be a JSON array.") from exc
+    if not caption.strip() or not tags or not video_prompt.strip():
+        raise HTTPException(422, "The Colab result must include its generated prompt, caption, and hashtags.")
+    folder = _reel_folder(current_owner, reel_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    temporary = folder / "colab-upload.mp4"
+    final = folder / "final.mp4"
+    total = 0
+    try:
+        with temporary.open("wb") as target:
+            while chunk := await file.read(1024 * 1024):
+                total += len(chunk)
+                if total > 300 * 1024 * 1024:
+                    raise HTTPException(413, "The MP4 must be 300 MB or smaller.")
+                target.write(chunk)
+        reel_tools.validate_video(temporary)
+    except Exception as exc:
+        temporary.unlink(missing_ok=True)
+        with connect() as c:
+            c.execute("UPDATE reel_suggestions SET status='failed',error=?,updated_at=? WHERE id=? AND owner_user_id=?",
+                      (str(exc)[:1000], now().isoformat(), reel_id, current_owner))
+        if isinstance(exc, HTTPException):
+            raise
+        raise HTTPException(422, f"Video validation failed: {exc}") from exc
+    temporary.replace(final)
+    with connect() as c:
+        updated = c.execute(
+            """UPDATE reel_suggestions SET video_prompt=?,caption=?,hashtags=?,video_path=?,
+               final_video_path=?,provider='verified_free_ai_video',status='ready_for_review',
+               error=NULL,updated_at=? WHERE id=? AND owner_user_id=? AND status IN ('awaiting_video','failed')""",
+            (video_prompt.strip(), caption.strip(), json.dumps(tags), str(final), str(final),
+             now().isoformat(), reel_id, current_owner),
+        )
+    if updated.rowcount != 1:
+        final.unlink(missing_ok=True)
+        raise HTTPException(409, "Reel status changed while the video was uploading.")
+    return {"ok": True, "status": "ready_for_review", "video": _reel_view(_reel_record(reel_id, current_owner), current_owner)}
+
+
+def _reel_auto_enabled() -> bool:
+    # Reel creation is a background service. The old dashboard pause toggle was
+    # removed with manual generation controls; deployment config remains the switch.
+    return REEL_AUTO_GENERATION
+
+
+@app.post("/api/reel-suggestions/settings")
+def update_reel_settings(payload: dict, user=Depends(require_user)):
+    enabled = payload.get("auto_generation") is True
+    with connect() as c:
+        c.execute("""INSERT INTO automation_state(key,value,updated_at) VALUES('reel_auto_generation',?,?)
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at""",
+                  ("true" if enabled else "false", now().isoformat()))
+    return {"ok": True, "auto_generation": enabled}
+
+
+@app.post("/api/reel-suggestions/generate")
+def start_reel_suggestion(payload: dict, user=Depends(require_user)):
+    current_owner = owner_id(user)
+    available, message = _reel_generation_status()
+    if not available:
+        raise HTTPException(503, message)
+    trend_id = payload.get("trend_id")
+    custom_topic = str(payload.get("topic") or "").strip()
+    if trend_id:
+        with connect() as c:
+            trend = c.execute("SELECT * FROM trends WHERE id=?", (int(trend_id),)).fetchone()
+        if not trend:
+            raise HTTPException(404, "Trending topic not found.")
+        selected = dict(trend)
+    elif custom_topic:
+        selected = {"topic": custom_topic, "source": "User-selected topic", "url": ""}
+    else:
+        with connect() as c:
+            rows = diversify_topics([dict(row) for row in c.execute(
+                "SELECT * FROM trends ORDER BY discovered_at DESC,id DESC LIMIT 300"
+            ).fetchall()], limit=100)
+        selected = next((dict(row) for row in rows if not _reel_topic_exists(current_owner, row["topic"])), None)
+        if not selected:
+            raise HTTPException(409, "No new trending topics are available. Refresh trends and try again.")
+    if _reel_topic_exists(current_owner, selected["topic"]):
+        raise HTTPException(409, "A Reel suggestion already exists for this or a very similar topic.")
+    reel_id = _create_reel_prompt(current_owner, selected)
+    if not reel_id:
+        raise HTTPException(409, "A Reel already exists for this topic.")
+    if not _start_reel_worker(current_owner, selected, reel_id):
+        with connect() as c:
+            c.execute("UPDATE reel_suggestions SET status='failed',error=?,updated_at=? WHERE id=? AND owner_user_id=?",
+                      ("Two Reel jobs are already in progress. Retry when one finishes.", now().isoformat(), reel_id, current_owner))
+        raise HTTPException(429, "Two Reel jobs are already in progress. Wait for one to finish.")
+    return {"ok": True, "id": reel_id, "status": "trend_discovered", "topic": selected["topic"],
+            "message": "Generating this topic's Reel with FLUX images, offline voiceover, subtitles, and FFmpeg."}
+
+
+@app.post("/api/reel-suggestions/{reel_id}/regenerate")
+def regenerate_reel(reel_id: int, user=Depends(require_user)):
+    current_owner = owner_id(user)
+    reel = _reel_record(reel_id, current_owner)
+    if reel["status"] not in ("failed", "rejected", "awaiting_video"):
+        raise HTTPException(409, "Only an unfinished, failed, or rejected Reel can be regenerated.")
+    with connect() as c:
+        claimed = c.execute("UPDATE reel_suggestions SET status='trend_discovered',error=NULL,updated_at=? WHERE id=? AND owner_user_id=? AND status IN ('failed','rejected','awaiting_video')",
+                            (now().isoformat(), reel_id, current_owner))
+    if claimed.rowcount != 1:
+        raise HTTPException(409, "Reel status changed before regeneration.")
+    if not _start_reel_worker(current_owner, {"topic": reel["topic"], "source": "Regenerated Reel"}, reel_id):
+        with connect() as c:
+            c.execute("UPDATE reel_suggestions SET status='failed',error=?,updated_at=? WHERE id=? AND owner_user_id=?",
+                      ("Two Reel jobs are already in progress. Retry generation later.", now().isoformat(), reel_id, current_owner))
+        raise HTTPException(429, "Two Reel jobs are already in progress. Wait for one to finish.")
+    return {"ok": True, "status": "trend_discovered"}
+
+
+@app.patch("/api/reel-suggestions/{reel_id}")
+def edit_reel_suggestion(reel_id: int, payload: dict, user=Depends(require_user)):
+    current_owner = owner_id(user)
+    reel = _reel_record(reel_id, current_owner)
+    if reel["status"] != "ready_for_review":
+        raise HTTPException(409, "Reel content can be edited after video processing is complete.")
+    updates, values = [], []
+    if "caption" in payload:
+        caption = deduplicate_caption_hashtags(str(payload["caption"] or "").strip())
+        if not caption:
+            raise HTTPException(422, "Caption cannot be empty.")
+        updates.append("caption=?")
+        values.append(caption)
+    if "hashtags" in payload:
+        if not isinstance(payload["hashtags"], list):
+            raise HTTPException(422, "Hashtags must be a list.")
+        tags = normalize_hashtags(payload["hashtags"])
+        if not tags:
+            raise HTTPException(422, "Add at least one hashtag.")
+        updates.append("hashtags=?")
+        values.append(json.dumps(tags))
+    if not updates:
+        raise HTTPException(422, "No caption or hashtag changes were provided.")
+    updates.append("updated_at=?")
+    values.extend((now().isoformat(), reel_id, current_owner))
+    with connect() as c:
+        c.execute(f"UPDATE reel_suggestions SET {','.join(updates)} WHERE id=? AND owner_user_id=?", values)
+    return {"ok": True}
+
+
+@app.post("/api/reel-suggestions/{reel_id}/approve")
+def approve_reel_suggestion(reel_id: int, user=Depends(require_user)):
+    current_owner = owner_id(user)
+    reel = _reel_record(reel_id, current_owner)
+    if reel.get("provider") != "verified_free_ai_video":
+        raise HTTPException(409, "This Reel was not produced by a verified free AI video provider and cannot be scheduled.")
+    if reel["status"] != "ready_for_review" or not reel.get("final_video_path"):
+        raise HTTPException(409, "Preview and finish processing the Reel before approving it.")
+    if not Path(reel["final_video_path"]).is_file():
+        raise HTTPException(409, "The generated Reel video is missing.")
+    slots = next_schedule_slots(1, current_owner, post=reel)
+    if not slots:
+        raise HTTPException(503, "No available schedule slot was found. Try again later.")
+    selected = slots[0]
+    with connect() as c:
+        claimed = c.execute(
+            "UPDATE reel_suggestions SET status='scheduled',scheduled_at=?,updated_at=? "
+            "WHERE id=? AND owner_user_id=? AND status='ready_for_review' AND linked_post_id IS NULL",
+            (selected.isoformat(), now().isoformat(), reel_id, current_owner),
+        )
+        if claimed.rowcount != 1:
+            raise HTTPException(409, "Reel status changed or it was already scheduled.")
+        inserted = c.execute(
+            """INSERT INTO posts(topic,caption,hashtags,image_path,scheduled_at,status,created_at,
+               owner_user_id,post_type,reel_id,approved_at) VALUES(?,?,?,?,?,'scheduled',?,?,'reel',?,?)""",
+            (reel["topic"], reel["caption"], reel["hashtags"], reel["final_video_path"],
+             selected.isoformat(), now().isoformat(), current_owner, reel_id, now().isoformat()),
+        )
+        post_id = inserted.lastrowid
+        if not post_id:
+            post_id = c.execute(
+                "SELECT id FROM posts WHERE reel_id=? AND owner_user_id=? AND status='scheduled'",
+                (reel_id, current_owner),
+            ).fetchone()["id"]
+        c.execute("UPDATE reel_suggestions SET linked_post_id=? WHERE id=? AND owner_user_id=?",
+                  (post_id, reel_id, current_owner))
+    return {"ok": True, "status": "scheduled", "scheduled_at": selected.isoformat(), "post_id": post_id}
+
+
+@app.post("/api/reel-suggestions/{reel_id}/reject")
+def reject_reel_suggestion(reel_id: int, user=Depends(require_user)):
+    current_owner = owner_id(user)
+    reel = _reel_record(reel_id, current_owner)
+    if reel["status"] in ("publishing", "published"):
+        raise HTTPException(409, "A Reel already publishing or published cannot be rejected here.")
+    with connect() as c:
+        c.execute("UPDATE reel_suggestions SET status='rejected',scheduled_at=NULL,linked_post_id=NULL,updated_at=? WHERE id=? AND owner_user_id=?",
+                  (now().isoformat(), reel_id, current_owner))
+        if reel.get("linked_post_id"):
+            c.execute("UPDATE posts SET status='rejected',scheduled_at=NULL WHERE id=? AND owner_user_id=? AND status IN ('approved','scheduled','failed')",
+                      (reel["linked_post_id"], current_owner))
+    return {"ok": True, "status": "rejected"}
+
+
+@app.delete("/api/reel-suggestions/{reel_id}")
+def delete_reel_suggestion(reel_id: int, user=Depends(require_user)):
+    current_owner = owner_id(user)
+    reel = _reel_record(reel_id, current_owner)
+    if reel["status"] in ("scheduled", "publishing", "published"):
+        raise HTTPException(409, "Unlink or cancel the scheduled post before deleting this Reel.")
+    with connect() as c:
+        c.execute("DELETE FROM reel_suggestions WHERE id=? AND owner_user_id=?", (reel_id, current_owner))
+        if reel.get("linked_post_id"):
+            c.execute("DELETE FROM posts WHERE id=? AND owner_user_id=? AND status IN ('approved','scheduled','rejected','failed')",
+                      (reel["linked_post_id"], current_owner))
+    import shutil as _shutil
+    folder = _reel_folder(current_owner, reel_id)
+    if folder.exists() and folder.parent.parent.resolve() == REEL_OUTPUTS.resolve():
+        _shutil.rmtree(folder)
+    return {"ok": True}
+
+
+def _process_reel_files(user_id: str, reel_id: int):
+    reel = _reel_record(reel_id, user_id)
+    source_path = Path(reel["video_path"] or "")
+    folder = _reel_folder(user_id, reel_id)
+    try:
+        reel_tools.validate_video(source_path)
+        voice = reel_tools.generate_voiceover(reel["narration"], folder / "voiceover.wav")
+        subtitles = reel_tools.write_subtitles(reel["narration"], folder / "subtitles.srt",
+                                               duration=min(reel_tools.REEL_SECONDS, reel_tools.wav_duration(voice)))
+        final = reel_tools.process_video(source_path, voice, subtitles, folder / "final.mp4")
+        reel_tools.validate_video(final, require_audio=True)
+        thumbnail = reel_tools.create_thumbnail(final, folder / "thumbnail.jpg")
+        with connect() as c:
+            c.execute(
+                """UPDATE reel_suggestions SET voiceover_path=?,subtitles_path=?,final_video_path=?,thumbnail_path=?,
+                   status='ready_for_review',error=NULL,updated_at=? WHERE id=? AND owner_user_id=?
+                   AND status='processing'""",
+                (str(voice), str(subtitles), str(final), str(thumbnail), now().isoformat(), reel_id, user_id),
+            )
+        log("reel_processed", f"Reel #{reel_id} is ready for human review.", user_id)
+    except Exception as exc:
+        with connect() as c:
+            c.execute("UPDATE reel_suggestions SET status='failed',error=?,updated_at=? WHERE id=? AND owner_user_id=?",
+                      (str(exc)[:1000], now().isoformat(), reel_id, user_id))
+        log("reel_processing_error", f"Reel #{reel_id}: {exc}", user_id)
+        raise
+
+
+@app.post("/api/reel-suggestions/{reel_id}/retry-processing")
+def retry_reel_processing(reel_id: int, user=Depends(require_user)):
+    current_owner = owner_id(user)
+    reel = _reel_record(reel_id, current_owner)
+    if reel["status"] != "failed" or not reel.get("video_path"):
+        raise HTTPException(409, "Only a failed imported video can be processed again.")
+    with connect() as c:
+        c.execute("UPDATE reel_suggestions SET status='processing',error=NULL,updated_at=? WHERE id=? AND owner_user_id=?",
+                  (now().isoformat(), reel_id, current_owner))
+    threading.Thread(target=_process_reel_files, args=(current_owner, reel_id), daemon=True).start()
+    return {"ok": True, "status": "processing"}
+
+
+@app.post("/api/reel-suggestions/{reel_id}/regenerate-voiceover")
+def regenerate_reel_voiceover(reel_id: int, user=Depends(require_user)):
+    current_owner = owner_id(user)
+    reel = _reel_record(reel_id, current_owner)
+    if reel["status"] != "ready_for_review" or not reel.get("video_path"):
+        raise HTTPException(409, "Voiceover can be regenerated after video import.")
+    with connect() as c:
+        c.execute("UPDATE reel_suggestions SET status='processing',error=NULL,updated_at=? WHERE id=? AND owner_user_id=?",
+                  (now().isoformat(), reel_id, current_owner))
+    def worker():
+        try:
+            folder = _reel_folder(current_owner, reel_id)
+            voice = reel_tools.generate_voiceover(reel["narration"], folder / "voiceover.wav")
+            subtitles = reel_tools.write_subtitles(reel["narration"], folder / "subtitles.srt",
+                                                   duration=min(reel_tools.REEL_SECONDS, reel_tools.wav_duration(voice)))
+            final = reel_tools.process_video(reel["video_path"], voice, subtitles, folder / "final.mp4")
+            with connect() as c:
+                c.execute("UPDATE reel_suggestions SET voiceover_path=?,subtitles_path=?,final_video_path=?,status='ready_for_review',error=NULL,updated_at=? WHERE id=? AND owner_user_id=?",
+                          (str(voice), str(subtitles), str(final), now().isoformat(), reel_id, current_owner))
+        except Exception as exc:
+            with connect() as c:
+                c.execute("UPDATE reel_suggestions SET status='failed',error=?,updated_at=? WHERE id=? AND owner_user_id=?",
+                          (str(exc)[:1000], now().isoformat(), reel_id, current_owner))
+    threading.Thread(target=worker, daemon=True).start()
+    return {"ok": True, "status": "processing"}
+
+
+@app.post("/api/reel-suggestions/{reel_id}/regenerate-subtitles")
+def regenerate_reel_subtitles(reel_id: int, user=Depends(require_user)):
+    return regenerate_reel_voiceover(reel_id, user)
+
+
+@app.post("/api/reel-suggestions/{reel_id}/schedule")
+def schedule_reel_suggestion(reel_id: int, payload: dict, user=Depends(require_user)):
+    current_owner = owner_id(user)
+    reel = _reel_record(reel_id, current_owner)
+    if reel.get("provider") != "verified_free_ai_video":
+        raise HTTPException(409, "This Reel was not produced by a verified free AI video provider and cannot be scheduled.")
+    if reel["status"] != "approved":
+        raise HTTPException(409, "Explicitly approve this Reel before scheduling it.")
+    if reel.get("linked_post_id"):
+        raise HTTPException(409, "This Reel is already scheduled.")
+    if not reel.get("final_video_path") or not Path(reel["final_video_path"]).is_file():
+        raise HTTPException(409, "The processed Reel video is missing.")
+    try:
+        selected = datetime.fromisoformat(str(payload.get("scheduled_at") or ""))
+    except ValueError as exc:
+        raise HTTPException(422, "scheduled_at must be a valid ISO date and time.") from exc
+    selected = selected.replace(tzinfo=TZ) if selected.tzinfo is None else selected.astimezone(TZ)
+    if selected <= now() + timedelta(minutes=5):
+        raise HTTPException(422, "Choose a future date and time.")
+    with connect() as c:
+        overlap = c.execute("SELECT id FROM posts WHERE owner_user_id=? AND scheduled_at=? AND status IN ('approved','scheduled','publishing') LIMIT 1",
+                            (current_owner, selected.isoformat())).fetchone()
+        if overlap:
+            raise HTTPException(409, "This posting time is already in use.")
+        claimed = c.execute(
+            "UPDATE reel_suggestions SET status='scheduled',scheduled_at=?,updated_at=? WHERE id=? AND owner_user_id=? AND status='approved' AND linked_post_id IS NULL",
+            (selected.isoformat(), now().isoformat(), reel_id, current_owner),
+        )
+        if claimed.rowcount != 1:
+            raise HTTPException(409, "Reel status changed or it was already scheduled.")
+        inserted = c.execute(
+            """INSERT INTO posts(topic,caption,hashtags,image_path,scheduled_at,status,created_at,
+               owner_user_id,post_type,reel_id,approved_at) VALUES(?,?,?,?,?,'scheduled',?,?,'reel',?,?)""",
+            (reel["topic"], reel["caption"], reel["hashtags"], reel["final_video_path"],
+             selected.isoformat(), now().isoformat(), current_owner, reel_id, now().isoformat()),
+        )
+        post_id = inserted.lastrowid
+        if not post_id:
+            post_id = c.execute("SELECT id FROM posts WHERE reel_id=? AND owner_user_id=? AND status='scheduled'",
+                                (reel_id, current_owner)).fetchone()["id"]
+        c.execute("UPDATE reel_suggestions SET linked_post_id=? WHERE id=? AND owner_user_id=?",
+                  (post_id, reel_id, current_owner))
+    return {"ok": True, "status": "scheduled", "scheduled_at": selected.isoformat(), "post_id": post_id}
+
+
+@app.post("/api/reel-suggestions/{reel_id}/publish-now")
+def publish_reel_now(reel_id: int, user=Depends(require_user)):
+    current_owner = owner_id(user)
+    reel = _reel_record(reel_id, current_owner)
+    if reel["status"] not in ("scheduled", "failed") or not reel.get("linked_post_id"):
+        raise HTTPException(409, "Only an approved, scheduled Reel can be published now.")
+    with connect() as c:
+        post = c.execute("SELECT status,instagram_id FROM posts WHERE id=? AND owner_user_id=? AND reel_id=?",
+                         (reel["linked_post_id"], current_owner, reel_id)).fetchone()
+    eligible_statuses = ("scheduled", "approved") if reel["status"] == "scheduled" else ("failed",)
+    if not post or post["status"] not in eligible_statuses or post["instagram_id"]:
+        raise HTTPException(409, "The linked Reel is no longer eligible for immediate publishing.")
+    result = publish_now_immediately(int(reel["linked_post_id"]), user)
+    return {"ok": True, "status": result.get("status"), "message": result.get("message")}
+
+
+@app.get("/api/reel-suggestions/{reel_id}/video")
+def get_reel_video(reel_id: int, kind: str = "final", user=Depends(require_user)):
+    current_owner = owner_id(user)
+    reel = _reel_record(reel_id, current_owner)
+    column = {"final": "final_video_path", "source": "video_path", "voiceover": "voiceover_path",
+              "thumbnail": "thumbnail_path"}.get(kind)
+    if not column:
+        raise HTTPException(422, "Unknown Reel media type.")
+    path_value = reel.get(column)
+    path = Path(path_value or "").resolve() if path_value else None
+    expected_parent = _reel_folder(current_owner, reel_id).resolve()
+    if not path or path.parent != expected_parent or not path.is_file():
+        raise HTTPException(404, "Reel media is not available.")
+    media_type = "audio/wav" if kind == "voiceover" else "image/jpeg" if kind == "thumbnail" else "video/mp4"
+    return FileResponse(path, media_type=media_type, headers={"Cache-Control": "private, no-store"})
+
+
+@app.get("/reel-media/{reel_id}")
+def public_reel_media(reel_id: int, owner: str, expires: str, signature: str):
+    filename = f"reel-{int(reel_id)}-final.mp4"
+    if not authentication.valid_media_signature(owner, filename, expires, signature):
+        raise HTTPException(404)
+    with connect() as c:
+        row = c.execute("SELECT final_video_path FROM reel_suggestions WHERE id=? AND owner_user_id=? AND status IN ('scheduled','publishing','published')",
+                        (reel_id, owner)).fetchone()
+    if not row or not row["final_video_path"]:
+        raise HTTPException(404)
+    path = Path(row["final_video_path"]).resolve()
+    if path.parent != _reel_folder(owner, reel_id).resolve() or not path.is_file():
+        raise HTTPException(404)
+    return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "private, no-store"})
+
+
+def signed_reel_url(user_id: str, reel_id: int) -> str:
+    base = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if not base.startswith("https://"):
+        raise RuntimeError("PUBLIC_BASE_URL must be HTTPS to publish Instagram Reels.")
+    filename = f"reel-{int(reel_id)}-final.mp4"
+    expires = str(int(authentication.utc_now().timestamp() + authentication.MEDIA_SIGNATURE_TTL.total_seconds()))
+    signature = authentication.media_signature(user_id, filename, expires)
+    return f"{base}/reel-media/{int(reel_id)}?owner={user_id}&expires={expires}&signature={signature}"
+
+
+# --------------------------------------------------
 # HEALTH API
 # --------------------------------------------------
 
@@ -2576,6 +3831,20 @@ def dashboard(user=Depends(require_user)):
     daily_count = sum(
         1 for row in daily_rows if _post_image_is_valid(row["image_path"])
     )
+    image_usage = daily_image_generation_status(current_owner)
+    with connect() as c:
+        instagram_auth = c.execute(
+            "SELECT token_expires_at FROM instagram_accounts WHERE user_id=?",
+            (current_owner,),
+        ).fetchone()
+    instagram_status = "disconnected"
+    if instagram_auth:
+        expires_at = instagram_auth["token_expires_at"]
+        instagram_status = (
+            "authentication_expired"
+            if expires_at and expires_at <= authentication.utc_iso()
+            else "connected"
+        )
 
     return {
         "posts": [post_json(r) for r in valid_posts[:100]],
@@ -2613,6 +3882,15 @@ def dashboard(user=Depends(require_user)):
         "timezone": str(TZ),
         "daily_generated": daily_count,
         "daily_target": DAILY_TARGET,
+        "daily_image_usage": image_usage,
+        "automation": {
+            "enabled": bool(SCHEDULER_ENABLED and scheduler.running),
+            "publishing_enabled": AUTO_PUBLISH,
+            "timezone": str(TZ),
+            "instagram_status": instagram_status,
+            "image_provider": image_usage["provider"],
+            "image_model": image_usage["model"],
+        },
         "daily_run": dict(daily_run) if daily_run else None,
         "trend_last_refresh": trend_refresh_at,
         "trend_discovery_status": (
@@ -2649,7 +3927,12 @@ def calendar_posts(start: str, end: str, user=Depends(require_user)):
 
     posts = []
     for row in rows:
-        if not _post_image_is_valid(row["image_path"]):
+        is_reel = row["post_type"] == "reel" and row["reel_id"]
+        if is_reel:
+            reel = _reel_record(int(row["reel_id"]), current_owner)
+            if not reel.get("final_video_path") or not Path(reel["final_video_path"]).is_file():
+                continue
+        elif not _post_image_is_valid(row["image_path"]):
             continue
         try:
             scheduled = datetime.fromisoformat(row["scheduled_at"])
@@ -2663,6 +3946,10 @@ def calendar_posts(start: str, end: str, user=Depends(require_user)):
         if start_date <= scheduled.date() <= end_date:
             post = post_json(row, preserve_content=True)
             post["scheduled_at"] = scheduled.isoformat()
+            if is_reel:
+                post["image_url"] = None
+                post["video_url"] = f"/api/reel-suggestions/{int(row['reel_id'])}/video?kind=final"
+                post["duration"] = 8
             posts.append(post)
 
     return {"start": start, "end": end, "timezone": str(TZ), "posts": posts}
@@ -2696,6 +3983,32 @@ def _graph_get(path: str, params: dict, token: str):
         return data, None
     except (requests.RequestException, ValueError):
         return None, "Instagram connection error while contacting Meta."
+
+
+def _graph_get_all(path: str, params: dict, token: str):
+    """Read every page from a Graph API edge using its after cursor."""
+    rows = []
+    cursor = None
+    seen_cursors = set()
+    while True:
+        page_params = dict(params)
+        if cursor:
+            page_params["after"] = cursor
+        page, error = _graph_get(path, page_params, token)
+        if error:
+            return {"data": rows}, error
+        page = page if isinstance(page, dict) else {}
+        data = page.get("data", [])
+        if isinstance(data, list):
+            rows.extend(item for item in data if isinstance(item, dict))
+        paging = page.get("paging") or {}
+        cursors = paging.get("cursors") or {}
+        next_cursor = str(cursors.get("after") or "").strip()
+        if not paging.get("next") or not next_cursor or next_cursor in seen_cursors:
+            break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+    return {"data": rows}, None
 
 
 def _metric_value(data, metric):
@@ -3166,7 +4479,7 @@ def instagram_insights(days: int = 30, refresh: bool = False, user=Depends(requi
     requested_days = days if days in (7, 30, 90) else 30
     account = account_for_owner(current_owner, with_token=True)
     cached, _, cache_is_fresh = _read_insights_cache(current_owner, requested_days)
-    if cached and cached.get("metric_definition_version") != 2:
+    if cached and cached.get("metric_definition_version") != 3:
         cached = None
         cache_is_fresh = False
     if cached and cache_is_fresh and not refresh:
@@ -3388,6 +4701,13 @@ def instagram_insights(days: int = 30, refresh: bool = False, user=Depends(requi
     ])
 
     enriched_posts, media_cache_fresh = _read_media_snapshot_cache(current_owner)
+    media_count = account_data.get("media_count")
+    if (
+        enriched_posts is not None
+        and isinstance(media_count, int)
+        and media_count > len(enriched_posts)
+    ):
+        media_cache_fresh = False
     media_snapshot_stale = enriched_posts is not None and (not media_cache_fresh or refresh)
     media_error = None
     if enriched_posts is None or refresh or not media_cache_fresh:
@@ -3395,7 +4715,7 @@ def instagram_insights(days: int = 30, refresh: bool = False, user=Depends(requi
             "id,caption,media_type,media_url,thumbnail_url,permalink,timestamp,"
             "like_count,comments_count,children{media_url,thumbnail_url,media_type}"
         )
-        media_data, media_error = _graph_get(
+        media_data, media_error = _graph_get_all(
             f"{ig_user_id}/media",
             {"fields": media_fields, "limit": 100},
             token,
@@ -3453,19 +4773,18 @@ def instagram_insights(days: int = 30, refresh: bool = False, user=Depends(requi
             }]
     _cache_instagram_performance(
         current_owner,
-        _performance_records(enriched_posts[:30]),
+        _performance_records(enriched_posts),
     )
 
     payload = {
-        "metric_definition_version": 2,
+        "metric_definition_version": 3,
         "connected": not account_error,
         "reason": account_error,
         "account": account_data,
         "metrics": account_metrics,
         "published_posts": [
             post for post in enriched_posts
-            if post.get("image_url")
-        ][:30],
+        ],
         "performance": daily_performance,
         "refreshed_at": now().isoformat(),
         "unavailable": unavailable,
@@ -3942,6 +5261,15 @@ def _generate_suggestions_for_user(
                     user_id, run_date, "running", generated
                 )
                 log("suggestion_generation_error", f"{topic}: {exc}", user_id)
+                if getattr(exc, "permanent", False):
+                    log("suggestion_generation_permanent_error", str(exc)[:500], user_id)
+                    break
+                if any(
+                    marker in str(exc).casefold()
+                    for marker in ("quota", "rate limited", "daily image limit")
+                ):
+                    log("suggestion_generation_paused", str(exc)[:500], user_id)
+                    break
 
         complete = generated >= SUGGESTED_POST_TARGET
         error = None
@@ -4243,14 +5571,14 @@ def publish_suggestion_now(suggestion_id: int, user=Depends(require_user)):
         raise HTTPException(409, "Rejected suggestions cannot be published.")
 
     post = _ensure_suggestion_post(suggestion, current_owner, "approved")
-    if post["status"] == "pending_approval":
+    if post["status"] in ("pending_approval", "approved"):
         with connect() as c:
             updated = c.execute(
                 """
-                UPDATE posts SET status='approved',error=NULL
-                WHERE id=? AND owner_user_id=? AND status='pending_approval'
+                UPDATE posts SET status='approved',approved_at=COALESCE(approved_at,?),error=NULL
+                WHERE id=? AND owner_user_id=? AND status IN ('pending_approval','approved')
                 """,
-                (post["id"], current_owner),
+                (now().isoformat(), post["id"], current_owner),
             )
         if updated.rowcount != 1:
             raise HTTPException(409, "Post status changed before publishing.")
@@ -4314,6 +5642,7 @@ def generate_extra_post_worker(user_id):
                     trend["source"] or "",
                     excluded_images=existing_images,
                     user_id=user_id,
+                    enforce_limit=True,
                 )
                 with connect() as c:
                     c.execute(
@@ -4369,6 +5698,282 @@ def generate_extra_post(user=Depends(require_user)):
     }
 
 
+@app.get("/api/image-generation/status")
+def image_generation_status(user=Depends(require_user)):
+    return daily_image_generation_status(owner_id(user))
+
+
+@app.post("/api/posts/generate-daily")
+def generate_daily_posts(user=Depends(require_user)):
+    current_owner = owner_id(user)
+    run_date = now().date().isoformat()
+    with connect() as c:
+        row = c.execute(
+            "SELECT status FROM daily_generation_runs WHERE run_date=?",
+            (f"{run_date}:{current_owner}",),
+        ).fetchone()
+    if row and row["status"] == "running":
+        return {"started": False, "message": "Daily generation is already running."}
+    threading.Thread(
+        target=_autopilot_for_user,
+        args=(current_owner,),
+        name=f"daily-post-generation-{current_owner}",
+        daemon=True,
+    ).start()
+    return {
+        "started": True,
+        "target": DAILY_IMAGE_LIMIT,
+        "message": "Daily trend and RSS post generation started.",
+    }
+
+
+def _read_generated_image_zip(payload):
+    if len(payload) > 100 * 1024 * 1024:
+        raise ValueError("ZIP uploads must be 100 MB or smaller.")
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(payload))
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise ValueError("The uploaded file is not a valid ZIP archive.") from exc
+    with archive:
+        entries = [item for item in archive.infolist() if not item.is_dir()]
+        if len(entries) > 32:
+            raise ValueError("A ZIP can contain at most 15 images and its manifest.")
+        files = {}
+        manifest_data = None
+        total_size = 0
+        for item in entries:
+            name = item.filename.replace("\\", "/")
+            basename = Path(name).name
+            if not basename or basename != name or basename in (".", ".."):
+                raise ValueError("ZIP entries must be files in the archive root.")
+            if item.flag_bits & 0x1:
+                raise ValueError("Encrypted ZIP entries are not supported.")
+            if item.file_size > 20 * 1024 * 1024:
+                raise ValueError("Each ZIP entry must be 20 MB or smaller.")
+            total_size += item.file_size
+            if total_size > 100 * 1024 * 1024:
+                raise ValueError("Uncompressed ZIP contents exceed 100 MB.")
+            if basename.casefold() in ("trendpilot_manifest.csv", "manifest.csv"):
+                if manifest_data is not None:
+                    raise ValueError("The ZIP contains more than one manifest.")
+                manifest_data = archive.read(item)
+            elif Path(basename).suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
+                if basename in files:
+                    raise ValueError("The ZIP contains duplicate image filenames.")
+                image_data = archive.read(item)
+                try:
+                    with Image.open(io.BytesIO(image_data)) as image:
+                        image.verify()
+                    with Image.open(io.BytesIO(image_data)) as image:
+                        width, height = image.size
+                        image_format = (image.format or "").upper()
+                except (OSError, UnidentifiedImageError, ValueError) as exc:
+                    raise ValueError(f"{basename} is not a valid image.") from exc
+                ratio = width / height if height else 0
+                if min(width, height) < 320 or not 0.8 <= ratio <= 1.91:
+                    raise ValueError(
+                        f"{basename} must be at least 320px and use an Instagram feed ratio."
+                    )
+                allowed_formats = {"JPEG", "PNG", "WEBP"}
+                if image_format not in allowed_formats:
+                    raise ValueError(f"{basename} is not a supported image format.")
+                files[basename] = {
+                    "data": image_data,
+                    "extension": ".jpg" if image_format == "JPEG" else "." + image_format.lower(),
+                }
+        if not files:
+            raise ValueError("The ZIP contains no supported images.")
+        if len(files) > DAILY_IMAGE_LIMIT:
+            raise ValueError("A ZIP can contain at most 15 generated images.")
+
+        manifest_rows = []
+        if manifest_data is not None:
+            try:
+                text = manifest_data.decode("utf-8-sig")
+                reader = csv.DictReader(io.StringIO(text))
+                headers = {str(value or "").strip().lower() for value in (reader.fieldnames or [])}
+                if "filename" not in headers:
+                    raise ValueError("Manifest must contain a filename column.")
+                for source in reader:
+                    row = {str(key or "").strip().lower(): str(value or "").strip()
+                           for key, value in source.items()}
+                    if row.get("status") and row["status"].lower() != "generated":
+                        continue
+                    filename = Path(row.get("filename", "").replace("\\", "/")).name
+                    if not filename or filename not in files:
+                        continue
+                    manifest_rows.append({**row, "filename": filename})
+            except (UnicodeDecodeError, csv.Error) as exc:
+                raise ValueError("The ZIP manifest is not a valid UTF-8 CSV.") from exc
+        else:
+            manifest_rows = [
+                {"filename": filename, "id": re.match(r"(?i)^tp-(\d+)-", filename).group(1)
+                 if re.match(r"(?i)^tp-(\d+)-", filename) else ""}
+                for filename in files
+            ]
+
+        by_filename = {row["filename"]: row for row in manifest_rows}
+        if len(by_filename) != len(manifest_rows):
+            raise ValueError("The manifest maps an image more than once.")
+        missing = set(files) - set(by_filename)
+        if missing:
+            raise ValueError(
+                "Every image needs a matching generated manifest row or a tp-{draft-id}- filename."
+            )
+        if len(manifest_rows) > DAILY_IMAGE_LIMIT:
+            raise ValueError("A ZIP can contain at most 15 generated images.")
+        return [{**by_filename[name], **files[name]} for name in files]
+
+
+@app.post("/api/posts/import-zip")
+async def import_generated_image_zip(
+    file: UploadFile = File(...), user=Depends(require_user)
+):
+    filename = str(file.filename or "").strip().lower()
+    if not filename.endswith(".zip"):
+        raise HTTPException(415, "Choose a ZIP archive.")
+    payload = await file.read(100 * 1024 * 1024 + 1)
+    try:
+        images = _read_generated_image_zip(payload)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+    current_owner = owner_id(user)
+    run_date = None
+    reserved_count = 0
+    written = []
+    try:
+        prepared = []
+        with connect() as c:
+            for image in images:
+                raw_id = str(image.get("id") or image.get("post_id") or "").strip()
+                post = None
+                if raw_id.isdigit():
+                    post = c.execute(
+                        "SELECT id,topic,caption,hashtags,image_path,status,scheduled_at FROM posts WHERE id=? AND owner_user_id=?",
+                        (int(raw_id), current_owner),
+                    ).fetchone()
+                topic = str(image.get("topic") or image.get("title") or "").strip()
+                if post is None and topic:
+                    post = c.execute(
+                        """SELECT id,topic,caption,hashtags,image_path,status,scheduled_at FROM posts
+                           WHERE owner_user_id=? AND lower(trim(topic))=lower(trim(?))
+                           ORDER BY id DESC LIMIT 1""",
+                        (current_owner, topic),
+                    ).fetchone()
+                caption = deduplicate_caption_hashtags(
+                    str(image.get("caption") or (post["caption"] if post else "")).strip()
+                )
+                if not topic and post:
+                    topic = str(post["topic"] or "").strip()
+                if not topic or not caption:
+                    raise ValueError(
+                        f"{image['filename']} needs a draft ID or topic and caption in the manifest."
+                    )
+                if post and post["status"] in ("published", "publishing"):
+                    raise ValueError(
+                        f"Draft #{post['id']} is {post['status']} and cannot be replaced by an import."
+                    )
+                if post and any(item.get("post_id") == int(post["id"]) for item in prepared):
+                    raise ValueError(f"More than one ZIP image maps to draft #{post['id']}.")
+                try:
+                    raw_tags = json.loads(image.get("hashtags") or "[]")
+                    if not isinstance(raw_tags, list):
+                        raw_tags = []
+                except (TypeError, ValueError):
+                    raw_tags = re.findall(r"(?<!\w)#([A-Za-z0-9_]+)", image.get("hashtags", ""))
+                if not raw_tags:
+                    raw_tags = re.findall(r"(?<!\w)#([A-Za-z0-9_]+)", caption)
+                tags = [tag for tag in normalize_hashtags(raw_tags)
+                        if tag.casefold() not in hashtags_in_caption(caption)]
+                safe_name = f"trendpilot_zip_{uuid.uuid4().hex}{image['extension']}"
+                prepared.append({
+                    **image,
+                    "post_id": int(post["id"]) if post else None,
+                    "replaces_valid_image": bool(
+                        post and _post_image_is_valid(post["image_path"])
+                    ),
+                    "topic": topic,
+                    "caption": caption,
+                    "hashtags": tags,
+                    "stored_name": safe_name,
+                })
+
+        reserved_count = sum(1 for image in prepared if not image["replaces_valid_image"])
+        # Replacing a draft's already-valid image does not consume another daily slot.
+        if reserved_count:
+            run_date = reserve_daily_image_generation(current_owner, reserved_count)
+
+        for image in prepared:
+            path = OUTPUTS / image["stored_name"]
+            path.write_bytes(image["data"])
+            written.append(path)
+
+        imported = []
+        timestamp = now().isoformat()
+        with connect() as c:
+            for image in prepared:
+                image_path = f"/media/{image['stored_name']}"
+                if image["post_id"] is not None:
+                    result = c.execute(
+                        """UPDATE posts
+                           SET topic=?,caption=?,hashtags=?,image_path=?,scheduled_at=NULL,
+                               status='pending_approval',error=NULL
+                           WHERE id=? AND owner_user_id=?
+                             AND status NOT IN ('published','publishing')""",
+                        (image["topic"], image["caption"], json.dumps(image["hashtags"]),
+                         image_path, image["post_id"], current_owner),
+                    )
+                    if result.rowcount != 1:
+                        raise ValueError(f"Draft #{image['post_id']} changed during import.")
+                    post_id = image["post_id"]
+                    action = "replaced"
+                else:
+                    trend = c.execute(
+                        "SELECT id,url FROM trends WHERE lower(trim(topic))=lower(trim(?)) LIMIT 1",
+                        (image["topic"],),
+                    ).fetchone()
+                    result = c.execute(
+                        """INSERT INTO posts(
+                               trend_id,topic,caption,hashtags,image_path,source_url,
+                               scheduled_at,status,created_at,owner_user_id
+                           ) VALUES(?,?,?,?,?,?,NULL,'pending_approval',?,?) RETURNING id""",
+                        (trend["id"] if trend else None, image["topic"], image["caption"],
+                         json.dumps(image["hashtags"]), image_path,
+                         trend["url"] if trend else None, timestamp, current_owner),
+                    )
+                    post_id = result.fetchone()["id"]
+                    action = "created"
+                imported.append({"id": post_id, "topic": image["topic"], "action": action})
+        complete_daily_image_generation(
+            current_owner, run_date, reserved_count=reserved_count, succeeded=reserved_count
+        ) if run_date else None
+        return {"ok": True, "imported": len(imported), "posts": imported}
+    except (ValueError, RuntimeError) as exc:
+        if run_date:
+            complete_daily_image_generation(
+                current_owner, run_date, reserved_count=reserved_count, succeeded=0
+            )
+        for path in written:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        status_code = 429 if "Daily image limit" in str(exc) else 422
+        raise HTTPException(status_code, str(exc)) from exc
+    except Exception:
+        if run_date:
+            complete_daily_image_generation(
+                current_owner, run_date, reserved_count=reserved_count, succeeded=0
+            )
+        for path in written:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        raise
+
+
 
 # --------------------------------------------------
 # TREND REFRESH
@@ -4396,6 +6001,7 @@ def edit_post(post_id: int, payload: dict, user=Depends(require_user)):
         ).fetchone()
         if not row:
             raise HTTPException(404, "Post not found.")
+
         if row["status"] != "pending_approval" or row["scheduled_at"]:
             raise HTTPException(409, "Only unscheduled pending drafts can be edited.")
 
@@ -4488,6 +6094,7 @@ def regenerate_post(post_id: int, user=Depends(require_user)):
             excluded_images=existing_images,
             exclude_post_id=post_id,
             user_id=current_owner,
+            enforce_limit=True,
         )
         with connect() as c:
             updated = c.execute(
@@ -4540,6 +6147,14 @@ def approve_post(post_id: int, user=Depends(require_user)):
             "message": "Draft approved and scheduled.",
         }
 
+    def approved_pending_result(message):
+        return {
+            "ok": True,
+            "status": "approved",
+            "scheduled_at": None,
+            "message": f"Approved. Automatic scheduling will retry: {message}",
+        }
+
     def scheduling_error(message):
         with connect() as c:
             row = c.execute(
@@ -4554,25 +6169,25 @@ def approve_post(post_id: int, user=Depends(require_user)):
             if row and row["scheduled_at"] and row["status"] in ("approved", "scheduled"):
                 c.execute(
                     """
-                    UPDATE posts SET status='scheduled',error=NULL
+                    UPDATE posts SET status='scheduled',approved_at=COALESCE(approved_at,?),error=NULL
                     WHERE id=? AND owner_user_id=?
                       AND status='approved' AND scheduled_at=?
                     """,
-                    (post_id, current_owner, row["scheduled_at"]),
+                    (now().isoformat(), post_id, current_owner, row["scheduled_at"]),
                 )
                 return scheduled_result(row["scheduled_at"])
             c.execute(
                 """
                 UPDATE posts
-                SET error=?
+                SET status='approved',approved_at=COALESCE(approved_at,?),error=?
                 WHERE id=? AND owner_user_id=?
                   AND status IN ('pending_approval','approved')
                   AND scheduled_at IS NULL
                 """,
-                (message, post_id, current_owner),
+                (now().isoformat(), message, post_id, current_owner),
             )
         log("post_approval_schedule_error", f"Post #{post_id}: {message}", current_owner)
-        raise HTTPException(503, message)
+        return approved_pending_result(message)
 
     for _ in range(3):
         with connect() as c:
@@ -4597,11 +6212,11 @@ def approve_post(post_id: int, user=Depends(require_user)):
             with connect() as c:
                 c.execute(
                     """
-                    UPDATE posts SET status='scheduled',error=NULL
+                    UPDATE posts SET status='scheduled',approved_at=COALESCE(approved_at,?),error=NULL
                     WHERE id=? AND owner_user_id=?
                       AND status='approved' AND scheduled_at=?
                     """,
-                    (post_id, current_owner, row["scheduled_at"]),
+                    (now().isoformat(), post_id, current_owner, row["scheduled_at"]),
                 )
             return scheduled_result(row["scheduled_at"])
 
@@ -4628,12 +6243,12 @@ def approve_post(post_id: int, user=Depends(require_user)):
             result = c.execute(
                 """
                 UPDATE posts
-                SET status='scheduled',scheduled_at=?,recommended_at=?,error=NULL
+                SET status='scheduled',scheduled_at=?,recommended_at=?,approved_at=COALESCE(approved_at,?),rejected_at=NULL,error=NULL
                 WHERE id=? AND owner_user_id=?
                   AND status IN ('pending_approval','approved')
                   AND scheduled_at IS NULL
                 """,
-                (selected, selected, post_id, current_owner),
+                (selected, selected, now().isoformat(), post_id, current_owner),
             )
             if result.rowcount == 1:
                 break
@@ -4663,11 +6278,11 @@ def reject_post(post_id: int, user=Depends(require_user)):
         result = c.execute(
             """
             UPDATE posts
-            SET status='rejected',error=NULL
+            SET status='rejected',rejected_at=?,scheduled_at=NULL,publish_next_attempt_at=NULL,error=NULL
             WHERE id=? AND owner_user_id=?
               AND status IN ('pending_approval','approved','scheduled','failed')
             """,
-            (post_id, current_owner)
+            (now().isoformat(), post_id, current_owner)
         )
 
         if result.rowcount != 1:
@@ -4779,11 +6394,19 @@ def publish_now_immediately(post_id: int, user=Depends(require_user)):
         if not row:
             raise HTTPException(404, "Post not found.")
 
+        post_data = dict(row)
+
         if row["status"] not in ("approved", "scheduled", "failed"):
             raise HTTPException(
                 409,
                 "Human approval is required before publishing this post."
             )
+
+        if post_data.get("post_type") == "reel" and post_data.get("reel_id"):
+            approval = c.execute("SELECT status,linked_post_id,provider FROM reel_suggestions WHERE id=? AND owner_user_id=?",
+                                 (post_data["reel_id"], current_owner)).fetchone()
+            if not approval or approval["provider"] != "verified_free_ai_video" or approval["status"] not in ("scheduled", "failed") or int(approval["linked_post_id"] or 0) != int(post_id):
+                raise HTTPException(409, "This Reel is not approved for publishing.")
 
         updated = c.execute(
             """
@@ -4792,6 +6415,8 @@ def publish_now_immediately(post_id: int, user=Depends(require_user)):
                 publish_next_attempt_at=NULL
             WHERE id=? AND owner_user_id=?
             AND status IN ('approved','scheduled','failed')
+            AND approved_at IS NOT NULL AND rejected_at IS NULL
+            AND (instagram_id IS NULL OR TRIM(instagram_id)='')
             """,
             (now().isoformat(), post_id, current_owner)
         )
@@ -4801,10 +6426,26 @@ def publish_now_immediately(post_id: int, user=Depends(require_user)):
                 409,
                 "Post is already being processed."
             )
+        if post_data.get("post_type") == "reel" and post_data.get("reel_id"):
+            claimed_reel = c.execute(
+                "UPDATE reel_suggestions SET status='publishing',error=NULL,updated_at=? WHERE id=? AND owner_user_id=? AND linked_post_id=? AND status IN ('scheduled','failed') AND provider='verified_free_ai_video'",
+                (now().isoformat(), post_data["reel_id"], current_owner, post_id),
+            )
+            if claimed_reel.rowcount != 1:
+                c.execute("UPDATE posts SET status='failed',publishing_started_at=NULL,error='Reel approval is no longer active.' WHERE id=? AND owner_user_id=? AND status='publishing'",
+                          (post_id, current_owner))
+                raise HTTPException(409, "This Reel is not approved for publishing.")
 
     try:
         stored_image_path = str(row["image_path"] or "").strip()
-        if stored_image_path.startswith("https://"):
+        if post_data.get("post_type") == "reel" and post_data.get("reel_id"):
+            with connect() as c:
+                approval = c.execute("SELECT status,linked_post_id,provider FROM reel_suggestions WHERE id=? AND owner_user_id=?",
+                                     (post_data["reel_id"], current_owner)).fetchone()
+            if not approval or approval["provider"] != "verified_free_ai_video" or approval["status"] != "publishing" or int(approval["linked_post_id"] or 0) != int(post_id):
+                raise RuntimeError("Reel approval is no longer active; publishing was stopped.")
+            image_url = signed_reel_url(current_owner, int(post_data["reel_id"]))
+        elif stored_image_path.startswith("https://"):
             image_url = stored_image_path
         else:
             image_url = signed_media_url(
@@ -4812,7 +6453,7 @@ def publish_now_immediately(post_id: int, user=Depends(require_user)):
                 Path(stored_image_path).name,
             )
         result = publish_post(
-            dict(row),
+            post_data,
             access_token=account["access_token"],
             ig_user_id=account["ig_user_id"],
             image_url=image_url,
@@ -4832,6 +6473,11 @@ def publish_now_immediately(post_id: int, user=Depends(require_user)):
                 """,
                 (str(exc)[:1000], post_id, current_owner)
             )
+            if post_data.get("post_type") == "reel" and post_data.get("reel_id"):
+                c.execute(
+                    "UPDATE reel_suggestions SET status='failed',error=?,updated_at=? WHERE id=? AND owner_user_id=?",
+                    (str(exc)[:1000], now().isoformat(), post_data["reel_id"], current_owner),
+                )
 
         _log_publishing_event(
             "publish_error",
@@ -4865,6 +6511,11 @@ def publish_now_immediately(post_id: int, user=Depends(require_user)):
                     current_owner,
                 )
             )
+            if post_data.get("post_type") == "reel" and post_data.get("reel_id"):
+                c.execute(
+                    "UPDATE reel_suggestions SET status='published',instagram_id=?,updated_at=? WHERE id=? AND owner_user_id=?",
+                    (instagram_id, published_at, post_data["reel_id"], current_owner),
+                )
         if saved.rowcount != 1:
             raise RuntimeError("Published Instagram media ID was not saved to the post.")
     except Exception as exc:
