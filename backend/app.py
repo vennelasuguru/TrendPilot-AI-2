@@ -114,7 +114,7 @@ MEDIA_MIGRATION_TOKEN = os.getenv("MEDIA_MIGRATION_TOKEN", "")
 
 DAILY_IMAGE_LIMIT = 15
 REEL_IMAGE_COUNT = 4
-REEL_DAILY_TARGET = max(0, min(2, int(os.getenv("REEL_DAILY_TARGET", "2"))))
+REEL_DAILY_TARGET = max(0, min(3, int(os.getenv("REEL_DAILY_TARGET", "3"))))
 TREND_DISCOVERY_INTERVAL_MINUTES = max(1, int(os.getenv("TREND_DISCOVERY_INTERVAL_MINUTES", "10")))
 SUGGESTED_POST_TARGET = max(
     0, min(DAILY_IMAGE_LIMIT - 1,
@@ -223,6 +223,7 @@ def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 topic TEXT UNIQUE,
                 source TEXT,
+                summary TEXT,
                 url TEXT,
                 score INTEGER DEFAULT 50,
                 discovered_at TEXT
@@ -352,6 +353,7 @@ def init_db():
                 trend_id INTEGER,
                 topic TEXT NOT NULL,
                 source_url TEXT,
+                source_context TEXT NOT NULL DEFAULT '',
                 caption TEXT NOT NULL,
                 hashtags TEXT NOT NULL,
                 image_path TEXT NOT NULL,
@@ -447,6 +449,7 @@ def init_db():
                 c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
         ensure_column("trends", "category", "TEXT")
+        ensure_column("trends", "summary", "TEXT")
         ensure_column("trends", "hashtags", "TEXT")
         ensure_column("trends", "processed", "INTEGER DEFAULT 0")
         ensure_column("trend_history", "hashtags", "TEXT")
@@ -503,6 +506,7 @@ def init_db():
         ensure_column("posts", "post_type", "TEXT NOT NULL DEFAULT 'post'")
         ensure_column("posts", "reel_id", "INTEGER")
         ensure_column("reel_suggestions", "provider", "TEXT NOT NULL DEFAULT 'local_motion_graphics'")
+        ensure_column("reel_suggestions", "source_context", "TEXT NOT NULL DEFAULT ''")
         ensure_column("reel_suggestions", "scenes_json", "TEXT NOT NULL DEFAULT '[]'")
         ensure_column("reel_suggestions", "thumbnail_path", "TEXT")
         ensure_column("reel_suggestions", "generation_attempts", "INTEGER NOT NULL DEFAULT 0")
@@ -1073,12 +1077,13 @@ def discover_and_store():
             c.execute(
                 """
                 INSERT INTO trends(
-                    topic,source,url,score,discovered_at,category,hashtags
+                    topic,source,summary,url,score,discovered_at,category,hashtags
                 )
-                VALUES(?,?,?,?,?,?,?)
+                VALUES(?,?,?,?,?,?,?,?)
                 ON CONFLICT(topic) DO UPDATE SET
                     score=excluded.score,
                     source=excluded.source,
+                    summary=excluded.summary,
                     url=excluded.url,
                     discovered_at=excluded.discovered_at,
                     category=COALESCE(excluded.category,category),
@@ -1087,6 +1092,7 @@ def discover_and_store():
                 (
                     topic,
                     t.get("source", ""),
+                    t.get("summary", ""),
                     t.get("url", ""),
                     t.get("popularity", t.get("score")),
                     now().isoformat(),
@@ -2864,6 +2870,7 @@ async def upload_migration_media(filename: str, request: Request):
 REEL_AUTO_GENERATION = os.getenv("REEL_AUTO_GENERATION", "true").lower() in ("1", "true", "yes", "on")
 REEL_OUTPUTS = OUTPUTS / "reels"
 _reel_job_lock = threading.Lock()
+_reel_quota_lock = threading.Lock()
 _reel_render_lock = threading.BoundedSemaphore(1)
 _reel_jobs: set[tuple[str, str]] = set()
 
@@ -2897,8 +2904,14 @@ def _reel_view(row: dict, user_id: str) -> dict:
     except (ValueError, TypeError):
         result["scenes"] = []
     result.pop("scenes_json", None)
-    result["duration"] = 8 if has_final else None
-    result["duration_label"] = "8 s" if has_final else "Target: 8 s"
+    duration = None
+    if has_final:
+        try:
+            duration = reel_tools.probe_video_duration(result.get("final_video_path"))
+        except (OSError, RuntimeError, ValueError):
+            pass
+    result["duration"] = round(duration, 2) if duration is not None else None
+    result["duration_label"] = f"{duration:.1f} s" if duration is not None else "Duration follows narration"
     result["resolution"] = "1080 × 1920 · 9:16" if has_final else "Not verified"
     result["provider"] = result.get("provider") or "Local motion graphics"
     result["video_url"] = (
@@ -3023,6 +3036,16 @@ def _reel_record(reel_id: int, user_id: str):
     return dict(row)
 
 
+def _reels_created_today(user_id: str) -> int:
+    today = now().date().isoformat()
+    with connect() as c:
+        row = c.execute(
+            "SELECT COUNT(*) AS n FROM reel_suggestions WHERE owner_user_id=? AND substr(created_at,1,10)=?",
+            (user_id, today),
+        ).fetchone()
+    return int(row["n"] or 0)
+
+
 def _reel_topic_exists(user_id: str, topic: str) -> bool:
     key = topic_key(topic)
     with connect() as c:
@@ -3108,11 +3131,15 @@ def _generate_reel_artifacts(user_id: str, reel_id: int, topic: str, source_cont
             with connect() as c:
                 c.execute("UPDATE reel_suggestions SET scenes_json=?,updated_at=? WHERE id=? AND owner_user_id=?",
                           (json.dumps(scenes), now().isoformat(), reel_id, user_id))
-            source_path = reel_tools.create_motion_video(topic, scenes, folder / "source.mp4")
+            voice = reel_tools.generate_voiceover(assets["narration"], folder / "voiceover.wav")
+            narration_duration = reel_tools.wav_duration(voice)
+            source_path = reel_tools.create_motion_video(
+                topic, scenes, folder / "source.mp4", duration=narration_duration,
+            )
             with connect() as c:
                 c.execute("UPDATE reel_suggestions SET video_path=?,updated_at=? WHERE id=? AND owner_user_id=? AND status='processing'",
                           (str(source_path), now().isoformat(), reel_id, user_id))
-            _process_reel_files(user_id, reel_id)
+            _process_reel_files(user_id, reel_id, voice_path=voice)
     finally:
         with connect() as c:
             reservation = c.execute(
@@ -3141,10 +3168,10 @@ def _create_reel_prompt(user_id: str, trend: dict):
     with connect() as c:
         inserted = c.execute(
             """INSERT INTO reel_suggestions(owner_user_id,topic_key,trend_id,topic,
-               source_url,status,created_at,updated_at)
-               VALUES(?,?,?,?,?,'trend_discovered',?,?)
+               source_url,source_context,status,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,'trend_discovered',?,?)
                ON CONFLICT(owner_user_id,topic_key) DO NOTHING""",
-            (user_id, key, trend.get("id"), topic, trend.get("url"),
+            (user_id, key, trend.get("id"), topic, trend.get("url"), trend.get("summary") or "",
              now().isoformat(), now().isoformat()),
         )
         if inserted.rowcount != 1:
@@ -3158,6 +3185,14 @@ def _create_reel_prompt(user_id: str, trend: dict):
 
 
 def _start_reel_worker(user_id: str, trend: dict, reel_id: int):
+    if not trend.get("summary"):
+        with connect() as c:
+            context_row = c.execute(
+                "SELECT source_context FROM reel_suggestions WHERE id=? AND owner_user_id=?",
+                (reel_id, user_id),
+            ).fetchone()
+        if context_row:
+            trend = {**trend, "summary": context_row["source_context"] or ""}
     job = (str(user_id), topic_key(trend.get("topic", "")))
     with _reel_job_lock:
         # Four sequential FLUX calls plus FFmpeg are safe on the supported 8 GB laptop.
@@ -3181,7 +3216,7 @@ def _start_reel_worker(user_id: str, trend: dict, reel_id: int):
     def worker():
         quota_exhausted = False
         try:
-            _generate_reel_artifacts(user_id, reel_id, trend["topic"], trend.get("source", ""))
+            _generate_reel_artifacts(user_id, reel_id, trend["topic"], trend.get("summary") or trend.get("source", ""))
             with connect() as c:
                 status = c.execute("SELECT status FROM reel_suggestions WHERE id=? AND owner_user_id=?",
                                    (reel_id, user_id)).fetchone()
@@ -3243,33 +3278,34 @@ def generate_daily_reel_suggestions():
                 "SELECT * FROM trends ORDER BY discovered_at DESC,id DESC LIMIT 300"
             ).fetchall()], limit=100)
         for user_id in users:
+            count = _reels_created_today(user_id)
+            if count >= REEL_DAILY_TARGET:
+                continue
             with connect() as c:
-                count = c.execute(
-                    "SELECT COUNT(*) AS n FROM reel_suggestions WHERE owner_user_id=? AND substr(created_at,1,10)=?",
-                    (user_id, now().date().isoformat()),
-                ).fetchone()["n"]
                 existing = [dict(row) for row in c.execute(
                     "SELECT topic_key,topic FROM reel_suggestions WHERE owner_user_id=?",
                     (user_id,),
                 ).fetchall()]
             for trend in trends:
-                if count >= REEL_DAILY_TARGET:
-                    break
-                if any(row["topic_key"] == topic_key(trend["topic"])
-                       or _topics_are_similar(trend["topic"], row["topic"])
-                       for row in existing):
-                    continue
-                selected = dict(trend)
-                reel_id = _create_reel_prompt(user_id, selected)
-                if reel_id and _start_reel_worker(user_id, selected, reel_id):
-                    existing.append({"topic_key": topic_key(trend["topic"]), "topic": trend["topic"]})
-                    count += 1
-                    # The worker continues the queue when it finishes. Keep each scan bounded.
-                    if len(_reel_jobs) >= 2:
+                with _reel_quota_lock:
+                    count = _reels_created_today(user_id)
+                    if count >= REEL_DAILY_TARGET:
                         break
-                elif reel_id:
-                    # Another process may be handling a durable job; leave it queued.
-                    break
+                    if any(row["topic_key"] == topic_key(trend["topic"])
+                           or _topics_are_similar(trend["topic"], row["topic"])
+                           for row in existing):
+                        continue
+                    selected = dict(trend)
+                    reel_id = _create_reel_prompt(user_id, selected)
+                    if reel_id and _start_reel_worker(user_id, selected, reel_id):
+                        existing.append({"topic_key": topic_key(trend["topic"]), "topic": trend["topic"]})
+                        count += 1
+                        # The worker continues the queue when it finishes. Keep each scan bounded.
+                        if len(_reel_jobs) >= 2:
+                            break
+                    elif reel_id:
+                        # Another process may be handling a durable job; leave it queued.
+                        break
     except Exception as exc:
         log("reel_daily_generation_error", str(exc))
 
@@ -3284,7 +3320,8 @@ def list_reel_suggestions(user=Depends(require_user)):
         ).fetchall()
     generation_available, generation_message = _reel_generation_status()
     return {"reels": [_reel_view(dict(row), current_owner) for row in rows],
-            "daily_target": REEL_DAILY_TARGET, "auto_generation": _reel_auto_enabled(),
+            "daily_target": REEL_DAILY_TARGET, "daily_count": _reels_created_today(current_owner),
+            "auto_generation": _reel_auto_enabled(),
             "video_provider": reel_tools.select_video_provider(),
             "video_generation_available": generation_available,
             "video_generation_message": generation_message,
@@ -3302,7 +3339,7 @@ def get_colab_reel_job(reel_id: int, user=Depends(require_user)):
         "topic": reel["topic"],
         "source_url": reel.get("source_url") or "",
         "created_at": reel["created_at"],
-        "requirements": {"duration_seconds": 8, "width": 1080, "height": 1920, "format": "mp4"},
+        "requirements": {"duration_seconds": "match complete narration", "width": 1080, "height": 1920, "format": "mp4"},
     }
 
 
@@ -3385,6 +3422,8 @@ def update_reel_settings(payload: dict, user=Depends(require_user)):
 @app.post("/api/reel-suggestions/generate")
 def start_reel_suggestion(payload: dict, user=Depends(require_user)):
     current_owner = owner_id(user)
+    if _reels_created_today(current_owner) >= REEL_DAILY_TARGET:
+        raise HTTPException(429, f"Daily Reel limit reached ({REEL_DAILY_TARGET}). Try again after the daily reset.")
     available, message = _reel_generation_status()
     if not available:
         raise HTTPException(503, message)
@@ -3408,14 +3447,17 @@ def start_reel_suggestion(payload: dict, user=Depends(require_user)):
             raise HTTPException(409, "No new trending topics are available. Refresh trends and try again.")
     if _reel_topic_exists(current_owner, selected["topic"]):
         raise HTTPException(409, "A Reel suggestion already exists for this or a very similar topic.")
-    reel_id = _create_reel_prompt(current_owner, selected)
-    if not reel_id:
-        raise HTTPException(409, "A Reel already exists for this topic.")
-    if not _start_reel_worker(current_owner, selected, reel_id):
-        with connect() as c:
-            c.execute("UPDATE reel_suggestions SET status='failed',error=?,updated_at=? WHERE id=? AND owner_user_id=?",
-                      ("Two Reel jobs are already in progress. Retry when one finishes.", now().isoformat(), reel_id, current_owner))
-        raise HTTPException(429, "Two Reel jobs are already in progress. Wait for one to finish.")
+    with _reel_quota_lock:
+        if _reels_created_today(current_owner) >= REEL_DAILY_TARGET:
+            raise HTTPException(429, f"Daily Reel limit reached ({REEL_DAILY_TARGET}). Try again after the daily reset.")
+        reel_id = _create_reel_prompt(current_owner, selected)
+        if not reel_id:
+            raise HTTPException(409, "A Reel already exists for this topic.")
+        if not _start_reel_worker(current_owner, selected, reel_id):
+            with connect() as c:
+                c.execute("UPDATE reel_suggestions SET status='failed',error=?,updated_at=? WHERE id=? AND owner_user_id=?",
+                          ("Two Reel jobs are already in progress. Retry when one finishes.", now().isoformat(), reel_id, current_owner))
+            raise HTTPException(429, "Two Reel jobs are already in progress. Wait for one to finish.")
     return {"ok": True, "id": reel_id, "status": "trend_discovered", "topic": selected["topic"],
             "message": "Generating this topic's Reel with FLUX images, offline voiceover, subtitles, and FFmpeg."}
 
@@ -3541,15 +3583,16 @@ def delete_reel_suggestion(reel_id: int, user=Depends(require_user)):
     return {"ok": True}
 
 
-def _process_reel_files(user_id: str, reel_id: int):
+def _process_reel_files(user_id: str, reel_id: int, voice_path: str | Path | None = None):
     reel = _reel_record(reel_id, user_id)
     source_path = Path(reel["video_path"] or "")
     folder = _reel_folder(user_id, reel_id)
     try:
         reel_tools.validate_video(source_path)
-        voice = reel_tools.generate_voiceover(reel["narration"], folder / "voiceover.wav")
+        voice = Path(voice_path) if voice_path else reel_tools.generate_voiceover(reel["narration"], folder / "voiceover.wav")
+        narration_duration = reel_tools.wav_duration(voice)
         subtitles = reel_tools.write_subtitles(reel["narration"], folder / "subtitles.srt",
-                                               duration=min(reel_tools.REEL_SECONDS, reel_tools.wav_duration(voice)))
+                                               duration=narration_duration)
         final = reel_tools.process_video(source_path, voice, subtitles, folder / "final.mp4")
         reel_tools.validate_video(final, require_audio=True)
         thumbnail = reel_tools.create_thumbnail(final, folder / "thumbnail.jpg")
@@ -3596,7 +3639,7 @@ def regenerate_reel_voiceover(reel_id: int, user=Depends(require_user)):
             folder = _reel_folder(current_owner, reel_id)
             voice = reel_tools.generate_voiceover(reel["narration"], folder / "voiceover.wav")
             subtitles = reel_tools.write_subtitles(reel["narration"], folder / "subtitles.srt",
-                                                   duration=min(reel_tools.REEL_SECONDS, reel_tools.wav_duration(voice)))
+                                                   duration=reel_tools.wav_duration(voice))
             final = reel_tools.process_video(reel["video_path"], voice, subtitles, folder / "final.mp4")
             with connect() as c:
                 c.execute("UPDATE reel_suggestions SET voiceover_path=?,subtitles_path=?,final_video_path=?,status='ready_for_review',error=NULL,updated_at=? WHERE id=? AND owner_user_id=?",
@@ -3950,7 +3993,11 @@ def calendar_posts(start: str, end: str, user=Depends(require_user)):
             if is_reel:
                 post["image_url"] = None
                 post["video_url"] = f"/api/reel-suggestions/{int(row['reel_id'])}/video?kind=final"
-                post["duration"] = 8
+                try:
+                    reel = _reel_record(int(row["reel_id"]), current_owner)
+                    post["duration"] = reel_tools.probe_video_duration(reel["final_video_path"])
+                except (KeyError, OSError, RuntimeError, ValueError):
+                    post["duration"] = None
             posts.append(post)
 
     return {"start": start, "end": end, "timezone": str(TZ), "posts": posts}

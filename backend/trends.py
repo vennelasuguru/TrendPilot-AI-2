@@ -225,6 +225,7 @@ def discover_trends():
                 popularity = _popularity_value(entry) if source == "Google Trends India" else None
                 items.append({
                     "topic": title,
+                    "summary": clean(entry.get("summary") or entry.get("description") or "")[:4000],
                     "display_title": display_title(title),
                     "source": source,
                     "url": entry.get("link", ""),

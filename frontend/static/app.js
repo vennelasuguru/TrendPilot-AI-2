@@ -1,6 +1,6 @@
 const state = {
   dashboard: null, insights: null, insightsDays: 30, route: "dashboard",
-  reelSuggestions: [], reelsLoading: false, reelsBusy: new Set(), reelProvider: null,
+  reelSuggestions: [], reelsLoading: false, reelsBusy: new Set(), reelProvider: null, reelStatusFilter: "waiting",
   suggestedPosts: [], suggestionsGeneration: null, suggestionsLoading: false,
   suggestionsError: "", suggestionsFilter: "active", suggestionsBusy: new Set(),
   suggestionsRequest: false, suggestionsRetrying: false,
@@ -516,7 +516,7 @@ function renderPostChart(performance, loading = false, premium = false) {
     const arc = `<circle class="donut-segment ${item.key}" cx="60" cy="60" r="42" stroke-dasharray="${length} ${circumference - length}" stroke-dashoffset="${-offset}"><title>${item.label}: ${number(item.value)}</title></circle>`;
     offset += length;
     return arc;
-  }).join("");
+  });
   const maximum = Math.max(...totals.map(item => item.value), 1);
   const bars = totals.map((item, index) => {
     const y = 29 + index * 43;
@@ -724,20 +724,19 @@ function setCalendarView(view) {
 function calendarPostCard(post) {
   const caption = postCaption(post);
   const busy = state.calendarBusy.has(post.id);
-  const scheduledTime = scheduledTimeLabel(post.scheduled_at);
+  const scheduledTime = `${scheduledDateLabel(post.scheduled_at)} | ${scheduledTimeLabel(post.scheduled_at)}`;
   const isReel = post.post_type === "reel";
   return `<article class="calendar-post-card">
     <div class="calendar-post-image">${isReel && post.video_url
-      ? `<video muted playsinline preload="metadata" src="${esc(post.video_url)}"></video>`
+      ? `<video class="w-full h-full object-cover object-center" muted playsinline preload="metadata" src="${esc(post.video_url)}"></video>`
       : post.image_url
-      ? `<img src="${esc(post.image_url)}" alt="Scheduled post image" onerror="this.style.display='none';this.nextElementSibling.style.display='grid'"><div class="calendar-image-fallback" style="display:none">Image unavailable</div>`
+      ? `<img class="w-full h-full object-cover object-center" src="${esc(post.image_url)}" alt="Scheduled post image" onerror="this.style.display='none';this.nextElementSibling.style.display='grid'"><div class="calendar-image-fallback" style="display:none">Image unavailable</div>`
       : `<div class="calendar-image-fallback">Image unavailable</div>`}</div>
     <div class="calendar-post-content">
       <div class="calendar-post-meta"><strong>${esc(scheduledTime || "Time unavailable")}</strong><span class="calendar-post-status ${esc(post.status)}">${esc(post.status === "failed" ? "Failed" : String(post.status || "scheduled").replaceAll("_"," "))}</span><span class="calendar-platforms" title="Instagram"><span aria-label="Instagram">◎</span></span></div>
-      <strong>${esc(post.topic || "Untitled Post")}</strong>
+      <strong class="calendar-post-title">${esc(post.topic || "Untitled Post")}</strong>
       <p class="calendar-post-caption">${esc(caption || "Caption unavailable")}</p>
       ${post.status === "failed" && post.error ? `<small class="post-management-error">${esc(post.error)}</small>` : ""}
-    </div>
     ${isReel ? `<div class="calendar-post-actions">
       ${["approved","scheduled"].includes(post.status) && !post.instagram_id ? `<button class="publish-action" ${busy?"disabled":""} onclick="publishCalendarPost(${post.id})">${busy?"Publishing…":"Post Now"}</button>` : ""}
       <button class="reject-action" ${busy?"disabled":""} onclick="rejectCalendarReel(${post.id},${post.reel_id})">Reject</button>
@@ -745,6 +744,7 @@ function calendarPostCard(post) {
       ${["approved","scheduled","failed"].includes(post.status) && !post.instagram_id ? `<button class="publish-action" ${busy?"disabled":""} onclick="publishCalendarPost(${post.id})">${busy?"Publishing…":"Post Now"}</button>` : ""}
       <button class="reject-action" ${busy?"disabled":""} onclick="rejectCalendarPost(${post.id})">Reject</button>
     </div>`}
+    </div>
   </article>`;
 }
 
@@ -862,7 +862,7 @@ function renderPosts() {
     else if (p.status==="scheduled" || p.status==="approved") actions=`<button class="approve-action" ${busy?"disabled":""} onclick="publishLocalPost(${p.id})">Post Now</button><button class="reject-action" ${busy?"disabled":""} onclick="rejectPost(${p.id})">Reject</button>`;
     else if (p.status==="published" && p.instagram_id) actions=`<button class="delete-instagram-action" ${busy?"disabled":""} onclick="deleteInstagramPost(${p.id})">Delete</button>`;
     const image = p.image_url
-      ? `<img src="${esc(p.image_url)}" alt="${esc(p.topic||"Instagram post")}" loading="lazy" decoding="async" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><div class="image-fallback" hidden>Image unavailable</div>`
+      ? `<img class="w-full h-full object-cover object-center" src="${esc(p.image_url)}" alt="${esc(p.topic||"Instagram post")}" loading="lazy" decoding="async" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><div class="image-fallback" hidden>Image unavailable</div>`
       : `<div class="image-fallback">Image unavailable</div>`;
     const scheduledDate = p.scheduled_at
       ? `<small>Scheduled: ${scheduledDateLabel(p.scheduled_at)} ${scheduledTimeLabel(p.scheduled_at)}</small>`
@@ -977,19 +977,15 @@ function renderSuggestedPosts() {
   });
   const generation = state.suggestionsGeneration;
   const generationMessage = generation?.status === "running"
-    ? `<div class="suggestion-generation" role="status"><span class="suggestion-spinner" aria-hidden="true"></span><span>Generating suggestions from recent Instagram performance and trending topics. This may take a few minutes.</span></div>`
-    : generation?.error
-      ? `<div class="suggestion-generation suggestion-generation-error" role="alert">${esc(generation.error)}. Automatic recovery will retry eligible work.</div>`
-      : "";
+    ? `<div class="suggestion-generation" role="status"><span class="suggestion-spinner" aria-hidden="true"></span><span>Preparing your suggestions…</span></div>`
+    : "";
   const errorMessage = state.suggestionsError
-    ? `<div class="suggestion-generation suggestion-generation-error" role="alert">${esc(state.suggestionsError)} <button onclick="loadSuggestedPosts()">Retry</button></div>`
+    ? `<div class="suggestion-generation suggestion-generation-error" role="alert">Suggestions could not be loaded. <button onclick="loadSuggestedPosts()">Try again</button></div>`
     : "";
   const cards = filtered.map(post => {
     const id = Number(post.id);
     const busy = state.suggestionsBusy.has(id);
     const postStatus = String(post.post_status || "");
-    const currentStatus = postStatus || post.suggestion_status || "suggested";
-    const statusClass = String(currentStatus).toLowerCase().replace(/[^a-z0-9_-]/g, "-");
     let actions = "";
     if (post.suggestion_status !== "rejected" &&
         !["published", "publishing", "rejected"].includes(postStatus)) {
@@ -998,28 +994,17 @@ function renderSuggestedPosts() {
       }
       actions += `<button class="reject-action" ${busy ? "disabled" : ""} onclick="runSuggestionAction(${id},'reject')">Reject</button>`;
     }
-    const hashtags = (post.hashtags || []).map(tag => `#${esc(tag)}`).join(" ");
-    const scheduled = post.scheduled_at
-      ? `<small>Scheduled: ${scheduledDateLabel(post.scheduled_at)} ${scheduledTimeLabel(post.scheduled_at)}</small>`
-      : "";
-    const photoCredit = post.photographer_name && post.photographer_url && post.image_source_url
-      ? `<small class="suggested-photo-credit">Photo by <a href="${esc(post.photographer_url)}" target="_blank" rel="noopener noreferrer">${esc(post.photographer_name)}</a> on <a href="${esc(post.image_source_url)}" target="_blank" rel="noopener noreferrer">Unsplash</a></small>`
-      : "";
-    return `<article class="suggested-post-card" data-suggestion-id="${id}">
-      <img src="${esc(post.image_url || "")}" alt="${esc(post.topic || "Suggested Instagram post")}" loading="lazy" decoding="async" onerror="handleSuggestedImageError(this)">
-      <div class="suggested-post-body">
-        <div class="suggested-post-status-row"><span class="post-status ${esc(statusClass)}">${esc(currentStatus.replaceAll("_"," ").replace(/\b\w/g, letter => letter.toUpperCase()))}</span>${scheduled}</div>
-        <h2>${esc(post.topic || "Suggested post")}</h2>
+    const caption = String(post.caption || "Caption unavailable");
+    const shortCaption = caption.length > 150 ? `${caption.slice(0,147).trimEnd()}…` : caption;
+    return `<article class="post-management-card suggested-post-card" data-suggestion-id="${id}">
+      ${post.image_url ? `<img class="w-full h-full object-cover object-center" src="${esc(post.image_url)}" alt="${esc(post.topic || "Suggested post")}" loading="lazy" decoding="async" onerror="handleSuggestedImageError(this)">` : `<div class="image-fallback">Image unavailable</div>`}
+      <div class="post-management-body suggested-post-body">
+        <b>${esc(post.topic || "Suggested post")}</b>
         <span class="suggested-category">${esc(post.content_category || "Content idea")}</span>
-        <small class="suggested-visual-style"><b>Visual concept:</b> ${esc(post.visual_style || "Unsplash editorial photography")}</small>
-        ${photoCredit}
-        <p class="suggested-caption">${esc(post.caption || "")}</p>
-        <p class="suggested-hashtags">${hashtags || "No hashtags available"}</p>
-        <p class="suggested-reason"><b>Why this is recommended</b>${esc(post.recommendation_reason || "")}</p>
-        <p class="suggested-potential"><b>AI reach potential:</b> ${esc(post.ai_reach_potential || "Unscored")} <small>Prediction only; not actual reach.</small></p>
-        <small class="suggested-evidence">${esc(post.performance_basis || "")}</small>
-        ${post.post_error ? `<small class="post-management-error">${esc(post.post_error)}</small>` : ""}
-        <div class="post-actions">${actions}</div>
+        <p class="suggested-caption">${esc(shortCaption)}</p>
+        <p class="suggested-potential"><b>AI reach potential:</b> ${esc(post.ai_reach_potential || "Unscored")}</p>
+        <p class="suggested-reason">${esc(post.recommendation_reason || "")}</p>
+        <div class="post-actions"><button type="button" class="secondary" onclick="previewSuggestedPost(${id})">Preview</button>${actions}</div>
       </div>
     </article>`;
   }).join("");
@@ -1029,16 +1014,25 @@ function renderSuggestedPosts() {
       ? ""
       : generation?.status === "running"
         ? `<div class="suggestion-empty">Your suggestions will appear here as soon as generation finishes.</div>`
-        : `<div class="suggestion-empty"><b>No suggestions to show.</b><span>New suggestions are generated automatically from available Instagram insights and current trends.</span></div>`;
-  $("app-content").innerHTML = `${pageHeader("Suggested Posts","AI-generated ideas informed by Instagram performance and current trends")}
+        : `<div class="suggestion-empty"><b>No suggestions to show.</b><span>New suggestions will appear here when available.</span></div>`;
+  $("app-content").innerHTML = `${pageHeader("Suggested Posts","Review and schedule suggested content")}
     ${generationMessage}${errorMessage}
-    <section class="suggestion-toolbar">
-      <div class="suggestion-filters">
+    <section class="posts-page-toolbar suggested-post-toolbar">
+      <div>
         ${["active","rejected","all"].map(filter => `<button class="${state.suggestionsFilter===filter?"active":""}" onclick="setSuggestionsFilter('${filter}')">${filter[0].toUpperCase()+filter.slice(1)}</button>`).join("")}
       </div>
-      <small>Predicted reach is an AI estimate, never a reported Instagram metric.</small>
     </section>
-    <section class="suggested-posts-grid">${cards || empty}</section>`;
+    <section class="posts-management-grid suggested-posts-grid">${cards || empty}</section>`;
+}
+
+function previewSuggestedPost(suggestionId) {
+  const post = (state.suggestedPosts || []).find(item => Number(item.id) === Number(suggestionId));
+  if (!post) return;
+  const hashtags = (post.hashtags || []).map(tag => `#${esc(tag)}`).join(" ");
+  const modal = document.createElement("div");
+  modal.className = "detail-modal suggested-preview-modal";
+  modal.innerHTML = `<div class="detail-backdrop" onclick="this.parentElement.remove()"></div><article class="detail-dialog"><button class="detail-close" aria-label="Close preview" onclick="this.closest('.detail-modal').remove()">×</button><div class="detail-dialog-grid">${post.image_url ? `<img src="${esc(post.image_url)}" alt="${esc(post.topic || "Suggested post")}">` : `<div class="image-fallback">Image unavailable</div>`}<div><h2>${esc(post.topic || "Suggested post")}</h2><span class="suggested-category">${esc(post.content_category || "Content idea")}</span><p>${esc(post.caption || "Caption unavailable")}</p>${hashtags ? `<p class="suggested-preview-hashtags">${hashtags}</p>` : ""}</div></div></article>`;
+  document.body.appendChild(modal);
 }
 
 async function loadReelSuggestions() {
@@ -1062,14 +1056,13 @@ function renderReelSuggestions() {
   const provider = state.reelProvider || {};
   const labels = {
     trend_discovered:"Queued", prompt_ready:"Queued", awaiting_video:"Processing",
-    processing:"Processing", ready_for_review:"READY · Awaiting your approval", approved:"Approved",
+    processing:"Processing", ready_for_review:"Awaiting approval", approved:"Approved",
     rejected:"Rejected", scheduled:"Scheduled", publishing:"Publishing", published:"Published", failed:"Failed"
   };
   const cards = (state.reelSuggestions || []).map(reel => {
     const id = Number(reel.id), busy = state.reelsBusy.has(id);
-    const tags = (reel.hashtags || []).map(tag => `#${esc(tag)}`).join(" ");
     const video = reel.video_url
-      ? `<video class="reel-preview" controls playsinline preload="metadata" poster="${esc(reel.thumbnail_url || "")}" src="${esc(reel.video_url)}"></video>`
+      ? `<video id="reel-video-${id}" class="reel-preview w-full h-full object-cover object-center" controls playsinline preload="metadata" poster="${esc(reel.thumbnail_url || "")}" src="${esc(reel.video_url)}"></video>`
       : `<div class="reel-video-placeholder">${reel.status === "failed" ? "Generation failed. Automatic recovery will retry when available." : "Reel is being generated automatically."}</div>`;
     let actions = "";
     if (reel.status === "processing" || reel.status === "trend_discovered") actions += `<span class="reel-processing">Working… this page will refresh automatically.</span>`;
@@ -1081,25 +1074,59 @@ function renderReelSuggestions() {
       actions += `<button class="publish-action" ${busy?"disabled":""} onclick="publishReelNow(${id})">${busy?"Publishing…":"POST NOW"}</button>`;
       actions += `<button class="reject-action" ${busy?"disabled":""} onclick="reelAction(${id},'reject')">REJECT</button>`;
     }
-    if (reel.video_url) actions += `<a class="secondary" href="${esc(reel.video_url)}" download="trendpilot-reel-${id}.mp4">DOWNLOAD MP4</a>`;
+    actions += `<button type="button" class="reel-utility-action" ${reel.video_url ? `onclick="previewReel(${id})"` : "disabled"}>▶ Preview</button>`;
+    actions += `<button type="button" class="reel-utility-action" ${reel.status === "ready_for_review" ? `onclick="toggleReelEdit(${id})"` : "disabled"}>Edit</button>`;
+    if (reel.video_url) actions += `<a class="secondary" href="${esc(reel.video_url)}" download="trendpilot-reel-${id}.mp4">↓ Download MP4</a>`;
     const status = labels[reel.status] || reel.status;
-    return `<article class="reel-card panel">
+    const card = `<article class="reel-card panel" data-reel-id="${id}">
       <div class="reel-card-media">${video}</div>
       <div class="reel-card-content">
-        <div class="reel-card-status"><span class="reel-status ${esc(reel.status)}">${esc(status)}</span><small>${esc(dateLabel(reel.created_at))} · ${esc(reel.resolution)} · ${esc(reel.duration_label||`${reel.duration}s`)}</small></div>
-        <h2>${esc(reel.topic)}</h2>
-        <label class="reel-edit-label">Caption<textarea id="reel-caption-${id}" ${reel.status==="ready_for_review"?"":"disabled"} onchange="saveReelText(${id})">${esc(reel.caption)}</textarea></label>
-        <label class="reel-edit-label">Hashtags<input id="reel-tags-${id}" value="${esc((reel.hashtags||[]).map(tag=>`#${tag}`).join(" "))}" ${reel.status==="ready_for_review"?"":"disabled"} onchange="saveReelText(${id})"></label>
-        ${reel.scheduled_at?`<small>Scheduled: ${esc(scheduledDateLabel(reel.scheduled_at))} ${esc(scheduledTimeLabel(reel.scheduled_at))}</small>`:""}
+        <h2 title="${esc(reel.topic)}">${esc(reel.topic)}</h2>
+        <p class="reel-card-caption">${esc((reel.caption || "Caption unavailable").split(/(?<=[.!?])\s+/)[0].slice(0,140))}${(reel.caption || "").length > 140 ? "…" : ""}</p>
+        ${(reel.caption || reel.hashtags?.length) ? `<details class="reel-full-caption"><summary>Full caption &amp; hashtags</summary><p>${esc(reel.caption || "Caption unavailable")}</p>${reel.hashtags?.length ? `<small>${reel.hashtags.map(tag=>`#${esc(tag)}`).join(" ")}</small>` : ""}</details>` : ""}
+        <div class="reel-card-status"><span class="reel-status ${esc(reel.status)}">${esc(status)}</span></div>
+        ${reel.scheduled_at?`<small class="reel-scheduled-at">Scheduled: ${esc(scheduledDateLabel(reel.scheduled_at))} ${esc(scheduledTimeLabel(reel.scheduled_at))}</small>`:""}
+        <div class="reel-edit-fields" id="reel-edit-fields-${id}">
+          <label class="reel-edit-label">Caption<textarea id="reel-caption-${id}" disabled onchange="saveReelText(${id})">${esc(reel.caption)}</textarea></label>
+          <label class="reel-edit-label">Hashtags<input id="reel-tags-${id}" value="${esc((reel.hashtags||[]).map(tag=>`#${tag}`).join(" "))}" disabled onchange="saveReelText(${id})"></label>
+          <button type="button" class="reel-save-action" onclick="saveReelText(${id})">Save changes</button>
+        </div>
         ${reel.error?`<div class="reel-error">${esc(reel.error)}</div>`:""}
         <div class="reel-actions">${actions}</div>
       </div>
     </article>`;
-  }).join("");
+    return {reel, card};
+  });
+  const sections = [
+    {key:"waiting", title:"Waiting for Approval", items:[]},
+    {key:"published", title:"Published", items:[]},
+    {key:"rejected", title:"Rejected", items:[]}
+  ];
+  cards.forEach(item => {
+    const {reel} = item;
+    const section = reel.status === "rejected" ? sections[2] : reel.status === "published" ? sections[1] : sections[0];
+    section.items.push(item);
+  });
+  const selectedSection = sections.find(section => section.key === state.reelStatusFilter) || sections[0];
+  const filterButtons = sections.map(section => `<button type="button" class="reel-filter-button ${section.key === selectedSection.key ? "active" : ""}" aria-pressed="${section.key === selectedSection.key}" onclick="setReelStatusFilter('${section.key}')">${section.title}</button>`).join("");
+  const filteredCards = selectedSection.items.map(item => item.card).join("");
+  const reelLimit = Math.max(0, Number(provider.daily_target ?? 3));
+  const reelCount = Math.max(0, Number(provider.daily_count ?? 0));
+  const dailyReelMessage = reelLimit
+    ? `${reelCount} of ${reelLimit} Reels generated today.`
+    : "Daily Reel generation is disabled.";
   const empty = state.reelsLoading ? "Loading Reel suggestions…" : (provider.video_generation_available
-    ? "Up to two topic-specific Reels are generated automatically each day."
+    ? (reelCount >= reelLimit && reelLimit > 0
+      ? `Daily limit reached (${reelLimit} Reels). It resets tomorrow. ${dailyReelMessage}`
+      : `Up to ${reelLimit} topic-specific Reels are generated automatically each day. ${dailyReelMessage}`)
     : (provider.video_generation_message || "Automatic Reel generation is not configured."));
-  $("app-content").innerHTML = `${pageHeader("Suggested Reels","Up to two automatically generated topic-specific Reels, ready for your review")}${!provider.video_generation_available?`<div class="reel-provider-note"><b>Automatic Reel generation unavailable:</b> ${esc(empty)}</div>`:""}<section class="reel-suggestions-grid">${cards||`<div class="reel-empty panel">${esc(empty)}</div>`}</section>`;
+  $("app-content").innerHTML = `${pageHeader("Suggested Reels",`${dailyReelMessage} Up to ${reelLimit} automatically generated topic-specific Reels, ready for your review.`)}${!provider.video_generation_available?`<div class="reel-provider-note"><b>Automatic Reel generation unavailable:</b> ${esc(empty)}</div>`:""}<div class="reel-status-filters" role="group" aria-label="Filter Reels by status">${filterButtons}</div><section class="reel-suggestions-grid">${filteredCards || `<div class="reel-empty panel">${cards.length ? `No Reels in ${selectedSection.title}.` : esc(empty)}</div>`}</section>`;
+}
+
+function setReelStatusFilter(filter) {
+  if (!["waiting","published","rejected"].includes(filter)) return;
+  state.reelStatusFilter = filter;
+  renderReelSuggestions();
 }
 
 async function reelAction(id, action) {
@@ -1112,6 +1139,20 @@ async function reelAction(id, action) {
     await loadReelSuggestions();
   } catch (error) { alert(error.message); }
   finally { state.reelsBusy.delete(id); if (state.route==="reels") renderReelSuggestions(); }
+}
+
+function previewReel(id) {
+  const video = document.getElementById(`reel-video-${id}`);
+  if (!video) return;
+  video.scrollIntoView({behavior: "smooth", block: "center"});
+  video.play().catch(() => {});
+}
+
+function toggleReelEdit(id) {
+  const fields = document.getElementById(`reel-edit-fields-${id}`);
+  if (!fields) return;
+  const editing = fields.classList.toggle("is-editing");
+  fields.querySelectorAll("textarea,input").forEach(input => { input.disabled = !editing; });
 }
 
 async function saveReelText(id) {

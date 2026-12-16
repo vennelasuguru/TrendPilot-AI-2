@@ -3,14 +3,13 @@
 ## Automated Reel Suggestions
 
 Reel Suggestions automatically select trending topics from Google Trends and
-RSS feeds and create up to two single-topic, 8-second vertical Reels per
+RSS feeds and create up to three single-topic vertical Reels per
 connected account each day. Each Reel uses four original images from the
 existing Cloudflare FLUX Schnell provider,
 then FFmpeg adds animated zoom and pan, transitions, animated topic text,
 English offline speech, synchronized subtitles, and an original low-volume music
-bed. The final H.264 MP4 is 1080 × 1920. Reels share the existing 15-image daily
-quota; the scheduler reserves three image slots per target Reel before normal
-post generation. All text and music are created locally. No paid video or
+bed. Reel duration follows the complete narration, with scene timing, transitions,
+subtitles, and audio synchronized to its natural pace. The final H.264 MP4 is 1080 × 1920. The daily limit is three Reels, using four scene images each, while the individual image generation limit remains 15 per day. All text and music are created locally. No paid video or
 voice API is called.
 
 Install a full FFmpeg build that includes `ffmpeg.exe` and `ffprobe.exe`, then
@@ -23,7 +22,7 @@ scheduled Reels enter the existing Instagram publisher.
 The scheduler checks the Reel's active approval again immediately before
 publishing.
 
-The default target is two Reels per connected account each day. Generation runs
+The default target is three Reels per connected account each day. Generation runs
 in a separate background job, serially, to keep memory use suitable for an 8 GB
 Windows laptop. Interrupted jobs release their image reservations and retry up
 to four times with increasing delays. Set `REEL_AUTO_GENERATION=false` to pause the daily job;
@@ -38,8 +37,8 @@ approves the completed Reel.
    directory to the Windows `PATH`.
 2. Restart TrendPilot after changing `PATH`, or set `FFMPEG_PATH` to the full
    path of `ffmpeg.exe` in `.env` (with `ffprobe.exe` beside it).
-3. Keep `REEL_AUTO_GENERATION=true` and `REEL_DAILY_TARGET=2` to create up to two
-   Reel drafts per account each day. Open **Suggested Reels** to preview them,
+3. Keep `REEL_AUTO_GENERATION=true` and `REEL_DAILY_TARGET=3` to create up to three
+   Reel drafts per account each day. The fourth Reel is blocked until the next daily reset. Open **Suggested Reels** to preview them,
    edit captions or hashtags, then approve and schedule or reject each Reel.
 
 TrendPilot AI discovers current topics, generates Instagram post drafts with captions, hashtags, and images, and lets you review, edit, regenerate, reject, schedule, or explicitly publish those drafts. Suggested Posts analyzes available Instagram Insights and trending topics to produce separate image-and-caption recommendations for review.

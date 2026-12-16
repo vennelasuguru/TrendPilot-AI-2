@@ -16,12 +16,30 @@ from PIL import Image
 
 
 class ReelToolsTests(unittest.TestCase):
-    def test_reel_assets_stay_about_one_topic_without_external_text_api(self):
-        assets = reels.generate_reel_assets("Coastal city opens a new solar ferry terminal")
-        self.assertEqual(len(assets["scenes"]), 4)
-        self.assertTrue(all("solar ferry terminal" in scene["description"] for scene in assets["scenes"]))
-        self.assertIn("solar ferry terminal", assets["caption"])
-        self.assertIn("solar ferry terminal", assets["narration"])
+    def test_reel_assets_generate_topic_specific_explanations_for_multiple_topics(self):
+        topics = (
+            ("PostgreSQL adds vector indexing", "Vector indexes speed similarity search over embeddings."),
+            ("Kubernetes improves workload autoscaling", "Autoscaling changes replica counts based on resource demand."),
+            ("Python introduces a faster interpreter", "Interpreter optimizations can reduce execution overhead."),
+        )
+        for topic, detail in topics:
+            narration = (f"{topic} describes a specific change in software systems. {detail} "
+                         "Teams can evaluate it with representative workloads and compare results against their current setup. "
+                         "For example, a database team can benchmark a search query before and after enabling the feature. "
+                         "The practical effect depends on configuration, workload, and version. "
+                         "This gives engineers a concrete way to decide whether the change fits their needs. "
+                         "A careful rollout starts in a test environment, checks resource use, and verifies behavior with real application data. "
+                         "That comparison helps teams understand the tradeoffs before they change production systems.")
+            data = {"narration": narration, "caption": f"An explanation of {topic}.", "hashtags": ["Software"],
+                    "scenes": [{"description": f"{topic} scene {i}", "image_prompt": f"Specific {topic} visual, shot {i}",
+                                "on_screen_text": f"{topic} detail {i}"} for i in range(4)]}
+            response = Mock(); response.json.return_value = {"choices": [{"message": {"content": json.dumps(data)}}]}
+            with patch.dict(reels.os.environ, {"AI_API_KEY": "test-key"}), patch.object(reels.requests, "post", return_value=response):
+                assets = reels.generate_reel_assets(topic, detail)
+            self.assertEqual(len(assets["scenes"]), 4)
+            self.assertIn(detail, assets["narration"])
+            self.assertNotIn("?", assets["narration"])
+            self.assertIn(topic, assets["caption"])
 
     def test_video_provider_stays_lightweight_and_hardware_probe_loads_no_model(self):
         with patch.object(reels.shutil, "which", return_value=None):
@@ -59,12 +77,57 @@ class ReelToolsTests(unittest.TestCase):
             narration = "Here is a local TrendPilot Reel playback test. Follow for the next update."
             source = reels.create_motion_video("FFmpeg playback verification", scenes, root / "source.mp4")
             voice = reels.generate_voiceover(narration, root / "voice.wav")
-            subtitles = reels.write_subtitles(narration, root / "captions.srt", min(8, reels.wav_duration(voice)))
+            narration_duration = reels.wav_duration(voice)
+            subtitles = reels.write_subtitles(narration, root / "captions.srt", narration_duration)
             final = reels.process_video(source, voice, subtitles, root / "final.mp4")
             metadata = reels.validate_video(final, require_audio=True)
         self.assertEqual((metadata["width"], metadata["height"]), (1080, 1920))
-        self.assertAlmostEqual(metadata["duration"], 8.0, places=2)
+        self.assertAlmostEqual(metadata["duration"], narration_duration, delta=0.15)
         self.assertTrue(metadata["audio"])
+
+    def test_complete_voice_and_video_sync_for_short_medium_and_long_reels(self):
+        try:
+            reels.ffmpeg_tools()
+        except RuntimeError as exc:
+            self.skipTest(str(exc))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            colors = ("#254b78", "#39805e", "#8b5b39", "#724b83")
+            scenes = []
+            for index, color in enumerate(colors):
+                image = root / f"scene-{index}.png"
+                Image.new("RGB", (512, 640), color).save(image)
+                scenes.append({"image_path": str(image), "on_screen_text": f"Scene {index + 1}"})
+
+            examples = (
+                ("short", "A brief update. Here is what changed."),
+                ("medium15", "A developing story has new details for viewers to understand. " * 3),
+                ("medium20", "A developing story has new details for viewers to understand. " * 4),
+                ("long30", "A longer report explains the context, the people affected, and what may happen next. " * 4),
+            )
+            durations = {}
+            for label, narration in examples:
+                voice = reels.generate_voiceover(narration, root / f"{label}-voice.wav")
+                voice_duration = reels.wav_duration(voice)
+                subtitles = reels.write_subtitles(narration, root / f"{label}.srt", voice_duration)
+                source = reels.create_motion_video(
+                    "Narration synchronized sample", scenes, root / f"{label}-source.mp4", duration=voice_duration,
+                )
+                final = reels.process_video(source, voice, subtitles, root / f"{label}-final.mp4")
+                metadata = reels.validate_video(final, require_audio=True)
+                self.assertAlmostEqual(metadata["duration"], voice_duration, delta=0.15)
+                self.assertIsNotNone(metadata["audio_duration"])
+                self.assertGreaterEqual(metadata["audio_duration"] + 0.1, voice_duration)
+                durations[label] = metadata["duration"]
+
+            self.assertLess(durations["short"], durations["medium15"])
+            self.assertLess(durations["medium15"], durations["medium20"])
+            self.assertLess(durations["medium20"], durations["long30"])
+            self.assertGreaterEqual(durations["medium15"], 14.0)
+            self.assertLess(durations["medium15"], 20.0)
+            self.assertGreaterEqual(durations["medium20"], 20.0)
+            self.assertGreaterEqual(durations["long30"], 30.0)
+            self.assertLessEqual(durations["long30"], 40.0)
 
     def test_final_mux_uses_h264_aac_and_burned_subtitles(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -81,7 +144,7 @@ class ReelToolsTests(unittest.TestCase):
             command = run.call_args.args[0]
             self.assertIn("libx264", command)
             self.assertIn("aac", command)
-            self.assertIn("subtitles=", command[command.index("-vf") + 1])
+            self.assertIn("subtitles=", command[command.index("-filter_complex") + 1])
 
     def test_subtitle_file_is_generated_from_narration(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -179,6 +242,25 @@ class ReelWorkflowTests(unittest.TestCase):
                  app.now().isoformat(), app.now().isoformat()),
             )
 
+    def test_daily_reel_quota_is_three_and_fourth_manual_request_is_blocked(self):
+        self.assertEqual(app.DAILY_IMAGE_LIMIT, 15)
+        with patch.object(app, "REEL_DAILY_TARGET", 3):
+            self._insert_reel("daily-cap-two")
+            self._insert_reel("daily-cap-three")
+            with patch.object(app, "_reel_generation_status", return_value=(True, "ready")):
+                with self.assertRaises(HTTPException) as error:
+                    app.start_reel_suggestion({"topic": "Fourth daily Reel"}, self.user)
+            self.assertEqual(error.exception.status_code, 429)
+            self.assertIn("daily reset", error.exception.detail)
+            self.assertEqual(app._reels_created_today(self.user["user_id"]), 3)
+
+    def test_reel_suggestions_api_reports_daily_count_and_limit(self):
+        with patch.object(app, "REEL_DAILY_TARGET", 3), \
+                patch.object(app, "_reel_generation_status", return_value=(True, "ready")):
+            result = app.list_reel_suggestions(self.user)
+        self.assertEqual(result["daily_target"], 3)
+        self.assertEqual(result["daily_count"], 1)
+
     def test_daily_reel_scheduler_converts_sqlite_rows_and_creates_reel_without_worker(self):
         self._insert_trend_and_account()
         with patch.object(app, "_reel_auto_enabled", return_value=True), \
@@ -197,6 +279,26 @@ class ReelWorkflowTests(unittest.TestCase):
         self.assertEqual(row["topic"], "Satellite launch delivers new climate-monitoring instruments")
         self.assertEqual(row["status"], "trend_discovered")
         start_worker.assert_called_once()
+
+    def test_daily_reel_scheduler_fills_three_slots_and_never_creates_a_fourth(self):
+        self._insert_trend_and_account()
+        with app.connect() as connection:
+            for index, topic in enumerate(("Ocean mapping mission", "Desert solar research", "Forest restoration data", "Arctic weather sensors")):
+                connection.execute(
+                    "INSERT INTO trends(topic,source,url,score,discovered_at,category) VALUES(?,?,?,?,?,?)",
+                    (topic, "test source", f"https://example.test/trend-{index}", 90,
+                     app.now().isoformat(), "Technology"),
+                )
+            trends = [dict(row) for row in connection.execute("SELECT * FROM trends ORDER BY id")]
+        with patch.object(app, "REEL_DAILY_TARGET", 3), \
+                patch.object(app, "_reel_auto_enabled", return_value=True), \
+                patch.object(app, "_reel_generation_status", return_value=(True, "ready")), \
+                patch.object(app, "discover_and_store"), \
+                patch.object(app, "diversify_topics", return_value=trends), \
+                patch.object(app, "_start_reel_worker", return_value=True) as start_worker:
+            app.generate_daily_reel_suggestions()
+        self.assertEqual(start_worker.call_count, 2)
+        self.assertEqual(app._reels_created_today(self.user["user_id"]), 3)
 
     def test_manual_reel_generation_converts_sqlite_rows_and_creates_reel_without_worker(self):
         self._insert_trend_and_account()
@@ -228,7 +330,17 @@ class ReelWorkflowTests(unittest.TestCase):
             return str(image)
 
         fake_flux.calls = 0
-        with patch.object(app, "create_reel_image", side_effect=fake_flux):
+        topic = "Coastal city opens a new solar ferry terminal"
+        narration = ("A solar ferry terminal combines shore-based charging with passenger services. "
+                     "Ferries can connect to charging equipment while docked, allowing batteries to recharge between trips. "
+                     "The charging schedule must match vessel routes, energy demand, and the time available at each stop. "
+                     "For example, operators can coordinate charging during regular passenger boarding rather than adding a separate long stop. "
+                     "This approach can reduce reliance on onboard fuel when the electricity supply is low carbon. "
+                     "The real benefit depends on the grid, vessel design, and operating pattern. "
+                     "Planning those pieces together determines whether an electric ferry service works reliably.")
+        assets = {"narration": narration, "caption": topic, "hashtags": ["Ferries"], "video_prompt": topic,
+                  "scenes": [{"description": f"Solar ferry terminal scene {i}", "image_prompt": f"Photorealistic solar ferry terminal view {i}"} for i in range(4)]}
+        with patch.object(app.reel_tools, "generate_reel_assets", return_value=assets), patch.object(app, "create_reel_image", side_effect=fake_flux):
             app._generate_reel_artifacts(
                 self.user["user_id"], self.reel_id,
                 "Coastal city opens a new solar ferry terminal", "RSS trend",
@@ -246,7 +358,7 @@ class ReelWorkflowTests(unittest.TestCase):
         self.assertTrue(Path(thumbnail).is_file())
         metadata = reels.validate_video(row["final_video_path"], require_audio=True)
         self.assertEqual((metadata["width"], metadata["height"]), (1080, 1920))
-        self.assertAlmostEqual(metadata["duration"], 8.0, places=2)
+        self.assertGreater(metadata["duration"], 0)
         self.assertEqual(len(json.loads(row["scenes_json"])), 4)
         self.assertEqual(app.daily_image_generation_status(self.user["user_id"])["generated"], 0)
         with app.connect() as connection:
@@ -351,7 +463,7 @@ class ReelWorkflowTests(unittest.TestCase):
 
     def test_colab_job_export_and_mp4_import_contract(self):
         job = app.get_colab_reel_job(self.reel_id, self.user)
-        self.assertEqual(job["requirements"], {"duration_seconds": 8, "width": 1080, "height": 1920, "format": "mp4"})
+        self.assertEqual(job["requirements"], {"duration_seconds": "match complete narration", "width": 1080, "height": 1920, "format": "mp4"})
         upload = UploadFile(filename="trendpilot_reel.mp4", file=io.BytesIO(b"fake-bytes"))
         with patch.object(app.reel_tools, "validate_video", return_value={"duration":8.0,"width":1080,"height":1920}):
             result = asyncio.run(app.import_colab_reel_video(

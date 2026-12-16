@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import html
 import math
 import json
 import os
@@ -15,13 +16,14 @@ import wave
 import platform
 import tempfile
 import time
+import requests
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 from imagegen import create_post_image
 
 
-REEL_SECONDS = 8
+DEFAULT_REEL_SECONDS = 8.0
 REEL_WIDTH = 1080
 REEL_HEIGHT = 1920
 FPS = 24
@@ -93,10 +95,38 @@ def select_video_provider(report=None) -> str:
 
 
 def generate_reel_assets(topic: str, source: str = "") -> dict:
-    """Create single-topic editorial copy locally without calling paid text APIs."""
+    """Generate a sourced, explanatory Reel script and matching scene plan."""
     topic = re.sub(r"\s+", " ", str(topic or "")).strip(" .\t\r\n")
     if not topic:
         raise ValueError("A trending topic is required to generate a Reel.")
+    api_key = (os.getenv("AI_API_KEY") or os.getenv("GOOGLE_API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip()
+    if not api_key:
+        raise RuntimeError("Configure AI_API_KEY (or GOOGLE_API_KEY/OPENAI_API_KEY) to generate factual Reel narration.")
+    base = os.getenv("AI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+    endpoint = base if base.endswith("/chat/completions") else base + "/chat/completions"
+    model = os.getenv("AI_MODEL", "gpt-4.1-mini").strip()
+    prompt = f"""Create an informative Instagram Reel about the actual story below.
+Topic/headline: {topic}
+Article summary or source context: {source or 'No article summary supplied. Explain only established background and do not invent announcement details.'}
+Return JSON only with keys narration, scenes, caption, hashtags. narration must be 110-170 spoken words, structured as a direct explanatory introduction, specific details and practical example, and meaningful conclusion. Explain what the topic is, how it works or what changed, who it affects, and a concrete real-world implication. Use only facts supported by the supplied context or well-established background. Distinguish unknown details; never invent figures, dates, product capabilities, or outcomes. Do not repeat the headline as the script. Never ask questions or use rhetorical hooks, including questions ending in '?'. Use direct explanatory statements only.
+scenes must be an array of exactly four objects with keys description, image_prompt, on_screen_text. Each scene should illustrate a different part of the complete narration in sequence, with specific relevant visual subjects; no generic laptop filler, text, logos, or unrelated imagery. on_screen_text is a concise factual subtitle-like phrase, not a question. caption must summarize this story accurately and hashtags must be an array of 4-8 relevant strings without #. Return valid JSON only."""
+    try:
+        response = requests.post(endpoint, headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                                 json={"model": model, "temperature": 0.35, "response_format": {"type": "json_object"},
+                                       "messages": [{"role": "system", "content": "You are a careful technology explainer. Follow the supplied evidence and never fabricate facts."},
+                                                    {"role": "user", "content": prompt}]}, timeout=90)
+        response.raise_for_status()
+        data = json.loads(response.json()["choices"][0]["message"]["content"])
+    except (requests.RequestException, ValueError, KeyError, TypeError, IndexError) as exc:
+        raise RuntimeError(f"AI could not generate a sourced Reel explanation: {exc}") from exc
+    narration = re.sub(r"\s+", " ", str(data.get("narration", ""))).strip()
+    if "?" in narration or len(re.findall(r"\b[\w'-]+\b", narration)) < 80:
+        raise RuntimeError("AI returned narration that is too short or contains a question; Reel generation was stopped.")
+    scenes = data.get("scenes")
+    if not isinstance(scenes, list) or len(scenes) != 4 or any(not isinstance(scene, dict) or not scene.get("image_prompt") or not scene.get("description") for scene in scenes):
+        raise RuntimeError("AI returned an incomplete four-scene plan; Reel generation was stopped.")
+    if re.search(r"\?", " ".join(str(scene.get("on_screen_text", "")) for scene in scenes)):
+        raise RuntimeError("AI returned a question in scene text; Reel generation was stopped.")
     words = re.findall(r"[\w]+", topic, flags=re.UNICODE)
     stopwords = {"the", "and", "for", "with", "from", "into", "after", "before", "about",
                  "new", "says", "said", "will", "has", "have", "its", "their", "this", "that"}
@@ -106,41 +136,17 @@ def generate_reel_assets(topic: str, source: str = "") -> dict:
     ))[:5]
     if not hashtags:
         hashtags = ["Trending"]
-    spoken_topic = " ".join(topic.split()[:12]).rstrip(".,;:")
-    topic_lower = topic.casefold()
-    if any(term in topic_lower for term in ("launch", "launches", "launched", "introduces", "unveils")):
-        next_detail = "The key detail is what it adds for users and how it compares with existing options."
-    elif any(term in topic_lower for term in ("ban", "bans", "rule", "rules", "policy", "regulation")):
-        next_detail = "The key questions are who the change covers and how it will be applied."
-    elif any(term in topic_lower for term in ("breach", "vulnerability", "security", "outage", "attack")):
-        next_detail = "The next details to follow are who may be affected and what response follows."
-    elif any(term in topic_lower for term in ("update", "release", "version", "feature")):
-        next_detail = "Look for the changes users will notice and what they make possible."
-    else:
-        next_detail = "Follow the confirmed details to see who is affected and what happens next."
-    narration = f"{spoken_topic}. {next_detail}"
-    framings = [
-        "documentary establishing view with a clear central subject",
-        "closer editorial detail of the same story subject",
-        "real-world context of the same story subject",
-        "distinct closing view of the same story subject",
-    ]
-    scenes = [{
-        "description": f"{framing}; topic: {topic}",
-        "image_prompt": (
-            f"{framing}. Show only the subject and context of this one story: {topic}. "
-            "Specific, photorealistic editorial news photography; no unrelated topics. "
-            "Visuals only: no text, words, letters, numbers, labels, signs, logos, or watermarks."
-        ),
-    } for index, framing in enumerate(framings)]
+    for scene in scenes:
+        scene["description"] = str(scene["description"]).strip()
+        scene["image_prompt"] = str(scene["image_prompt"]).strip()
     return {
         "title": topic[:100],
         "hook": topic[:70],
         "narration": narration,
         "scenes": scenes,
         "video_prompt": f"Four original FLUX editorial images and local animated composition about: {topic}",
-        "caption": f"{topic}. Here is what changed and what to watch next.",
-        "hashtags": hashtags,
+        "caption": str(data.get("caption") or topic).strip(),
+        "hashtags": [str(tag).lstrip("#").strip() for tag in data.get("hashtags", hashtags) if str(tag).strip()],
     }
 
 
@@ -161,6 +167,24 @@ def ffmpeg_tools() -> tuple[str, str]:
     return str(ffmpeg), ffprobe
 
 
+def probe_video_duration(path: str | Path) -> float:
+    """Read container duration without decoding the video."""
+    _, ffprobe = ffmpeg_tools()
+    result = subprocess.run(
+        [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    if result.returncode:
+        raise ValueError("FFprobe could not read the video duration.")
+    try:
+        duration = float(result.stdout.strip())
+    except ValueError as exc:
+        raise ValueError("Video duration is missing or invalid.") from exc
+    if duration <= 0:
+        raise ValueError("Video has no playable duration.")
+    return duration
+
+
 def offline_voiceover_available() -> bool:
     """Check that either local SAPI or FFmpeg's Flite filter can synthesize speech."""
     if os.name == "nt" and (shutil.which("powershell.exe") or shutil.which("powershell")):
@@ -175,7 +199,7 @@ def offline_voiceover_available() -> bool:
 
 
 def validate_video(path: str | Path, require_audio: bool = False) -> dict:
-    """Reject invalid generated MP4s that do not match the vertical 8-second target."""
+    """Validate a decodable vertical Reel of any positive duration."""
     video = Path(path)
     if video.suffix.casefold() != ".mp4" or not video.is_file() or video.stat().st_size < 128:
         raise ValueError("Generated MP4 is missing or invalid.")
@@ -185,7 +209,7 @@ def validate_video(path: str | Path, require_audio: bool = False) -> dict:
         raise ValueError("The generated file is not a valid MP4 container.")
     ffmpeg, ffprobe = ffmpeg_tools()
     result = subprocess.run(
-        [ffprobe, "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height",
+        [ffprobe, "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height,duration",
          "-of", "json", str(video)],
         capture_output=True, text=True, timeout=30, check=False,
     )
@@ -195,6 +219,8 @@ def validate_video(path: str | Path, require_audio: bool = False) -> dict:
         data = json.loads(result.stdout)
         stream = next(row for row in data.get("streams", []) if row.get("codec_type") == "video")
         has_audio = any(row.get("codec_type") == "audio" for row in data.get("streams", []))
+        audio_stream = next((row for row in data.get("streams", []) if row.get("codec_type") == "audio"), None)
+        audio_duration = float(audio_stream["duration"]) if audio_stream and audio_stream.get("duration") else None
         duration = float(data["format"]["duration"])
         width, height = int(stream["width"]), int(stream["height"])
     except (ValueError, TypeError, KeyError, StopIteration) as exc:
@@ -203,24 +229,30 @@ def validate_video(path: str | Path, require_audio: bool = False) -> dict:
         raise ValueError("Generated video is not 1080 × 1920 (9:16).")
     if require_audio and not has_audio:
         raise ValueError("The final Reel has no voiceover and background music audio stream.")
-    if not 7.99 <= duration <= 8.01:
-        raise ValueError("Generated video is not 8 seconds long.")
+    if require_audio and audio_duration is not None and audio_duration + 0.1 < duration:
+        raise ValueError("Reel audio ends before the video and may cut off narration.")
+    if duration <= 0:
+        raise ValueError("Generated video has no playable duration.")
     decoded = subprocess.run(
         [ffmpeg, "-v", "error", "-i", str(video), "-f", "null", "-"],
         capture_output=True, text=True, timeout=90, check=False,
     )
     if decoded.returncode:
         raise ValueError("FFmpeg could not decode the complete MP4 video.")
+    last_frame = max(1, int(duration * FPS) - 1)
+    middle_frame = max(1, last_frame // 2)
+    selected_frames = sorted({0, middle_frame, last_frame})
+    frame_selector = "+".join(f"eq(n\\,{frame})" for frame in selected_frames)
     moving = subprocess.run(
         [ffmpeg, "-v", "error", "-i", str(video),
-         "-vf", "select=eq(n\\,0)+eq(n\\,64)+eq(n\\,127)", "-fps_mode", "passthrough", "-f", "framemd5", "-"],
+         "-vf", f"select={frame_selector}", "-fps_mode", "passthrough", "-f", "framemd5", "-"],
         capture_output=True, text=True, timeout=90, check=False,
     )
     frame_hashes = [line.rsplit(",", 1)[-1].strip() for line in moving.stdout.splitlines()
                     if line.strip() and not line.lstrip().startswith("#")]
     if moving.returncode or len(frame_hashes) < 2 or len(set(frame_hashes)) < 2:
         raise ValueError("The MP4 does not contain verified moving video frames.")
-    return {"duration": duration, "width": width, "height": height, "audio": has_audio}
+    return {"duration": duration, "audio_duration": audio_duration, "width": width, "height": height, "audio": has_audio}
 
 
 def create_thumbnail(video_path: str | Path, output_path: str | Path) -> Path:
@@ -245,18 +277,27 @@ def generate_voiceover(text: str, output_path: str | Path) -> Path:
         raise ValueError("Voiceover narration cannot be empty.")
     output = Path(output_path).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
-    encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    ssml = (
+        '<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="en-US">'
+        '<prosody rate="-25%">'
+        +
+        '<break time="220ms"/>'.join(html.escape(sentence) for sentence in sentences)
+        +
+        '</prosody></speak>'
+    )
+    encoded = base64.b64encode(ssml.encode("utf-8")).decode("ascii")
     escaped_path = str(output).replace("'", "''")
     powershell = shutil.which("powershell.exe") or shutil.which("powershell") if os.name == "nt" else None
     if powershell:
         script = (
             "$v = New-Object -ComObject SAPI.SpVoice; "
             "$en = $v.GetVoices('Language=409').Item(0); if($en){$v.Voice=$en}; "
-            "$v.Rate = 1; $v.Volume = 100; "
+            "$v.Rate = 0; $v.Volume = 100; "
             "$f = New-Object -ComObject SAPI.SpFileStream; "
             f"$f.Open('{escaped_path}',3,$false); $v.AudioOutputStream=$f; "
-            f"$t = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')); "
-            "$null = $v.Speak($t); $f.Close(); $v.AudioOutputStream=$null; "
+            f"$ssml = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')); "
+            "$null = $v.Speak($ssml, 8); $f.Close(); $v.AudioOutputStream=$null; "
             "$f=$null; $v=$null"
         )
         try:
@@ -277,6 +318,7 @@ def generate_voiceover(text: str, output_path: str | Path) -> Path:
     filter_path = str(text_file.resolve()).replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
     result = subprocess.run(
         [ffmpeg, "-y", "-f", "lavfi", "-i", f"flite=textfile='{filter_path}':voice=kal",
+         "-af", "atempo=0.75",
          "-c:a", "pcm_s16le", str(output)],
         capture_output=True, text=True, timeout=60, check=False,
     )
@@ -290,7 +332,7 @@ def wav_duration(path: str | Path) -> float:
         return audio.getnframes() / float(audio.getframerate())
 
 
-def write_subtitles(text: str, output_path: str | Path, duration: float = 8.0) -> Path:
+def write_subtitles(text: str, output_path: str | Path, duration: float = DEFAULT_REEL_SECONDS) -> Path:
     """Time compact subtitle cues to estimated spoken syllables and punctuation pauses."""
     words = text.split()
     if not words:
@@ -387,11 +429,13 @@ def render_scene_card(topic: str, scene: dict, index: int, output_path: str | Pa
     return path
 
 
-def create_motion_video(topic: str, scenes: list[dict], output_path: str | Path) -> Path:
-    """Animate exactly four FLUX images into an 8-second vertical Reel."""
+def create_motion_video(topic: str, scenes: list[dict], output_path: str | Path,
+                        duration: float = DEFAULT_REEL_SECONDS) -> Path:
+    """Animate four FLUX images across the requested Reel duration."""
     ffmpeg, _ = ffmpeg_tools()
     if len(scenes) != 4:
         raise ValueError("A Reel must contain exactly four topic-specific image scenes.")
+    duration = max(0.1, float(duration))
     images = [Path(scene.get("image_path") or "") for scene in scenes]
     if any(not path.is_file() for path in images):
         raise ValueError("Every Reel scene must have a generated image file.")
@@ -400,7 +444,7 @@ def create_motion_video(topic: str, scenes: list[dict], output_path: str | Path)
     filters, inputs = [], []
     transition_seconds = 0.2
     scene_frames = math.ceil(
-        ((REEL_SECONDS + (len(scenes) - 1) * transition_seconds) / len(scenes)) * FPS
+        ((duration + (len(scenes) - 1) * transition_seconds) / len(scenes)) * FPS
     )
     scene_seconds = scene_frames / FPS
     scene_step = scene_seconds - transition_seconds
@@ -419,10 +463,10 @@ def create_motion_video(topic: str, scenes: list[dict], output_path: str | Path)
         offset = index * scene_step
         filters.append(f"[{last}][v{index}]xfade=transition=fade:duration={transition_seconds}:offset={offset:.6f}[{label}]")
         last = label
-    filters.append(f"[{last}]trim=duration={REEL_SECONDS},setpts=PTS-STARTPTS[outv]")
+    filters.append(f"[{last}]trim=duration={duration:.6f},setpts=PTS-STARTPTS[outv]")
     result = subprocess.run(
         [ffmpeg, "-y", *inputs, "-filter_complex", ";".join(filters),
-         "-map", "[outv]", "-an", "-t", str(REEL_SECONDS), "-c:v", "libx264",
+         "-map", "[outv]", "-an", "-t", f"{duration:.6f}", "-c:v", "libx264",
          "-crf", "20", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
          "-r", str(FPS), "-movflags", "+faststart", str(output)],
         capture_output=True, text=True, timeout=300, check=False,
@@ -433,7 +477,7 @@ def create_motion_video(topic: str, scenes: list[dict], output_path: str | Path)
     return output
 
 
-def generate_background_music(output_path: str | Path, duration: float = REEL_SECONDS) -> Path:
+def generate_background_music(output_path: str | Path, duration: float = DEFAULT_REEL_SECONDS) -> Path:
     """Create an original royalty-free ambient music bed locally as PCM WAV."""
     sample_rate = 22050
     frequencies = (130.81, 164.81, 196.00, 261.63)
@@ -464,10 +508,12 @@ def process_video(video_path: str | Path, voice_path: str | Path, subtitle_path:
     ffmpeg, _ = ffmpeg_tools()
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
+    duration = wav_duration(voice_path)
+    if duration <= 0:
+        raise ValueError("Voiceover must have a positive duration.")
     if background_music_path is None:
-        background_music_path = generate_background_music(output.parent / "background-music.wav")
-    speech_duration = wav_duration(voice_path)
-    voice_tempo = max(1.0, speech_duration / REEL_SECONDS)
+        background_music_path = generate_background_music(output.parent / "background-music.wav", duration)
+    duration_text = f"{duration:.6f}"
     srt = str(Path(subtitle_path).resolve()).replace("\\", "/").replace(":", r"\:")
     subtitle_filter = (
         f"subtitles='{srt}':force_style='FontName=Arial,FontSize=8,"
@@ -476,11 +522,11 @@ def process_video(video_path: str | Path, voice_path: str | Path, subtitle_path:
     )
     result = subprocess.run(
         [ffmpeg, "-y", "-i", str(video_path), "-i", str(voice_path), "-i", str(background_music_path),
-         "-vf", subtitle_filter,
-         "-filter_complex", f"[1:a]atempo={voice_tempo:.5f},loudnorm=I=-16:TP=-1.5:LRA=11,apad=pad_dur=8,atrim=0:8[voice];"
-         "[2:a]volume=0.10,atrim=0:8[music];[voice][music]amix=inputs=2:duration=longest:"
+         "-filter_complex", f"[0:v]tpad=stop_mode=clone:stop_duration={duration_text},trim=duration={duration_text},{subtitle_filter}[video];"
+         f"[1:a]loudnorm=I=-16:TP=-1.5:LRA=11,apad,atrim=0:{duration_text}[voice];"
+         f"[2:a]volume=0.10,apad,atrim=0:{duration_text}[music];[voice][music]amix=inputs=2:duration=longest:"
          "dropout_transition=0,alimiter=limit=0.95[audio]",
-         "-map", "0:v:0", "-map", "[audio]", "-t", "8", "-c:v", "libx264", "-crf", "18",
+         "-map", "[video]", "-map", "[audio]", "-t", duration_text, "-c:v", "libx264", "-crf", "18",
          "-preset", "ultrafast", "-r", str(FPS), "-c:a", "aac", "-b:a", "128k",
          "-movflags", "+faststart", str(output)],
         capture_output=True, text=True, timeout=300, check=False,
