@@ -169,7 +169,7 @@ class AuthenticationTests(unittest.TestCase):
             )
 
     def test_oauth_start_sets_secure_host_only_nonce_cookie_and_logs_host_mismatch(self):
-        public_host = "https://comfy-evident-chirpy.ngrok-free.dev"
+        public_host = "https://trendpilot-ai.vercel.app"
         request = make_request(
             headers={"host": "127.0.0.1:8502", "x-forwarded-proto": "https"},
             path="/auth/instagram",
@@ -216,7 +216,7 @@ class AuthenticationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 303)
 
     def test_instagram_login_uses_the_configured_meta_business_redirect(self):
-        redirect_uri = "https://comfy-evident-chirpy.ngrok-free.dev/auth/instagram/callback"
+        redirect_uri = "https://trendpilot-ai.vercel.app/auth/instagram/callback"
         with patch.dict(os.environ, {
             "INSTAGRAM_REDIRECT_URI": redirect_uri,
             "META_APP_ID": "test-app-id",
@@ -236,6 +236,17 @@ class AuthenticationTests(unittest.TestCase):
         }):
             with self.assertRaisesRegex(RuntimeError, "INSTAGRAM_REDIRECT_URI"):
                 authentication.oauth_redirect_uri()
+
+    def test_instagram_redirect_uri_must_be_configured_explicitly(self):
+        with patch.dict(os.environ, {"INSTAGRAM_REDIRECT_URI": ""}):
+            with self.assertRaisesRegex(RuntimeError, "INSTAGRAM_REDIRECT_URI"):
+                authentication.oauth_redirect_uri()
+
+    def test_secure_cookies_follow_forwarded_https_from_production_proxy(self):
+        request = make_request(
+            headers={"host": "trendpilot-ai.vercel.app", "x-forwarded-proto": "https"},
+        )
+        self.assertTrue(authentication.secure_cookie_for(request))
 
     def test_dashboard_and_media_are_scoped_to_the_session_owner(self):
         result_a = app.dashboard(USER_A)
@@ -565,7 +576,7 @@ class AuthenticationTests(unittest.TestCase):
             "META_APP_SECRET": "test-app-secret",
             "META_LOGIN_CONFIG_ID": "test-config",
             "INSTAGRAM_REDIRECT_URI": (
-                "https://comfy-evident-chirpy.ngrok-free.dev/auth/instagram/callback"
+                "https://trendpilot-ai.vercel.app/auth/instagram/callback"
             ),
             "IG_USER_ID": "instagram-oauth",
         }):
@@ -611,7 +622,7 @@ class AuthenticationTests(unittest.TestCase):
                 "client_id": "test-app-id",
                 "client_secret": "test-app-secret",
                 "redirect_uri": (
-                    "https://comfy-evident-chirpy.ngrok-free.dev/"
+                    "https://trendpilot-ai.vercel.app/"
                     "auth/instagram/callback"
                 ),
                 "code": "one-time-code",
@@ -619,7 +630,7 @@ class AuthenticationTests(unittest.TestCase):
         )
         self.assertEqual(
             request_get.call_args.kwargs["params"]["redirect_uri"],
-            "https://comfy-evident-chirpy.ngrok-free.dev/auth/instagram/callback",
+            "https://trendpilot-ai.vercel.app/auth/instagram/callback",
         )
         set_cookies = response.headers.getlist("set-cookie")
         session_cookie = next(

@@ -156,32 +156,30 @@ def revoke_session(connection, raw_session):
 
 def oauth_redirect_uri():
     redirect_uri = os.getenv("INSTAGRAM_REDIRECT_URI", "").strip()
-    if redirect_uri:
-        try:
-            parsed_uri = urlsplit(redirect_uri)
-        except ValueError as exc:
-            raise RuntimeError(
-                "INSTAGRAM_REDIRECT_URI must be a valid HTTPS callback URL."
-            ) from exc
-        if (
-            parsed_uri.scheme != "https"
-            or not parsed_uri.hostname
-            or parsed_uri.username
-            or parsed_uri.password
-            or parsed_uri.path != "/auth/instagram/callback"
-            or parsed_uri.query
-            or parsed_uri.fragment
-        ):
-            raise RuntimeError(
-                "INSTAGRAM_REDIRECT_URI must be an HTTPS URL ending in "
-                "/auth/instagram/callback."
-            )
-        return redirect_uri
-
-    base_url = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
-    if not base_url.startswith("https://"):
-        raise RuntimeError("PUBLIC_BASE_URL must be an HTTPS URL for Instagram OAuth.")
-    return base_url + "/auth/instagram/callback"
+    if not redirect_uri:
+        raise RuntimeError(
+            "INSTAGRAM_REDIRECT_URI must be set to the public HTTPS OAuth callback."
+        )
+    try:
+        parsed_uri = urlsplit(redirect_uri)
+    except ValueError as exc:
+        raise RuntimeError(
+            "INSTAGRAM_REDIRECT_URI must be a valid HTTPS callback URL."
+        ) from exc
+    if (
+        parsed_uri.scheme != "https"
+        or not parsed_uri.hostname
+        or parsed_uri.username
+        or parsed_uri.password
+        or parsed_uri.path != "/auth/instagram/callback"
+        or parsed_uri.query
+        or parsed_uri.fragment
+    ):
+        raise RuntimeError(
+            "INSTAGRAM_REDIRECT_URI must be an HTTPS URL ending in "
+            "/auth/instagram/callback."
+        )
+    return redirect_uri
 
 
 def instagram_oauth_url(state):
@@ -201,7 +199,11 @@ def instagram_oauth_url(state):
 
 
 def secure_cookie_for(request):
-    if request.url.scheme == "https":
+    # Render sits behind Vercel's HTTPS proxy. Use the original browser
+    # protocol when deciding whether cookies can be marked Secure.
+    forwarded_proto = request.headers.get("x-forwarded-proto", "")
+    forwarded_proto = forwarded_proto.split(",", 1)[0].strip().lower()
+    if request.url.scheme == "https" or forwarded_proto == "https":
         return True
     host = request.url.hostname
     return bool(
