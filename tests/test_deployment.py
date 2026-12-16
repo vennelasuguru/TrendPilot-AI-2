@@ -1,6 +1,6 @@
 import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import app
@@ -37,6 +37,22 @@ class DeploymentConfigurationTests(unittest.TestCase):
     def test_empty_url_remains_local_sqlite_configuration(self):
         with patch.dict(os.environ, {"RENDER": "false"}, clear=False):
             self.assertEqual(app.normalize_database_url(""), "")
+
+    def test_postgres_query_adapter_escapes_literal_percent_signs(self):
+        raw = Mock()
+        connection = app.PostgresConnection(raw)
+
+        connection.execute(
+            "UPDATE reel_suggestions SET provider='local' "
+            "WHERE provider LIKE '%Google Flow%' AND owner_user_id=?",
+            ("owner",),
+        )
+
+        raw.execute.assert_called_once_with(
+            "UPDATE reel_suggestions SET provider='local' "
+            "WHERE provider LIKE '%%Google Flow%%' AND owner_user_id=%s",
+            ("owner",),
+        )
 
 
 if __name__ == "__main__":

@@ -196,6 +196,10 @@ class PostgresConnection:
 
     def execute(self, sql, params=()):
         sql = sql.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
+        # Psycopg treats every percent sign as a placeholder marker, including
+        # literal LIKE patterns. Escape existing percent signs before replacing
+        # the app's SQLite-style question mark parameters.
+        sql = sql.replace("%", "%%")
         sql = sql.replace("?", "%s")
         if sql.lstrip().upper().startswith("PRAGMA "):
             return self.raw.cursor()
@@ -3566,16 +3570,12 @@ def approve_reel_suggestion(reel_id: int, user=Depends(require_user)):
             raise HTTPException(409, "Reel status changed or it was already scheduled.")
         inserted = c.execute(
             """INSERT INTO posts(topic,caption,hashtags,image_path,scheduled_at,status,created_at,
-               owner_user_id,post_type,reel_id,approved_at) VALUES(?,?,?,?,?,'scheduled',?,?,'reel',?,?)""",
+               owner_user_id,post_type,reel_id,approved_at) VALUES(?,?,?,?,?,'scheduled',?,?,'reel',?,?)
+               RETURNING id""",
             (reel["topic"], reel["caption"], reel["hashtags"], reel["final_video_path"],
              selected.isoformat(), now().isoformat(), current_owner, reel_id, now().isoformat()),
         )
-        post_id = inserted.lastrowid
-        if not post_id:
-            post_id = c.execute(
-                "SELECT id FROM posts WHERE reel_id=? AND owner_user_id=? AND status='scheduled'",
-                (reel_id, current_owner),
-            ).fetchone()["id"]
+        post_id = inserted.fetchone()["id"]
         c.execute("UPDATE reel_suggestions SET linked_post_id=? WHERE id=? AND owner_user_id=?",
                   (post_id, reel_id, current_owner))
     return {"ok": True, "status": "scheduled", "scheduled_at": selected.isoformat(), "post_id": post_id}
@@ -3720,14 +3720,12 @@ def schedule_reel_suggestion(reel_id: int, payload: dict, user=Depends(require_u
             raise HTTPException(409, "Reel status changed or it was already scheduled.")
         inserted = c.execute(
             """INSERT INTO posts(topic,caption,hashtags,image_path,scheduled_at,status,created_at,
-               owner_user_id,post_type,reel_id,approved_at) VALUES(?,?,?,?,?,'scheduled',?,?,'reel',?,?)""",
+               owner_user_id,post_type,reel_id,approved_at) VALUES(?,?,?,?,?,'scheduled',?,?,'reel',?,?)
+               RETURNING id""",
             (reel["topic"], reel["caption"], reel["hashtags"], reel["final_video_path"],
              selected.isoformat(), now().isoformat(), current_owner, reel_id, now().isoformat()),
         )
-        post_id = inserted.lastrowid
-        if not post_id:
-            post_id = c.execute("SELECT id FROM posts WHERE reel_id=? AND owner_user_id=? AND status='scheduled'",
-                                (reel_id, current_owner)).fetchone()["id"]
+        post_id = inserted.fetchone()["id"]
         c.execute("UPDATE reel_suggestions SET linked_post_id=? WHERE id=? AND owner_user_id=?",
                   (post_id, reel_id, current_owner))
     return {"ok": True, "status": "scheduled", "scheduled_at": selected.isoformat(), "post_id": post_id}
