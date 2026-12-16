@@ -1,0 +1,8 @@
+{
+  "rewrites": [
+    {
+      "source": "/(.*)",
+      "destination": "https://trendpilot-ai-2-gexk.onrender.com/$1"
+    }
+  ]
+}
