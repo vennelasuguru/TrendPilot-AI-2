@@ -732,6 +732,12 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
                             if run and run["status"] != "running":
                                 break
                             time.sleep(0.05)
+                        # The worker marks the run complete just before its
+                        # finally block releases the process lock. Wait for
+                        # that final cleanup before the temporary directory is
+                        # removed (Windows will not unlink an open lock file).
+                        while app._process_lock_fd is not None:
+                            time.sleep(0.01)
 
         suggestions = app.list_suggested_posts(TEST_USER)["suggestions"]
         self.assertTrue(response["ok"])

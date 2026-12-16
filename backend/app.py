@@ -22,7 +22,7 @@ import hmac
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, UploadFile, File, Form
@@ -102,7 +102,7 @@ _thread_lock = threading.Lock()
 _process_lock_fd = None
 
 AUTO_PUBLISH = os.getenv(
-    "AUTO_PUBLISH", "true"
+    "AUTO_PUBLISH", "false"
 ).lower() in ("1", "true", "yes", "on")
 SCHEDULER_ENABLED = os.getenv(
     "SCHEDULER_ENABLED", "true"
@@ -154,8 +154,39 @@ def now():
 # SQLITE CONNECTION AND MULTI-PROCESS SAFETY
 # --------------------------------------------------
 
-DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-USE_POSTGRES = DATABASE_URL.startswith(("postgres://", "postgresql://"))
+def normalize_database_url(value):
+    """Accept standard PostgreSQL URLs and require TLS for Neon connections."""
+    value = str(value or "").strip()
+    if not value:
+        if os.getenv("RENDER", "").lower() == "true":
+            raise RuntimeError(
+                "DATABASE_URL must be configured on Render; refusing to start with ephemeral SQLite."
+            )
+        return ""
+
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname or ""
+    except ValueError as exc:
+        raise RuntimeError("DATABASE_URL is not a valid PostgreSQL URL.") from exc
+    if parsed.scheme not in ("postgres", "postgresql") or not hostname:
+        raise RuntimeError(
+            "DATABASE_URL must use a PostgreSQL URL (postgres:// or postgresql://)."
+        )
+
+    # Neon connection strings normally include sslmode=require. Enforce TLS if
+    # the URL was copied without its query parameters, while preserving any
+    # stronger sslmode explicitly configured by the operator.
+    if hostname.lower().endswith(".neon.tech"):
+        query = parse_qsl(parsed.query, keep_blank_values=True)
+        if not any(key.casefold() == "sslmode" for key, _ in query):
+            query.append(("sslmode", "require"))
+            value = urlunsplit(parsed._replace(query=urlencode(query)))
+    return value
+
+
+DATABASE_URL = normalize_database_url(os.getenv("DATABASE_URL", ""))
+USE_POSTGRES = bool(DATABASE_URL)
 
 
 class PostgresConnection:
@@ -6601,7 +6632,7 @@ if __name__ == "__main__":
 
     uvicorn.run(
         "app:app",
-        host="127.0.0.1",
+        host="0.0.0.0" if os.getenv("RENDER", "").lower() == "true" else "127.0.0.1",
         port=int(os.getenv("PORT", "8502")),
         reload=False
     )

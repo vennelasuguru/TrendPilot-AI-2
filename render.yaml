@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: trendpilot-ai
+    runtime: python
+    plan: free
+    buildCommand: pip install -r backend/requirements.txt
+    startCommand: uvicorn app:app --app-dir backend --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: AUTO_PUBLISH
+        value: "false"
+      - key: SCHEDULER_ENABLED
+        value: "true"
+      - key: TIMEZONE
+        value: Asia/Kolkata

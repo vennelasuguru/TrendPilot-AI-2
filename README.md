@@ -79,9 +79,48 @@ Copy `.env.example` to `.env` if needed and provide the relevant credentials. Th
 - `TRENDPILOT_DATA_DIR`: optional persistent storage root. On Render, set it to the mounted disk path (for example, `/var/data`); images are stored in its `outputs` subdirectory.
 - `MEDIA_MIGRATION_TOKEN`: temporary secret used only to upload existing local images during the migration below. Remove it from Render after migration.
 - `RENDER_MEDIA_URL`: optional public app URL for the migration script; otherwise the script uses `PUBLIC_BASE_URL`.
-- `AUTO_PUBLISH=true`: default. Approved posts are assigned a slot and automatically published when due. Set to `false` to pause automatic publishing; pending approval and rejected posts are never eligible.
+- `AUTO_PUBLISH=false`: default. Every post remains subject to explicit account-owner approval. Set to `true` only if approved posts should publish automatically when due; pending approval and rejected posts are never eligible.
 - `SCHEDULER_ENABLED=true`: runs trend discovery, daily draft and suggested-post generation, and scheduled publishing. Temporarily set it to `false` while importing local records into a new Render database, then restore `true`.
-- `PORT=8502`: local web server port.
+- `PORT=8502`: local development default. Render supplies `PORT` at runtime.
+
+## Render Free with Neon PostgreSQL
+
+The root `render.yaml` describes the existing FastAPI app as a Render Free web
+service. It uses the repository's backend requirements, binds Uvicorn to
+`0.0.0.0:$PORT`, configures `/api/health`, requires a PostgreSQL `DATABASE_URL`,
+and pins `AUTO_PUBLISH=false`. The existing driver is `psycopg` 3, so Neon works
+through its standard `postgresql://` connection string. Neon URLs without an
+`sslmode` query parameter are upgraded to `sslmode=require` by the app.
+
+To deploy:
+
+1. Create a Neon project and database, then copy its pooled or direct connection
+   string. Keep it private; it includes a database password.
+2. In Render, create a Blueprint from this repository and provide `DATABASE_URL`
+   when prompted. Render also accepts it in the service Environment settings.
+3. Add the optional AI and Cloudflare credentials in Render Environment if you
+   want text, image, trend, or Reel generation. Keep Instagram credentials and
+   `INSTAGRAM_REDIRECT_URI` unset until you separately configure Meta OAuth.
+4. Deploy and confirm `/api/health` reports `postgresql`. Startup performs
+   idempotent `CREATE TABLE IF NOT EXISTS`, additive `ADD COLUMN IF NOT EXISTS`,
+   and index initialization; it does not import the local SQLite database.
+5. To bring local records to Neon, use the migration script only after backing
+   up the SQLite file and media. The script is not a complete migration for
+   Instagram accounts, sessions, insights caches, Reel records, or Reel files;
+   those need a separate migration plan before depending on existing local
+   connected-account or Reel state.
+
+Render Free is suitable for a low-cost deployment preview, not dependable
+always-on scheduling: free web services sleep after inactivity, can restart,
+and have ephemeral filesystems. Neon preserves database data, but generated
+images and Reel files remain on Render's temporary filesystem and can disappear
+after a restart or deploy. The in-process scheduler only runs while the web
+service is awake. Use persistent media storage and an always-on service if
+continuous scheduling or durable generated media is required.
+
+`AUTO_PUBLISH=false` pauses automatic publishing. A post still needs explicit
+human approval before it can be scheduled; do not set this variable to `true`
+unless automatic publishing of already-approved posts is intentionally enabled.
 
 Never commit or share `.env` credentials. Do not put API keys in the UI or logs.
 
