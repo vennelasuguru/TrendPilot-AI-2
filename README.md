@@ -62,6 +62,19 @@ TrendPilot AI discovers current topics, generates Instagram post drafts with cap
 
 Copy `.env.example` to `.env` if needed and provide the relevant credentials. The example uses safe defaults.
 
+### Optional durable media storage (Cloudflare R2)
+
+Without R2, media uses the local output directory (which is ephemeral on Render
+Free instances). To keep generated post images and Reel files across restarts,
+create a private R2 bucket and bucket-scoped S3 credentials with object read and
+write access. Set `CLOUDFLARE_R2_BUCKET`, `CLOUDFLARE_R2_ACCESS_KEY_ID`, and
+`CLOUDFLARE_R2_SECRET_ACCESS_KEY` on the backend. The existing
+`CLOUDFLARE_ACCOUNT_ID` is used to construct the R2 endpoint. Keep
+`CLOUDFLARE_API_TOKEN` separate; it remains the Workers AI token and is never
+used as an R2 credential. With R2 configured, uploads are mirrored and media
+is downloaded on demand after a restart. Leave all three R2 variables blank to
+disable the integration.
+
 - `DAILY_GENERATION_TIME=08:00`: daily run time in 24-hour `HH:MM` format.
 - `DAILY_POST_TARGET=10`: target number of automatically generated post drafts. The app reserves quota for the configured Suggested Posts target so their combined image generation remains within 15 per day.
 - `SUGGESTED_POST_TARGET=5`: daily target for separate suggested posts per connected account.

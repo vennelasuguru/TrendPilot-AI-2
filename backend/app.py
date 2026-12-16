@@ -38,6 +38,7 @@ from post_utils import (
 )
 from recommendation import analyze_performance, prompt_context, rank_trends, topic_key
 import authentication
+import r2_storage
 
 load_dotenv()
 
@@ -2843,7 +2844,15 @@ def media(filename: str, request: Request, format: str = "original"):
 
     path = (OUTPUTS / filename).resolve()
 
-    if path.parent != OUTPUTS.resolve() or not path.is_file():
+    if path.parent != OUTPUTS.resolve():
+        raise HTTPException(404)
+    if not path.is_file():
+        try:
+            r2_storage.ensure_local(path, OUTPUTS)
+        except Exception as exc:
+            logger.exception("R2 media hydration failed")
+            raise HTTPException(503, "Media storage is temporarily unavailable.") from exc
+    if not path.is_file():
         raise HTTPException(404)
 
     if format == "instagram":
@@ -2899,6 +2908,12 @@ async def upload_migration_media(filename: str, request: Request):
         if created:
             path.unlink(missing_ok=True)
         raise
+    try:
+        r2_storage.upload_file(path, OUTPUTS)
+    except Exception as exc:
+        path.unlink(missing_ok=True)
+        logger.exception("R2 image upload failed")
+        raise HTTPException(503, "Media storage is temporarily unavailable.") from exc
     return {"ok": True, "image_url": f"/media/{filename}"}
 
 
@@ -3606,13 +3621,18 @@ def delete_reel_suggestion(reel_id: int, user=Depends(require_user)):
     reel = _reel_record(reel_id, current_owner)
     if reel["status"] in ("scheduled", "publishing", "published"):
         raise HTTPException(409, "Unlink or cancel the scheduled post before deleting this Reel.")
+    folder = _reel_folder(current_owner, reel_id)
+    try:
+        r2_storage.delete_tree(folder, OUTPUTS)
+    except Exception as exc:
+        logger.exception("R2 Reel deletion failed")
+        raise HTTPException(503, "Media storage is temporarily unavailable.") from exc
     with connect() as c:
         c.execute("DELETE FROM reel_suggestions WHERE id=? AND owner_user_id=?", (reel_id, current_owner))
         if reel.get("linked_post_id"):
             c.execute("DELETE FROM posts WHERE id=? AND owner_user_id=? AND status IN ('approved','scheduled','rejected','failed')",
                       (reel["linked_post_id"], current_owner))
     import shutil as _shutil
-    folder = _reel_folder(current_owner, reel_id)
     if folder.exists() and folder.parent.parent.resolve() == REEL_OUTPUTS.resolve():
         _shutil.rmtree(folder)
     return {"ok": True}
@@ -3631,6 +3651,7 @@ def _process_reel_files(user_id: str, reel_id: int, voice_path: str | Path | Non
         final = reel_tools.process_video(source_path, voice, subtitles, folder / "final.mp4")
         reel_tools.validate_video(final, require_audio=True)
         thumbnail = reel_tools.create_thumbnail(final, folder / "thumbnail.jpg")
+        r2_storage.sync_tree(folder, OUTPUTS)
         with connect() as c:
             c.execute(
                 """UPDATE reel_suggestions SET voiceover_path=?,subtitles_path=?,final_video_path=?,thumbnail_path=?,
@@ -3762,6 +3783,12 @@ def get_reel_video(reel_id: int, kind: str = "final", user=Depends(require_user)
     path_value = reel.get(column)
     path = Path(path_value or "").resolve() if path_value else None
     expected_parent = _reel_folder(current_owner, reel_id).resolve()
+    if path and path.parent == expected_parent and not path.is_file():
+        try:
+            r2_storage.ensure_local(path, OUTPUTS)
+        except Exception as exc:
+            logger.exception("R2 Reel hydration failed")
+            raise HTTPException(503, "Media storage is temporarily unavailable.") from exc
     if not path or path.parent != expected_parent or not path.is_file():
         raise HTTPException(404, "Reel media is not available.")
     media_type = "audio/wav" if kind == "voiceover" else "image/jpeg" if kind == "thumbnail" else "video/mp4"
@@ -3779,6 +3806,12 @@ def public_reel_media(reel_id: int, owner: str, expires: str, signature: str):
     if not row or not row["final_video_path"]:
         raise HTTPException(404)
     path = Path(row["final_video_path"]).resolve()
+    if path.parent == _reel_folder(owner, reel_id).resolve() and not path.is_file():
+        try:
+            r2_storage.ensure_local(path, OUTPUTS)
+        except Exception as exc:
+            logger.exception("R2 Reel hydration failed")
+            raise HTTPException(503, "Media storage is temporarily unavailable.") from exc
     if path.parent != _reel_folder(owner, reel_id).resolve() or not path.is_file():
         raise HTTPException(404)
     return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "private, no-store"})
@@ -5988,6 +6021,12 @@ async def import_generated_image_zip(
         for image in prepared:
             path = OUTPUTS / image["stored_name"]
             path.write_bytes(image["data"])
+            try:
+                r2_storage.upload_file(path, OUTPUTS)
+            except Exception as exc:
+                path.unlink(missing_ok=True)
+                logger.exception("R2 imported image upload failed")
+                raise HTTPException(503, "Media storage is temporarily unavailable.") from exc
             written.append(path)
 
         imported = []
