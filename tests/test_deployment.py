@@ -54,6 +54,20 @@ class DeploymentConfigurationTests(unittest.TestCase):
             ("owner",),
         )
 
+    def test_postgres_query_adapter_keeps_percent_like_pattern_in_parameter(self):
+        raw = Mock()
+        connection = app.PostgresConnection(raw)
+
+        connection.execute(
+            "UPDATE reel_suggestions SET provider=? WHERE provider LIKE ?",
+            ("local_motion_graphics", "%Google Flow%"),
+        )
+
+        raw.execute.assert_called_once_with(
+            "UPDATE reel_suggestions SET provider=%s WHERE provider LIKE %s",
+            ("local_motion_graphics", "%Google Flow%"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

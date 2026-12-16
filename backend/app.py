@@ -553,7 +553,10 @@ def init_db():
         # Preserve the approval invariant for legacy queued posts during migration.
         c.execute("UPDATE posts SET approved_at=COALESCE(approved_at,created_at) WHERE status IN ('approved','scheduled','publishing','published') AND rejected_at IS NULL")
         c.execute("UPDATE posts SET rejected_at=COALESCE(rejected_at,created_at) WHERE status='rejected'")
-        c.execute("UPDATE reel_suggestions SET provider='local_motion_graphics' WHERE provider LIKE '%Google Flow%'")
+        c.execute(
+            "UPDATE reel_suggestions SET provider='local_motion_graphics' WHERE provider LIKE ?",
+            ("%Google Flow%",),
+        )
         stale_before = (now() - SUGGESTION_RUN_STALE_AFTER).isoformat()
         c.execute(
             """
