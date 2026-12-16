@@ -71,6 +71,12 @@ class SoftwareTrendFilterTests(unittest.TestCase):
         self.assertEqual(discovered[0]["url"], "https://example.test/rust")
         self.assertEqual(discovered[0]["display_title"], discovered[0]["topic"])
 
+    def test_discovery_reports_total_feed_failure_instead_of_silent_empty_success(self):
+        with patch.object(trends, "make_session", return_value=object()):
+            with patch.object(trends, "fetch_feed", side_effect=RuntimeError("offline")):
+                with self.assertRaisesRegex(RuntimeError, "All 9 trend feeds failed"):
+                    trends.discover_trends()
+
     def test_filter_removes_unrelated_legacy_rows_without_mutating_them(self):
         rows = [
             {"topic": "Docker improves deployment", "id": 1},

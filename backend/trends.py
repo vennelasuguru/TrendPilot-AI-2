@@ -207,6 +207,8 @@ def fetch_feed(session, url):
     return feedparser.parse(response.content)
 def discover_trends():
     items = []
+    successful_feeds = 0
+    failed_feeds = 0
     session = make_session()
     feeds = [
         (GOOGLE_TRENDS, "Google Trends India"),
@@ -217,6 +219,7 @@ def discover_trends():
             parsed = fetch_feed(session, url)
             if parsed.bozo and not parsed.entries:
                 raise RuntimeError(str(parsed.bozo_exception))
+            successful_feeds += 1
             for entry in parsed.entries[:50]:
                 title = clean(entry.get("title", ""))
                 category = topic_category(title)
@@ -241,7 +244,12 @@ def discover_trends():
                 })
             print(f"{source}: {len(parsed.entries)} entries checked")
         except Exception as exc:
+            failed_feeds += 1
             print(f"Trend source error ({source}): {exc}")
+    if not successful_feeds:
+        raise RuntimeError(
+            f"All {failed_feeds} trend feeds failed. Check network access and retry."
+        )
     diversified = diversify_topics(items)
     print(f"Discovered {len(diversified)} unique software and IT trending topics")
     return diversified

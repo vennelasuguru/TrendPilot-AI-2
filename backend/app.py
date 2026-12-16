@@ -2646,7 +2646,8 @@ def startup():
             id="trend_discovery",
             replace_existing=True,
             max_instances=1,
-            coalesce=True
+            coalesce=True,
+            next_run_time=now(),
         )
 
         scheduler.add_job(

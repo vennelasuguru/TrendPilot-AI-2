@@ -403,11 +403,17 @@ function pageHeader(title, description, actions = "") {
 
 function dashboardSummaryCards(posts, metrics) {
   const counts = state.dashboard?.counts || {};
+  const mediaCount = Number(state.insights?.account?.media_count);
+  const publishedMediaCount = Number.isFinite(mediaCount)
+    ? Math.max(mediaCount, (state.insights?.published_posts || []).length)
+    : Number(counts.published || 0);
+  const localUnpublishedCount = Math.max(0, Number(counts.total || 0) - Number(counts.published || 0));
+  const totalCount = Math.max(Number(counts.total || 0), publishedMediaCount + localUnpublishedCount);
   const cards = [
-    ["▣","Total Posts",counts.total ?? 0,null,"purple"],
+    ["▣","Total Posts",totalCount,null,"purple"],
    
     ["◷","Scheduled Posts",counts.scheduled ?? 0,null,"blue"],
-    ["◆","Published Posts",counts.published ?? 0,null,"green"],
+    ["◆","Published Posts",publishedMediaCount,null,"green"],
     ["×","Rejected Posts",counts.rejected ?? 0,null,"Red"],
   ];
   return cards.map(([icon,title,value,note,color]) => `<article class="summary-card ${color}"><div class="summary-icon">${icon}</div><div><b>${value === null ? metricUnavailable("Unavailable in Instagram response") : number(value)}</b><small>${title}</small></div><div class="summary-trend">${sparkline(value === null ? [] : [value])}</div></article>`).join("");
@@ -831,8 +837,9 @@ function renderTrends() {
     try { tags=typeof t.hashtags==="string"?JSON.parse(t.hashtags||"[]"): (t.hashtags||[]); } catch {}
     const tagText=tags.slice(0,6).map(tag=>`#${esc(tag)}`).join(" ");
     const title=esc(t.display_title||t.topic);
+    const sourceLink=/^https:\/\//i.test(t.url||"")?`<a href="${esc(t.url)}" target="_blank" rel="noopener noreferrer">Open source</a>`:"";
     const popularity=t.popularity!==null&&t.popularity!==undefined?`Approx. search volume ${number(t.popularity)} (Google Trends)`:"Popularity not reported by source";
-    return `<article><span>${i+1}</span><div><b title="Original headline: ${esc(t.topic)}">${title}</b><small>${esc(t.source||"Trend source")} · ${esc(t.category||"Trending")}</small><small>${tagText||"Suggested hashtags unavailable"} · Discovered ${esc(t.discovered_at?dateLabel(t.discovered_at)+" "+timeLabel(t.discovered_at):"Recently")}</small></div><strong>${popularity}</strong></article>`;
+    return `<article><span>${i+1}</span><div><b title="Original headline: ${esc(t.topic)}">${title}</b><small>${esc(t.source||"Trend source")} · ${esc(t.category||"Trending")}</small><small>${tagText||"Suggested hashtags unavailable"} · Discovered ${esc(t.discovered_at?dateLabel(t.discovered_at)+" "+timeLabel(t.discovered_at):"Recently")}</small><small>${sourceLink}</small></div><strong>${popularity}</strong></article>`;
   }).join(""):'<div class="empty-block">No trends discovered yet.</div>'}</div></section>`;
 }
 
@@ -844,8 +851,41 @@ function renderAnalytics() {
   $("app-content").innerHTML = `${pageHeader("Analytics","Publishing and Instagram performance analytics")}<section class="insights-cards">${insightCard("◉","Views",latestMetric(metrics.views),metrics.views,unavailableReason(data,"views"),"views")}${insightCard("♥",likes.label,likes.value,metrics.likes,likes.reason,"likes")}${insightCard("○",comments.label,comments.value,metrics.comments,comments.reason,"comments")}${insightCard("◎","Accounts Reached",latestMetric(metrics.reach),metrics.reach,unavailableReason(data,"reach"),"reach")}</section><section class="panel performance-card"><div class="section-head"><h2>Publishing Performance</h2></div>${renderPostChart(data.performance || [], state.insightsLoading, true)}</section>`;
 }
 
+function postsWithInstagramMedia() {
+  const localPosts = (state.dashboard?.posts || []).map(post => ({...post}));
+  const localByInstagramId = new Map(
+    localPosts.filter(post => post.instagram_id).map(post => [String(post.instagram_id), post])
+  );
+  for (const media of (state.insights?.published_posts || [])) {
+    const instagramId = String(media.instagram_id || "");
+    if (!instagramId) continue;
+    const local = localByInstagramId.get(instagramId);
+    const accessiblePost = {
+      ...local,
+      id: local?.id ?? `instagram-${instagramId}`,
+      source: "instagram",
+      instagram_id: instagramId,
+      status: "published",
+      topic: media.topic || media.caption || "Instagram post",
+      caption: media.caption || local?.caption || "",
+      image_url: media.image_url || media.thumbnail_url || local?.image_url || null,
+      published_at: media.published_at || local?.published_at || null,
+      created_at: media.published_at || local?.created_at || null,
+      format: media.format || null,
+      instagram_permalink: media.permalink || null,
+    };
+    if (local) Object.assign(local, accessiblePost);
+    else localPosts.push(accessiblePost);
+  }
+  return localPosts.sort((first, second) =>
+    String(second.published_at || second.created_at || "").localeCompare(
+      String(first.published_at || first.created_at || "")
+    )
+  );
+}
+
 function renderPosts() {
-  const posts = state.dashboard?.posts || [];
+  const posts = postsWithInstagramMedia();
   const selected = state.postsFilter==="all"
     ? posts
     : posts.filter(p=>p.status===state.postsFilter);
@@ -860,19 +900,20 @@ function renderPosts() {
     const busy = state.postsBusy.has(p.id);
     if (p.status==="pending_approval") actions=`<button class="secondary" onclick="previewGeneratedPost(${p.id})">Preview</button><button class="secondary" onclick="editGeneratedPost(${p.id})">Edit</button><button class="approve-action" onclick="approveDraft(${p.id})">Approve &amp; Schedule</button><button class="reject-action" onclick="rejectPost(${p.id})">Reject</button>`;
     else if (p.status==="scheduled" || p.status==="approved") actions=`<button class="approve-action" ${busy?"disabled":""} onclick="publishLocalPost(${p.id})">Post Now</button><button class="reject-action" ${busy?"disabled":""} onclick="rejectPost(${p.id})">Reject</button>`;
-    else if (p.status==="published" && p.instagram_id) actions=`<button class="delete-instagram-action" ${busy?"disabled":""} onclick="deleteInstagramPost(${p.id})">Delete</button>`;
+    else if (p.status==="published" && p.instagram_id && Number.isInteger(p.id)) actions=`<button class="delete-instagram-action" ${busy?"disabled":""} onclick="deleteInstagramPost(${p.id})">Delete</button>`;
     const image = p.image_url
       ? `<img class="w-full h-full object-cover object-center" src="${esc(p.image_url)}" alt="${esc(p.topic||"Instagram post")}" loading="lazy" decoding="async" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><div class="image-fallback" hidden>Image unavailable</div>`
       : `<div class="image-fallback">Image unavailable</div>`;
     const scheduledDate = p.scheduled_at
       ? `<small>Scheduled: ${scheduledDateLabel(p.scheduled_at)} ${scheduledTimeLabel(p.scheduled_at)}</small>`
       : "";
+    if (p.instagram_permalink) actions += `<a class="secondary" href="${esc(p.instagram_permalink)}" target="_blank" rel="noopener noreferrer">View on Instagram</a>`;
     const status = String(p.status || "unknown");
     const showStatusBadge = !busy && !["approved","publishing","failed"].includes(status);
     const statusBadge = showStatusBadge
       ? `<span class="post-status ${esc(status.toLowerCase().replace(/[^a-z0-9_-]/g, "-"))}">${esc(status.replaceAll("_"," ").replace(/\b\w/g, letter => letter.toUpperCase()))}</span>`
       : "";
-    return `<article class="post-management-card">${image}<div class="post-management-body">${statusBadge}<b>${esc(p.topic||"Untitled Post")}</b><small>Created ${dateLabel(p.created_at)}</small>${scheduledDate}<div class="post-actions">${actions}</div></div></article>`;
+    return `<article class="post-management-card">${image}<div class="post-management-body">${statusBadge}<b>${esc(p.topic||"Untitled Post")}</b><small>${esc(p.caption || "")}</small><small>${esc(p.format || "Instagram media")}</small><small>Created ${dateLabel(p.published_at || p.created_at)}</small>${scheduledDate}<div class="post-actions">${actions}</div></div></article>`;
   }).join(""):'<div class="empty-block">No posts found.</div>'}</section>`;
 }
 
@@ -1054,6 +1095,9 @@ async function loadReelSuggestions() {
 function renderReelSuggestions() {
   const topics = state.dashboard?.trends || [];
   const provider = state.reelProvider || {};
+  const instagramReels = (state.insights?.published_posts || [])
+    .filter(media => ["VIDEO", "REELS"].includes(String(media.format || "").toUpperCase()))
+    .slice(0, 24);
   const labels = {
     trend_discovered:"Queued", prompt_ready:"Queued", awaiting_video:"Processing",
     processing:"Processing", ready_for_review:"Awaiting approval", approved:"Approved",
@@ -1120,7 +1164,16 @@ function renderReelSuggestions() {
       ? `Daily limit reached (${reelLimit} Reels). It resets tomorrow. ${dailyReelMessage}`
       : `Up to ${reelLimit} topic-specific Reels are generated automatically each day. ${dailyReelMessage}`)
     : (provider.video_generation_message || "Automatic Reel generation is not configured."));
-  $("app-content").innerHTML = `${pageHeader("Suggested Reels",`${dailyReelMessage} Up to ${reelLimit} automatically generated topic-specific Reels, ready for your review.`)}${!provider.video_generation_available?`<div class="reel-provider-note"><b>Automatic Reel generation unavailable:</b> ${esc(empty)}</div>`:""}<div class="reel-status-filters" role="group" aria-label="Filter Reels by status">${filterButtons}</div><section class="reel-suggestions-grid">${filteredCards || `<div class="reel-empty panel">${cards.length ? `No Reels in ${selectedSection.title}.` : esc(empty)}</div>`}</section>`;
+  const instagramReelCards = instagramReels.map(reel => {
+    const preview = reel.media_url
+      ? `<video controls playsinline preload="none" poster="${esc(reel.thumbnail_url || reel.image_url || "")}" src="${esc(reel.media_url)}"></video>`
+      : `<img src="${esc(reel.thumbnail_url || reel.image_url || "")}" alt="Instagram Reel" loading="lazy">`;
+    const sourceLink = /^https:\/\//i.test(reel.permalink || "")
+      ? `<a href="${esc(reel.permalink)}" target="_blank" rel="noopener noreferrer">Open on Instagram</a>`
+      : "";
+    return `<article class="reel-card panel"><div class="reel-card-media">${preview}</div><div class="reel-card-content"><h2>${esc(reel.caption || "Instagram Reel")}</h2><small>${esc(dateLabel(reel.published_at))}</small><div class="reel-actions">${sourceLink}</div></div></article>`;
+  }).join("");
+  $("app-content").innerHTML = `${pageHeader("Suggested Reels",`${dailyReelMessage} Up to ${reelLimit} automatically generated topic-specific Reels, ready for your review.`)}${!provider.video_generation_available?`<div class="reel-provider-note"><b>Automatic Reel generation unavailable:</b> ${esc(empty)}</div>`:""}<section class="panel"><div class="section-head"><div><h2>Published Instagram Reels</h2><small>Reels and video media accessible to the connected account</small></div></div><section class="reel-suggestions-grid">${instagramReelCards || `<div class="reel-empty">${state.insightsLoading ? "Loading Instagram Reels…" : "No accessible Instagram Reels found."}</div>`}</section></section><div class="reel-status-filters" role="group" aria-label="Filter generated Reels by status">${filterButtons}</div><section class="reel-suggestions-grid">${filteredCards || `<div class="reel-empty panel">${cards.length ? `No Reels in ${selectedSection.title}.` : esc(empty)}</div>`}</section>`;
 }
 
 function setReelStatusFilter(filter) {
