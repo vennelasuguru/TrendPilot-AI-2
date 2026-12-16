@@ -142,8 +142,8 @@ def cloudflare_flux_image(prompt, topic="", image_format="portrait"):
             OUTPUTS.mkdir(parents=True, exist_ok=True)
             path = OUTPUTS / f"trendpilot_cf_{uuid.uuid4().hex}.jpg"
             image.save(path, format="JPEG", quality=92, optimize=True)
-        from r2_storage import upload_file
-        upload_file(path, OUTPUTS)
+        from media_storage import store_file
+        store_file(path, OUTPUTS)
         return str(path)
     except (ValueError, TypeError, UnidentifiedImageError, OSError, json.JSONDecodeError) as exc:
         raise RuntimeError("Cloudflare returned an invalid image response.") from exc
@@ -204,8 +204,8 @@ def persist_image(image_url):
 
     output_path = OUTPUTS / f"trendpilot_{uuid.uuid4().hex}{extension}"
     output_path.write_bytes(image_bytes)
-    from r2_storage import upload_file
-    upload_file(output_path, OUTPUTS)
+    from media_storage import store_file
+    store_file(output_path, OUTPUTS)
     return str(output_path)
 
 

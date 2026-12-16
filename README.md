@@ -62,18 +62,12 @@ TrendPilot AI discovers current topics, generates Instagram post drafts with cap
 
 Copy `.env.example` to `.env` if needed and provide the relevant credentials. The example uses safe defaults.
 
-### Optional durable media storage (Cloudflare R2)
+### Persistent media storage
 
-Without R2, media uses the local output directory (which is ephemeral on Render
-Free instances). To keep generated post images and Reel files across restarts,
-create a private R2 bucket and bucket-scoped S3 credentials with object read and
-write access. Set `CLOUDFLARE_R2_BUCKET`, `CLOUDFLARE_R2_ACCESS_KEY_ID`, and
-`CLOUDFLARE_R2_SECRET_ACCESS_KEY` on the backend. The existing
-`CLOUDFLARE_ACCOUNT_ID` is used to construct the R2 endpoint. Keep
-`CLOUDFLARE_API_TOKEN` separate; it remains the Workers AI token and is never
-used as an R2 credential. With R2 configured, uploads are mirrored and media
-is downloaded on demand after a restart. Leave all three R2 variables blank to
-disable the integration.
+Generated post images, imported images, and Reel artifacts are stored in Neon
+PostgreSQL's `media_blobs` table as `BYTEA`, with a local output-directory cache
+for processing and serving. Startup migrates any existing local media into the
+database. Media usage counts toward the database's available storage.
 
 - `DAILY_GENERATION_TIME=08:00`: daily run time in 24-hour `HH:MM` format.
 - `DAILY_POST_TARGET=10`: target number of automatically generated post drafts. The app reserves quota for the configured Suggested Posts target so their combined image generation remains within 15 per day.
@@ -178,33 +172,20 @@ The background scheduler runs inside this service. A closed application tab does
 
 Cloudflare quota exhaustion stops new image generation and is shown in status. Fifteen is a hard application limit, not a guarantee that Cloudflare's free neuron allowance will cover that many requests. The optional manual ZIP import feature remains available for existing workflows; the quota display reports application generated-image usage, not Cloudflare neuron consumption.
 
-## Render persistence and migration
+## Render Free persistence
 
-Render's default service filesystem is not persistent. To retain generated posts and media after restarts/redeploys, configure a PostgreSQL database and a persistent disk for the web service. Render persistent disks and production PostgreSQL plans may incur charges; confirm the selected plans and region in Render before creating them.
+The existing Render Free service uses Neon PostgreSQL for application records
+and media. No Render disk or additional storage service is required. Keep the
+Neon `DATABASE_URL` configured on Render; startup applies the `media_blobs`
+schema migration and copies any local files it can still access into Neon.
+Newly generated or uploaded files are stored in the database before their
+paths are used by application records. Files are restored into Render's local
+cache on demand after restarts and deployments. Keep `AUTO_PUBLISH=false` to
+retain manual publishing approval.
 
-### Configure Render
-
-1. In the Render Dashboard, create a PostgreSQL database in the same region as the web service. Keep its **Internal Database URL** private.
-2. Open the existing TrendPilot web service. In **Settings**, use a paid instance type that supports persistent disks, then add a disk mounted at `/var/data`. Do not mount over the application source directory.
-3. In the service's **Environment** settings, add:
-   - `DATABASE_URL`: the PostgreSQL database's internal connection string (use Render's database connection reference if available).
-   - `TRENDPILOT_DATA_DIR`: `/var/data`, exactly matching the disk mount path.
-   - `PUBLIC_BASE_URL`: the service's public `https://` URL, required for Instagram to fetch media.
-   - `TIMEZONE`: `Asia/Kolkata`.
-   - `AUTO_PUBLISH`: `false` unless automatic publishing of explicitly scheduled posts is intended.
-   - `SCHEDULER_ENABLED`: `false` until the local data migration finishes.
-   - Existing AI and Instagram credentials required by the features you use.
-4. Set the build command to `pip install -r backend/requirements.txt` and the start command to `uvicorn app:app --app-dir backend --host 0.0.0.0 --port $PORT`. Deploy and check `/api/health`; it should report `postgresql`.
-5. To retain images already on this computer, back up `data\trendpilot.db` and `outputs\` first. Generate a long random one-time token and temporarily set `MEDIA_MIGRATION_TOKEN` on Render. For the migration command, use the PostgreSQL **External Database URL** locally and temporarily allow your current public IP in the database's networking/access settings. Keep using the **Internal Database URL** in the Render web service. After redeploying with the migration token, run this in PowerShell from the project directory, filling the values locally (do not commit them):
-
-   ```powershell
-   $env:DATABASE_URL = "<Render PostgreSQL External Database URL>"
-   $env:PUBLIC_BASE_URL = "https://<your-render-service>.onrender.com"
-   $env:MEDIA_MIGRATION_TOKEN = "<same one-time token configured on Render>"
-   .venv\Scripts\python.exe backend\scripts\migrate_sqlite_to_postgres.py --source data\trendpilot.db
-   ```
-
-   The command copies all supported tables and IDs, including Suggested Posts and cached Instagram metrics, leaves conflicting PostgreSQL records unchanged, and uploads available local or remote post and suggestion images to the persistent disk. It does not modify the SQLite source. It is safe to rerun. Warnings identify any legacy image file that is no longer available locally.
-6. Confirm the migrated posts and images in the app, then remove `MEDIA_MIGRATION_TOKEN`, change `SCHEDULER_ENABLED` back to `true`, and redeploy. Remove the temporary database IP allow-list entry. Keep the local database and `outputs\` backup until verification is complete.
+Neon Free storage and transfer quotas also cover media bytes. Remove unused
+media and keep an eye on database storage use as Reel files can be large.
+`TRENDPILOT_DATA_DIR` is optional for local filesystem placement; it is not
+needed on the Render Free service.
 
 Local development needs no database or disk changes: leave `DATABASE_URL` and `TRENDPILOT_DATA_DIR` unset and continue using `run.bat`.

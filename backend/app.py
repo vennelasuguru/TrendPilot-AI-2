@@ -38,7 +38,7 @@ from post_utils import (
 )
 from recommendation import analyze_performance, prompt_context, rank_trends, topic_key
 import authentication
-import r2_storage
+import media_storage
 
 load_dotenv()
 
@@ -248,11 +248,21 @@ def connect():
     return c
 
 
+media_storage.configure(connect, USE_POSTGRES)
+
+
 def init_db():
     with connect() as c:
         if not USE_POSTGRES:
             c.execute("PRAGMA journal_mode=WAL")
             c.execute("PRAGMA synchronous=NORMAL")
+
+        blob_type = "BYTEA" if USE_POSTGRES else "BLOB"
+        c.execute(f"""CREATE TABLE IF NOT EXISTS media_blobs(
+            key TEXT PRIMARY KEY,
+            content {blob_type} NOT NULL,
+            updated_at TEXT NOT NULL
+        )""")
 
         c.execute("""
             CREATE TABLE IF NOT EXISTS trends(
@@ -1419,6 +1429,11 @@ def _post_image_is_valid(image_path):
             path = OUTPUTS / path.name
     else:
         return False
+    if not path.is_file():
+        try:
+            media_storage.ensure_local(path, OUTPUTS)
+        except Exception:
+            logger.exception("Post image restore from PostgreSQL failed")
     try:
         with Image.open(path) as image:
             image.verify()
@@ -2623,6 +2638,12 @@ def post_json(row, preserve_content=False):
 @app.on_event("startup")
 def startup():
     init_db()
+    if USE_POSTGRES:
+        stored, errors = media_storage.sync_tree(OUTPUTS, OUTPUTS)
+        if stored:
+            logger.info("Migrated %s local media file(s) into PostgreSQL.", stored)
+        if errors:
+            logger.error("Could not migrate %s local media file(s) into PostgreSQL.", len(errors))
     recovered_reels = recover_interrupted_reel_jobs()
     if recovered_reels:
         log("reel_recovery_summary", f"Recovered {recovered_reels} interrupted Reel job(s).")
@@ -2848,9 +2869,9 @@ def media(filename: str, request: Request, format: str = "original"):
         raise HTTPException(404)
     if not path.is_file():
         try:
-            r2_storage.ensure_local(path, OUTPUTS)
+            media_storage.ensure_local(path, OUTPUTS)
         except Exception as exc:
-            logger.exception("R2 media hydration failed")
+            logger.exception("PostgreSQL media restore failed")
             raise HTTPException(503, "Media storage is temporarily unavailable.") from exc
     if not path.is_file():
         raise HTTPException(404)
@@ -2909,10 +2930,10 @@ async def upload_migration_media(filename: str, request: Request):
             path.unlink(missing_ok=True)
         raise
     try:
-        r2_storage.upload_file(path, OUTPUTS)
+        media_storage.store_file(path, OUTPUTS)
     except Exception as exc:
         path.unlink(missing_ok=True)
-        logger.exception("R2 image upload failed")
+        logger.exception("PostgreSQL image persistence failed")
         raise HTTPException(503, "Media storage is temporarily unavailable.") from exc
     return {"ok": True, "image_url": f"/media/{filename}"}
 
@@ -2936,6 +2957,17 @@ def _reel_folder(user_id: str, reel_id: int) -> Path:
 
 def _reel_view(row: dict, user_id: str) -> dict:
     result = dict(row)
+    expected_folder = _reel_folder(user_id, result.get("id")).resolve()
+    for column in ("video_path", "voiceover_path", "subtitles_path", "final_video_path", "thumbnail_path"):
+        value = result.get(column)
+        if not value:
+            continue
+        path = Path(value).resolve()
+        if path.parent == expected_folder and not path.is_file():
+            try:
+                media_storage.ensure_local(path, OUTPUTS)
+            except Exception:
+                logger.exception("Reel media restore from PostgreSQL failed")
     result["hashtags"] = json.loads(result.get("hashtags") or "[]")
     result.pop("owner_user_id", None)
     verified_video = result.get("provider") == "verified_free_ai_video"
@@ -3173,6 +3205,7 @@ def _generate_reel_artifacts(user_id: str, reel_id: int, topic: str, source_cont
                     scene_signatures.add(signature)
                     saved_image = folder / f"scene-{index + 1}{image_path.suffix or '.jpg'}"
                     shutil.copy2(image_path, saved_image)
+                    media_storage.store_file(saved_image, OUTPUTS)
                     scene["image_path"] = str(saved_image.resolve())
                     generated_images += 1
                     with connect() as c:
@@ -3186,10 +3219,12 @@ def _generate_reel_artifacts(user_id: str, reel_id: int, topic: str, source_cont
                 c.execute("UPDATE reel_suggestions SET scenes_json=?,updated_at=? WHERE id=? AND owner_user_id=?",
                           (json.dumps(scenes), now().isoformat(), reel_id, user_id))
             voice = reel_tools.generate_voiceover(assets["narration"], folder / "voiceover.wav")
+            media_storage.store_file(voice, OUTPUTS)
             narration_duration = reel_tools.wav_duration(voice)
             source_path = reel_tools.create_motion_video(
                 topic, scenes, folder / "source.mp4", duration=narration_duration,
             )
+            media_storage.store_file(source_path, OUTPUTS)
             with connect() as c:
                 c.execute("UPDATE reel_suggestions SET video_path=?,updated_at=? WHERE id=? AND owner_user_id=? AND status='processing'",
                           (str(source_path), now().isoformat(), reel_id, user_id))
@@ -3443,6 +3478,12 @@ async def import_colab_reel_video(
             raise
         raise HTTPException(422, f"Video validation failed: {exc}") from exc
     temporary.replace(final)
+    try:
+        media_storage.store_file(final, OUTPUTS)
+    except Exception as exc:
+        final.unlink(missing_ok=True)
+        logger.exception("Imported Reel persistence to PostgreSQL failed")
+        raise HTTPException(503, "Media storage is temporarily unavailable.") from exc
     with connect() as c:
         updated = c.execute(
             """UPDATE reel_suggestions SET video_prompt=?,caption=?,hashtags=?,video_path=?,
@@ -3623,9 +3664,9 @@ def delete_reel_suggestion(reel_id: int, user=Depends(require_user)):
         raise HTTPException(409, "Unlink or cancel the scheduled post before deleting this Reel.")
     folder = _reel_folder(current_owner, reel_id)
     try:
-        r2_storage.delete_tree(folder, OUTPUTS)
+        media_storage.delete_tree(folder, OUTPUTS)
     except Exception as exc:
-        logger.exception("R2 Reel deletion failed")
+        logger.exception("PostgreSQL Reel media deletion failed")
         raise HTTPException(503, "Media storage is temporarily unavailable.") from exc
     with connect() as c:
         c.execute("DELETE FROM reel_suggestions WHERE id=? AND owner_user_id=?", (reel_id, current_owner))
@@ -3643,6 +3684,8 @@ def _process_reel_files(user_id: str, reel_id: int, voice_path: str | Path | Non
     source_path = Path(reel["video_path"] or "")
     folder = _reel_folder(user_id, reel_id)
     try:
+        if not source_path.is_file():
+            media_storage.ensure_local(source_path, OUTPUTS)
         reel_tools.validate_video(source_path)
         voice = Path(voice_path) if voice_path else reel_tools.generate_voiceover(reel["narration"], folder / "voiceover.wav")
         narration_duration = reel_tools.wav_duration(voice)
@@ -3651,7 +3694,9 @@ def _process_reel_files(user_id: str, reel_id: int, voice_path: str | Path | Non
         final = reel_tools.process_video(source_path, voice, subtitles, folder / "final.mp4")
         reel_tools.validate_video(final, require_audio=True)
         thumbnail = reel_tools.create_thumbnail(final, folder / "thumbnail.jpg")
-        r2_storage.sync_tree(folder, OUTPUTS)
+        _, storage_errors = media_storage.sync_tree(folder, OUTPUTS, replace_existing=True)
+        if storage_errors:
+            raise RuntimeError(f"Could not persist {len(storage_errors)} Reel media file(s) to PostgreSQL.")
         with connect() as c:
             c.execute(
                 """UPDATE reel_suggestions SET voiceover_path=?,subtitles_path=?,final_video_path=?,thumbnail_path=?,
@@ -3693,10 +3738,16 @@ def regenerate_reel_voiceover(reel_id: int, user=Depends(require_user)):
     def worker():
         try:
             folder = _reel_folder(current_owner, reel_id)
+            source = Path(reel["video_path"])
+            if not source.is_file():
+                media_storage.ensure_local(source, OUTPUTS)
             voice = reel_tools.generate_voiceover(reel["narration"], folder / "voiceover.wav")
             subtitles = reel_tools.write_subtitles(reel["narration"], folder / "subtitles.srt",
                                                    duration=reel_tools.wav_duration(voice))
-            final = reel_tools.process_video(reel["video_path"], voice, subtitles, folder / "final.mp4")
+            final = reel_tools.process_video(source, voice, subtitles, folder / "final.mp4")
+            _, storage_errors = media_storage.sync_tree(folder, OUTPUTS, replace_existing=True)
+            if storage_errors:
+                raise RuntimeError(f"Could not persist {len(storage_errors)} Reel media file(s) to PostgreSQL.")
             with connect() as c:
                 c.execute("UPDATE reel_suggestions SET voiceover_path=?,subtitles_path=?,final_video_path=?,status='ready_for_review',error=NULL,updated_at=? WHERE id=? AND owner_user_id=?",
                           (str(voice), str(subtitles), str(final), now().isoformat(), reel_id, current_owner))
@@ -3723,7 +3774,10 @@ def schedule_reel_suggestion(reel_id: int, payload: dict, user=Depends(require_u
         raise HTTPException(409, "Explicitly approve this Reel before scheduling it.")
     if reel.get("linked_post_id"):
         raise HTTPException(409, "This Reel is already scheduled.")
-    if not reel.get("final_video_path") or not Path(reel["final_video_path"]).is_file():
+    final_path = Path(reel.get("final_video_path") or "")
+    if final_path and not final_path.is_file():
+        media_storage.ensure_local(final_path, OUTPUTS)
+    if not reel.get("final_video_path") or not final_path.is_file():
         raise HTTPException(409, "The processed Reel video is missing.")
     try:
         selected = datetime.fromisoformat(str(payload.get("scheduled_at") or ""))
@@ -3785,9 +3839,9 @@ def get_reel_video(reel_id: int, kind: str = "final", user=Depends(require_user)
     expected_parent = _reel_folder(current_owner, reel_id).resolve()
     if path and path.parent == expected_parent and not path.is_file():
         try:
-            r2_storage.ensure_local(path, OUTPUTS)
+            media_storage.ensure_local(path, OUTPUTS)
         except Exception as exc:
-            logger.exception("R2 Reel hydration failed")
+            logger.exception("PostgreSQL Reel media restore failed")
             raise HTTPException(503, "Media storage is temporarily unavailable.") from exc
     if not path or path.parent != expected_parent or not path.is_file():
         raise HTTPException(404, "Reel media is not available.")
@@ -3808,9 +3862,9 @@ def public_reel_media(reel_id: int, owner: str, expires: str, signature: str):
     path = Path(row["final_video_path"]).resolve()
     if path.parent == _reel_folder(owner, reel_id).resolve() and not path.is_file():
         try:
-            r2_storage.ensure_local(path, OUTPUTS)
+            media_storage.ensure_local(path, OUTPUTS)
         except Exception as exc:
-            logger.exception("R2 Reel hydration failed")
+            logger.exception("PostgreSQL Reel media restore failed")
             raise HTTPException(503, "Media storage is temporarily unavailable.") from exc
     if path.parent != _reel_folder(owner, reel_id).resolve() or not path.is_file():
         raise HTTPException(404)
@@ -3837,6 +3891,7 @@ def health():
         "ok": True,
         "app": "TrendPilot AI 2.0",
         "database": "postgresql" if USE_POSTGRES else "sqlite",
+        "media_storage": "postgresql_bytea" if media_storage.enabled() else "local_filesystem",
         "time": now().isoformat(),
         "timezone": str(TZ),
         "publishing": publishing_status(),
@@ -6022,10 +6077,10 @@ async def import_generated_image_zip(
             path = OUTPUTS / image["stored_name"]
             path.write_bytes(image["data"])
             try:
-                r2_storage.upload_file(path, OUTPUTS)
+                media_storage.store_file(path, OUTPUTS)
             except Exception as exc:
                 path.unlink(missing_ok=True)
-                logger.exception("R2 imported image upload failed")
+                logger.exception("PostgreSQL imported image persistence failed")
                 raise HTTPException(503, "Media storage is temporarily unavailable.") from exc
             written.append(path)
 
