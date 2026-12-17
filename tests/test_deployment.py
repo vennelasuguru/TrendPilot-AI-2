@@ -1,5 +1,7 @@
 import os
+import json
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -7,6 +9,31 @@ import app
 
 
 class DeploymentConfigurationTests(unittest.TestCase):
+    def test_render_backend_builds_the_existing_backend_directory(self):
+        root = Path(__file__).resolve().parents[1]
+        blueprint = (root / "render.yaml").read_text(encoding="utf-8")
+
+        self.assertIn("name: trendpilot-ai", blueprint)
+        self.assertIn("buildCommand: pip install -r backend/requirements.txt", blueprint)
+        self.assertIn("startCommand: uvicorn app:app --app-dir backend --host 0.0.0.0 --port $PORT", blueprint)
+        self.assertIn("healthCheckPath: /api/health", blueprint)
+        self.assertIn('value: "false"', blueprint)
+        for required_secret in (
+            "DATABASE_URL", "AI_API_KEY", "CLOUDFLARE_ACCOUNT_ID",
+            "CLOUDFLARE_API_TOKEN", "TOKEN_ENCRYPTION_KEY", "META_APP_ID",
+            "META_APP_SECRET", "META_LOGIN_CONFIG_ID",
+        ):
+            with self.subTest(secret=required_secret):
+                self.assertIn(f"key: {required_secret}\n        sync: false", blueprint)
+
+    def test_vercel_rewrites_use_this_projects_render_service(self):
+        root = Path(__file__).resolve().parents[1]
+        destination = "https://trendpilot-ai-2-gexk.onrender.com/$1"
+        for config_path in (root / "vercel.json", root / "frontend" / "vercel.json"):
+            with self.subTest(config=str(config_path.relative_to(root))):
+                config = json.loads(config_path.read_text(encoding="utf-8"))
+                self.assertEqual(config["rewrites"][0]["destination"], destination)
+
     def test_neon_url_without_query_gets_tls_required(self):
         url = app.normalize_database_url(
             "postgresql://user:password@ep-example.us-east-2.aws.neon.tech/db"

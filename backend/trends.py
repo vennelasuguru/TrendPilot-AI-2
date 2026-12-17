@@ -3,12 +3,14 @@ import requests
 import re
 import html
 import time
+import ipaddress
 from difflib import SequenceMatcher
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlsplit
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 GOOGLE_TRENDS = "https://trends.google.com/trending/rss?geo=IN"
 NEWS_SEARCHES = (
+    ("Artificial intelligence", 'AI OR "artificial intelligence" OR "machine learning" OR ChatGPT OR Gemini OR Claude'),
     ("AI development tools", 'Cursor OR "GitHub Copilot" OR "AI coding" OR "AI agents" OR "Claude Code" OR "ChatGPT coding" OR "Claude coding"'),
     ("Programming", 'Python OR JavaScript OR TypeScript OR "C++" OR Golang OR Rust OR Java'),
     ("Web development", 'React OR Angular OR "Next.js" OR "Node.js" OR Django OR "Spring Boot"'),
@@ -16,6 +18,9 @@ NEWS_SEARCHES = (
     ("DevOps", 'Docker OR Kubernetes OR Jenkins OR "CI/CD" OR Terraform'),
     ("Databases", 'MySQL OR PostgreSQL OR MongoDB OR Redis'),
     ("Cybersecurity", 'OWASP OR "application security" OR "software vulnerability" OR "software vulnerabilities"'),
+    ("Robotics", 'robotics OR humanoid robots OR "industrial robots"'),
+    ("Semiconductors", 'semiconductors OR chipmakers OR "chip fabrication" OR "semiconductor industry"'),
+    ("Tech startups", '"technology startup" OR "tech startup" OR "AI startup" OR "software startup"'),
     ("IT industry updates", '"software engineering" OR "developer tools" OR "enterprise software" OR "engineering innovation"'),
 )
 NEWS_FEEDS = [
@@ -28,28 +33,51 @@ NEWS_FEEDS = [
     for group, query in NEWS_SEARCHES
 ]
 
-# A headline must name a software/IT technology or describe software work.
-# Generic mentions of AI, major technology companies, or product launches alone
-# do not qualify.
+# Trends are deliberately limited to the technology subjects requested by the
+# user. Broad non-technology categories are rejected before allowlist matching.
+_NON_TECH_TOPIC = re.compile(
+    r"\b(?:politic(?:s|al)?|election|campaign|parliament|senate|congress|"
+    r"politician|candidate|ballot|voting|vote|president|prime minister|government|minister|"
+    r"movie|film|celebrity|actor|actress|singer|album|concert|music|entertainment|"
+    r"television|TV series|reality show|video games?|gaming|streaming show|"
+    r"sports?|cricket|football|soccer|basketball|tennis|golf|match|"
+    r"tournament|championship|olympics|ipl|nba|fashion|beauty|recipe|"
+    r"cooking|restaurant|travel|tourism|horoscope|zodiac|wedding|"
+    r"relationship|lifestyle|wellness|weight loss|real estate|weather|"
+    r"fitness|yoga|skincare|makeup|home decor|dating|holiday|vacation|diet)\b",
+    re.IGNORECASE,
+)
+
 _TOPIC_CATEGORIES = (
+    ("AI in software development", r"\b(?:Cursor(?: AI| editor)?|GitHub Copilot|Claude Code|AI coding assistants?|AI agents?)\b|\b(?:ChatGPT|Claude)\b.*\b(?:coding|code|developer|programming|software)\b|\b(?:coding|code|developer|programming|software)\b.*\b(?:ChatGPT|Claude)\b"),
+    ("Artificial intelligence", r"\b(?:artificial intelligence|generative AI|GenAI|AI model|AI system|AI startup|AI chip|AI research|AI agent|large language models?|LLMs?)\b|\bAI\b"),
+    ("Machine learning", r"\b(?:machine learning|deep learning|neural networks?|ML models?)\b"),
+    ("ChatGPT", r"\b(?:ChatGPT|GPT[- ]?[345]\b|OpenAI o[1-9])\b"),
+    ("Gemini", r"\b(?:Google Gemini|Gemini AI|Gemini model|Gemini assistant|Gemini)\b"),
+    ("Claude", r"\b(?:Claude(?: Code| AI| model| Sonnet| Opus| assistant)?|Anthropic)\b"),
     ("Programming languages", r"\b(?:Python|JavaScript|TypeScript|Java|Rust|Kotlin|Golang)\b|(?<!\w)C\+\+(?![A-Za-z])|\bGo\s+(?:language|programming|\d+\.\d+)\b"),
+    ("Software development", r"\b(?:software development|software engineering|software release|software update|programming|coding|open.source software|SaaS)\b"),
     ("Mobile development", r"\b(?:Flutter|React Native|Android(?: development| developers?| SDK| platform)|Kotlin)\b"),
     ("Web development", r"\b(?:React\.js|React framework|Angular|Next\.js|Node\.js|Django|Spring Boot)\b|\bReact\b(?!\s+to\b).*\b(?:JavaScript|web|framework|frontend|front-end|component|developer|\d+)\b|\b(?:JavaScript|web|framework|frontend|front-end|component|developer)\b.*\bReact\b|\bReact\b(?!\s+to\b)"),
-    ("AI in software development", r"\b(?:Cursor(?: AI| editor)?|GitHub Copilot|Claude Code|AI coding assistants?|AI agents?)\b|\b(?:ChatGPT|Claude)\b.*\b(?:coding|code|developer|programming|software)\b|\b(?:coding|code|developer|programming|software)\b.*\b(?:ChatGPT|Claude)\b"),
-    ("Cloud computing", r"\b(?:AWS|Amazon Web Services|Microsoft Azure|Azure|Google Cloud|cloud computing)\b"),
-    ("DevOps", r"\b(?:Docker|Kubernetes|Jenkins|CI/CD|Terraform|DevOps)\b"),
-    ("Databases", r"\b(?:MySQL|PostgreSQL|MongoDB|Redis)\b"),
+    ("Cloud computing", r"\b(?:AWS|Amazon Web Services|Microsoft Azure|Azure|Google Cloud|cloud computing|cloud platform)\b"),
+    ("DevOps", r"\b(?:Docker|Kubernetes|Jenkins|CI/CD|Terraform|DevOps|cloud.native)\b"),
+    ("Databases", r"\b(?:PostgreSQL|MySQL|MongoDB|Redis|database software|database platform)\b"),
     ("Software testing", r"\b(?:Selenium|Playwright|Cypress|automation testing|software testing)\b"),
-    ("Cybersecurity", r"\b(?:application security|OWASP|software vulnerabilities|software vulnerability|cybersecurity)\b"),
-    ("Software architecture", r"\b(?:microservices|REST APIs?|GraphQL|system design)\b"),
-    ("IT industry updates", r"\b(?:software engineering|software development|developer tools?|enterprise software|engineering innovations?|software (?:company )?product launches?)\b|\b(?:Microsoft|Google|Amazon|OpenAI|GitHub|Atlassian|JetBrains|Oracle)\b.*\b(?:developer|software|cloud|API|enterprise|coding|engineering|database|security)\b"),
+    ("Software architecture", r"\b(?:microservices|REST APIs?|GraphQL|system design|API architecture)\b"),
+    ("Cybersecurity", r"\b(?:cybersecurity|cyber security|application security|OWASP|software vulnerabilities|software vulnerability|ransomware|malware|phishing|data breach|zero.day|cyberattack|infosec)\b"),
+    ("Robotics", r"\b(?:robotics|robots?|humanoid robot|industrial robot|robotic systems?)\b"),
+    ("Semiconductors", r"\b(?:semiconductors?|chip fabrication|chipmakers?|chip foundr(?:y|ies)|silicon wafers?|semiconductor industry|semiconductor startup)\b"),
+    ("Tech startups", r"\b(?:(?:technology|tech|software|AI|robotics|semiconductor) startups?|startups?\b.{0,45}\b(?:technology|software|AI|robotics|semiconductor))\b"),
+    ("IT industry updates", r"\b(?:enterprise software|engineering innovations?|software (?:company )?product launches?)\b|\b(?:Microsoft|Google|Amazon|OpenAI|GitHub|Atlassian|JetBrains|Oracle)\b.*\b(?:developer|software|cloud|API|enterprise|coding|engineering|database|security)\b"),
 )
 
 
 def topic_category(topic):
-    """Return the allowed software/IT category for a relevant headline."""
+    """Return an allowed technology category, rejecting unrelated story topics."""
     title = clean(topic)
-    if not title:
+    if not title or _NON_TECH_TOPIC.search(title):
+        return None
+    if re.search(r"\b(?:chatgpt|gemini|claude)\b.*\b(?:popular|celebrity|student craze|horoscope)\b", title, re.I):
         return None
     for category, pattern in _TOPIC_CATEGORIES:
         if re.search(pattern, title, flags=re.IGNORECASE):
@@ -67,7 +95,8 @@ def filter_software_it_topics(topics):
     for item in topics:
         row = dict(item)
         category = topic_category(row.get("topic", ""))
-        if category:
+        link = str(row.get("url") or "").strip()
+        if category and (not link or valid_article_url(link)):
             row["category"] = category
             filtered.append(row)
     return filtered
@@ -146,13 +175,25 @@ def diversify_topics(items, limit=150):
             seen_urls.add(url)
 
     categories = [
+        "Artificial intelligence",
+        "Machine learning",
+        "ChatGPT",
+        "Gemini",
+        "Claude",
         "AI in software development",
+        "Software development",
         "Programming languages",
         "Web development",
         "Cloud computing",
         "DevOps",
         "Databases",
+        "Software testing",
+        "Software architecture",
+        "Databases",
         "Cybersecurity",
+        "Robotics",
+        "Semiconductors",
+        "Tech startups",
         "IT industry updates",
         "Software testing",
         "Mobile development",
@@ -201,6 +242,29 @@ def clean(value):
         " ",
         html.unescape(re.sub(r"<[^>]+>", "", value or ""))
     ).strip()
+
+
+def valid_article_url(value):
+    """Only retain absolute web article links suitable for source attribution."""
+    try:
+        parsed = urlsplit(str(value or "").strip())
+        hostname = (parsed.hostname or "").casefold().rstrip(".")
+        port = parsed.port
+        if (parsed.scheme.casefold() not in ("http", "https") or not hostname
+                or parsed.username or parsed.password
+                or hostname == "localhost" or hostname.endswith(".local")):
+            return False
+        try:
+            if not ipaddress.ip_address(hostname).is_global:
+                return False
+        except ValueError:
+            if "." not in hostname:
+                return False
+        return port is None or 1 <= port <= 65535
+    except ValueError:
+        return False
+
+
 def fetch_feed(session, url):
     response = session.get(url, timeout=(10, 30))
     response.raise_for_status()
@@ -223,7 +287,8 @@ def discover_trends():
             for entry in parsed.entries[:50]:
                 title = clean(entry.get("title", ""))
                 category = topic_category(title)
-                if not category:
+                article_url = str(entry.get("link") or "").strip()
+                if not category or not valid_article_url(article_url):
                     continue
                 popularity = _popularity_value(entry) if source == "Google Trends India" else None
                 items.append({
@@ -231,7 +296,7 @@ def discover_trends():
                     "summary": clean(entry.get("summary") or entry.get("description") or "")[:4000],
                     "display_title": display_title(title),
                     "source": source,
-                    "url": entry.get("link", ""),
+                    "url": article_url,
                     "score": popularity,
                     "popularity": popularity,
                     "popularity_source": "Google Trends reported approximate traffic" if popularity is not None else None,

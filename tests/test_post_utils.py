@@ -63,6 +63,20 @@ class PostHashtagTests(unittest.TestCase):
             self.assertEqual(post["hashtags"], ["AI"])
             self.assertEqual(post["image_url"], "/media/post.png")
 
+    def test_published_post_serialization_preserves_instagram_identity_and_url(self):
+        post = app.post_json({
+            "id": 44,
+            "status": "published",
+            "instagram_id": "existing-instagram-media-id",
+            "instagram_permalink": "https://www.instagram.com/p/existing/",
+            "caption": "Published caption",
+            "hashtags": "[]",
+            "image_path": "/media/published.jpg",
+        })
+        self.assertEqual(post["status"], "published")
+        self.assertEqual(post["instagram_id"], "existing-instagram-media-id")
+        self.assertEqual(post["instagram_permalink"], "https://www.instagram.com/p/existing/")
+
     def test_calendar_serialization_preserves_caption_and_all_hashtags(self):
         post = app.post_json({
             "id": 1,
@@ -379,6 +393,32 @@ class PostNowWorkflowTests(unittest.TestCase):
 
 
 class CalendarPersistenceTests(unittest.TestCase):
+    def test_failed_post_without_recorded_approval_cannot_be_scheduled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(app, "DB", Path(directory) / "unapproved-failure.db"):
+                app.init_db()
+                with app.connect() as connection:
+                    connection.execute(
+                        "INSERT INTO posts(status,created_at,owner_user_id) VALUES(?,?,?)",
+                        ("failed", app.now().isoformat(), "test-user"),
+                    )
+
+                with self.assertRaises(HTTPException) as error:
+                    app.reschedule(
+                        1,
+                        {"scheduled_at": (app.now() + timedelta(days=1)).isoformat()},
+                        TEST_USER,
+                    )
+
+                with app.connect() as connection:
+                    row = connection.execute(
+                        "SELECT status,scheduled_at FROM posts WHERE id=1"
+                    ).fetchone()
+
+            self.assertEqual(error.exception.status_code, 409)
+            self.assertEqual(row["status"], "failed")
+            self.assertIsNone(row["scheduled_at"])
+
     def test_calendar_only_contains_upcoming_posts_and_keeps_published_history(self):
         with tempfile.TemporaryDirectory() as directory:
             outputs = Path(directory) / "outputs"
@@ -697,8 +737,8 @@ class CalendarPersistenceTests(unittest.TestCase):
                         connection.execute(
                             """
                             INSERT INTO posts(
-                                topic,caption,hashtags,image_path,status,created_at,owner_user_id
-                            ) VALUES(?,?,?,?,?,?,?)
+                                topic,caption,hashtags,image_path,status,created_at,owner_user_id,approved_at
+                            ) VALUES(?,?,?,?,?,?,?,?)
                             """,
                             (
                                 "Calendar test",
@@ -708,6 +748,7 @@ class CalendarPersistenceTests(unittest.TestCase):
                                 "approved",
                                 app.now().isoformat(),
                                 "test-user",
+                                app.now().isoformat(),
                             ),
                         )
 

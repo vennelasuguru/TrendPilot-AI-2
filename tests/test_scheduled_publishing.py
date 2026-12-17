@@ -87,12 +87,24 @@ class ScheduledPublishingTests(unittest.TestCase):
             if call.kwargs.get("id") == "publisher"
         )
         self.assertEqual(publisher_job.kwargs["next_run_time"], startup_time)
+        technology_recovery = next(
+            call for call in scheduler.add_job.call_args_list
+            if call.kwargs.get("id") == "technology_generation_recovery"
+        )
+        self.assertEqual(technology_recovery.args[0], app.recover_technology_generation)
+        self.assertEqual(technology_recovery.args[1], "interval")
+        self.assertGreaterEqual(technology_recovery.kwargs["minutes"], 15)
 
     def test_restart_does_not_retry_failed_posts(self):
         self._insert_post(1)
         self._insert_post(2)
         self._insert_post(3, status="failed")
         self._insert_post(4, status="published")
+        with app.connect() as connection:
+            connection.execute(
+                "UPDATE posts SET instagram_id=?,published_at=? WHERE id=4",
+                ("existing-instagram-media-id", self.current.isoformat()),
+            )
         published_ids = []
 
         def publish(post, **_kwargs):
@@ -108,7 +120,7 @@ class ScheduledPublishingTests(unittest.TestCase):
         self.assertEqual(published_ids, [1, 2])
         with app.connect() as connection:
             rows = connection.execute(
-                "SELECT id,status,scheduled_at FROM posts ORDER BY id"
+                "SELECT id,status,scheduled_at,instagram_id,published_at FROM posts ORDER BY id"
             ).fetchall()
         self.assertEqual([row["status"] for row in rows], [
             "published", "published", "failed", "published"
@@ -117,6 +129,9 @@ class ScheduledPublishingTests(unittest.TestCase):
             rows[0]["scheduled_at"],
             (self.current - timedelta(hours=1)).isoformat(),
         )
+        self.assertEqual(rows[3]["status"], "published")
+        self.assertEqual(rows[3]["instagram_id"], "existing-instagram-media-id")
+        self.assertEqual(rows[3]["published_at"], self.current.isoformat())
         calendar = app.calendar_posts(
             self.current.date().isoformat(),
             self.current.date().isoformat(),
@@ -127,6 +142,58 @@ class ScheduledPublishingTests(unittest.TestCase):
             sum(row["status"] == "published" for row in rows),
             3,
         )
+
+    def test_pending_and_rejected_posts_never_enter_automatic_publishing(self):
+        self._insert_post(1, status="pending_approval")
+        self._insert_post(2, status="rejected")
+        with app.connect() as connection:
+            connection.execute(
+                "UPDATE posts SET rejected_at=? WHERE id=2",
+                (self.current.isoformat(),),
+            )
+        published_ids = []
+        patches = self._publisher_mocks(
+            lambda post, **_kwargs: published_ids.append(post["id"])
+        )
+        with patches[0], patches[1], patches[2], patches[3], patches[4]:
+            app.publish_due()
+
+        self.assertEqual(published_ids, [])
+        with app.connect() as connection:
+            rows = connection.execute(
+                "SELECT id,status FROM posts ORDER BY id"
+            ).fetchall()
+        self.assertEqual([(row["id"], row["status"]) for row in rows], [
+            (1, "pending_approval"), (2, "rejected")
+        ])
+
+    def test_rejected_post_cannot_be_manually_published_or_rescheduled(self):
+        self._insert_post(1, status="rejected")
+        with app.connect() as connection:
+            connection.execute(
+                "UPDATE posts SET rejected_at=?,scheduled_at=NULL WHERE id=1",
+                (self.current.isoformat(),),
+            )
+        with patch.object(
+            app, "account_for_owner", return_value={"access_token": "", "ig_user_id": ""}
+        ):
+            with self.assertRaises(app.HTTPException) as publish_error:
+                app.publish_now_immediately(1, {"user_id": "test-user"})
+        with self.assertRaises(app.HTTPException) as schedule_error:
+            app.reschedule(
+                1,
+                {"scheduled_at": (self.current + timedelta(days=1)).isoformat()},
+                {"user_id": "test-user"},
+            )
+
+        self.assertEqual(publish_error.exception.status_code, 409)
+        self.assertEqual(schedule_error.exception.status_code, 409)
+        with app.connect() as connection:
+            post = connection.execute(
+                "SELECT status,scheduled_at FROM posts WHERE id=1"
+            ).fetchone()
+        self.assertEqual(post["status"], "rejected")
+        self.assertIsNone(post["scheduled_at"])
 
     def test_scheduled_post_waits_until_its_configured_time(self):
         scheduled_at = self.current + timedelta(minutes=2)

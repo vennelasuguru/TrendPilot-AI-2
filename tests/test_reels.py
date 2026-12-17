@@ -44,7 +44,7 @@ class ReelToolsTests(unittest.TestCase):
     def test_video_provider_stays_lightweight_and_hardware_probe_loads_no_model(self):
         with patch.object(reels.shutil, "which", return_value=None):
             report = reels.hardware_report()
-        self.assertEqual(reels.select_video_provider(report), "verified_free_ai_video")
+        self.assertEqual(reels.select_video_provider(report), "local_flux_ffmpeg_motion")
         self.assertFalse(report["cuda_available"])
         self.assertIn("Colab", report["local_video_model"])
 
@@ -176,7 +176,7 @@ class ReelToolsTests(unittest.TestCase):
         state.json.return_value = {"status_code": "FINISHED"}
         published = Mock(ok=True)
         published.json.return_value = {"id": "instagram-media-9"}
-        with patch.dict("os.environ", {"META_API_VERSION": "v26.0"}), \
+        with patch.dict("os.environ", {"META_API_VERSION": "v26.0", "PUBLIC_BASE_URL": "https://example.test"}), \
                 patch.object(publisher.requests, "post", side_effect=[container, published]) as post, \
                 patch.object(publisher.requests, "get", return_value=state):
             result = publisher.publish_post(
@@ -340,7 +340,9 @@ class ReelWorkflowTests(unittest.TestCase):
                      "Planning those pieces together determines whether an electric ferry service works reliably.")
         assets = {"narration": narration, "caption": topic, "hashtags": ["Ferries"], "video_prompt": topic,
                   "scenes": [{"description": f"Solar ferry terminal scene {i}", "image_prompt": f"Photorealistic solar ferry terminal view {i}"} for i in range(4)]}
-        with patch.object(app.reel_tools, "generate_reel_assets", return_value=assets), patch.object(app, "create_reel_image", side_effect=fake_flux):
+        with patch.object(app.reel_tools, "generate_reel_assets", return_value=assets), \
+                patch.object(app, "_reel_generation_status", return_value=(True, "")), \
+                patch.object(app, "create_reel_image", side_effect=fake_flux):
             app._generate_reel_artifacts(
                 self.user["user_id"], self.reel_id,
                 "Coastal city opens a new solar ferry terminal", "RSS trend",
@@ -348,11 +350,14 @@ class ReelWorkflowTests(unittest.TestCase):
 
         with app.connect() as connection:
             row = connection.execute(
-                "SELECT status,final_video_path,scenes_json FROM reel_suggestions WHERE id=?",
+                "SELECT * FROM reel_suggestions WHERE id=?",
                 (self.reel_id,),
             ).fetchone()
         self.assertEqual(row["status"], "ready_for_review")
+        self.assertEqual(row["provider"], "local_flux_ffmpeg_motion")
         self.assertTrue(Path(row["final_video_path"]).is_file())
+        preview = app._reel_view(dict(row), self.user["user_id"])
+        self.assertTrue(preview["video_url"].endswith("/video?kind=final"))
         with app.connect() as connection:
             thumbnail = connection.execute("SELECT thumbnail_path FROM reel_suggestions WHERE id=?", (self.reel_id,)).fetchone()["thumbnail_path"]
         self.assertTrue(Path(thumbnail).is_file())
@@ -374,7 +379,7 @@ class ReelWorkflowTests(unittest.TestCase):
         with self.assertRaises(HTTPException):
             app.approve_reel_suggestion(self.reel_id, self.user)
         with app.connect() as connection:
-            connection.execute("UPDATE reel_suggestions SET provider='verified_free_ai_video' WHERE id=?", (self.reel_id,))
+            connection.execute("UPDATE reel_suggestions SET provider='local_flux_ffmpeg_motion' WHERE id=?", (self.reel_id,))
         result = app.approve_reel_suggestion(self.reel_id, self.user)
         self.assertEqual(result["status"], "scheduled")
         with app.connect() as connection:

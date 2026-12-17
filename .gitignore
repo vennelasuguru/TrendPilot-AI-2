@@ -32,3 +32,5 @@ data/
 # Editor backup files
 *.bak
 *.before_single_post_fix
+.vercel
+.env*

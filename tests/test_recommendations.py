@@ -862,8 +862,11 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
         )
         suggestions = app.list_suggested_posts(TEST_USER)
 
-        self.assertEqual(dashboard["posts"], [])
-        self.assertEqual(dashboard["counts"]["total"], 0)
+        self.assertEqual(
+            [post["topic"] for post in dashboard["posts"]],
+            ["Broken scheduled post"],
+        )
+        self.assertEqual(dashboard["counts"]["total"], 1)
         self.assertEqual(calendar["posts"], [])
         self.assertEqual(suggestions["suggestions"], [])
 

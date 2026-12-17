@@ -8,6 +8,7 @@ import requests
 import io
 import json
 import base64
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 from dotenv import load_dotenv
@@ -22,10 +23,26 @@ CF_MODEL = "@cf/black-forest-labs/flux-1-schnell"
 class CloudflareImageGenerationError(RuntimeError):
     """A safe, classified Cloudflare image error for bounded caller retries."""
 
-    def __init__(self, message, *, status_code=None, permanent=False):
+    def __init__(self, message, *, status_code=None, permanent=False, provider_code=None):
         super().__init__(message)
         self.status_code = status_code
         self.permanent = permanent
+        self.provider_code = provider_code
+
+
+def _cloudflare_error(response, api_token):
+    """Extract a safe Cloudflare error code/message without leaking credentials."""
+    code = None
+    message = "Cloudflare rejected the image request."
+    try:
+        errors = response.json().get("errors") or []
+        if errors:
+            code = errors[0].get("code")
+            message = str(errors[0].get("message") or message)[:400]
+    except (ValueError, AttributeError, TypeError):
+        pass
+    message = message.replace(api_token, "[redacted]")
+    return code, message
 
 
 def stable_diffusion_dimensions(image_format="portrait"):
@@ -89,30 +106,48 @@ def cloudflare_flux_image(prompt, topic="", image_format="portrait"):
         "https://api.cloudflare.com/client/v4/accounts/"
         f"{account_id}/ai/run/{CF_MODEL}"
     )
-    response = requests.post(
-        endpoint,
-        headers={"Authorization": f"Bearer {api_token}", "Content-Type": "application/json"},
-        json={
-            "prompt": _topic_specific_image_prompt(prompt, topic),
-            "steps": 4,
-        },
-        timeout=(15, 120),
-    )
-    if response.status_code == 429:
+    response = None
+    for attempt in range(2):
+        response = requests.post(
+            endpoint,
+            headers={"Authorization": f"Bearer {api_token}", "Content-Type": "application/json"},
+            json={
+                "prompt": _topic_specific_image_prompt(prompt, topic),
+                "steps": 4,
+            },
+            timeout=(15, 120),
+        )
+        if response.status_code != 429:
+            break
+        code, message = _cloudflare_error(response, api_token)
+        # Workers AI 3036 means the daily allocation is spent. 3040 is
+        # temporary capacity pressure; retry once, honoring a short Retry-After.
+        if str(code) == "3036" or "daily free allocation" in message.casefold():
+            raise CloudflareImageGenerationError(
+                "Cloudflare Workers AI daily free allocation is exhausted (error 3036). "
+                "Image generation will resume after the UTC reset or an account upgrade.",
+                status_code=429, permanent=True, provider_code=code,
+            )
+        transient_capacity = str(code) == "3040" or "capacity" in message.casefold()
+        if attempt == 0 and transient_capacity:
+            retry_after = response.headers.get("Retry-After", "1") if hasattr(response, "headers") else "1"
+            try:
+                delay = min(30.0, max(0.0, float(retry_after)))
+            except (TypeError, ValueError):
+                try:
+                    retry_at = parsedate_to_datetime(str(retry_after)).timestamp()
+                    delay = min(30.0, max(0.0, retry_at - time.time()))
+                except (TypeError, ValueError, OverflowError):
+                    delay = 1.0
+            time.sleep(delay)
+            continue
         raise CloudflareImageGenerationError(
-            "Cloudflare Workers AI quota is exhausted or rate limited; image generation paused.",
-            status_code=429,
+            f"Cloudflare Workers AI is temporarily rate limited (HTTP 429): {message}",
+            status_code=429, permanent=not transient_capacity, provider_code=code,
         )
     if not response.ok:
         # Avoid response headers and request details: these can contain credentials.
-        detail = "Cloudflare rejected the image request."
-        try:
-            errors = response.json().get("errors") or []
-            if errors:
-                detail = str(errors[0].get("message") or detail)[:400]
-        except (ValueError, AttributeError):
-            pass
-        detail = detail.replace(api_token, "[redacted]")
+        code, detail = _cloudflare_error(response, api_token)
         if response.status_code in (401, 403):
             detail = "Cloudflare rejected the configured API token or account access."
         if response.status_code in (402, 403) or "quota" in detail.casefold() or "billing" in detail.casefold():
@@ -120,11 +155,13 @@ def cloudflare_flux_image(prompt, topic="", image_format="portrait"):
                 f"Cloudflare image generation unavailable: {detail}",
                 status_code=response.status_code,
                 permanent=response.status_code != 429,
+                provider_code=code,
             )
         raise CloudflareImageGenerationError(
             f"Cloudflare image generation failed (HTTP {response.status_code}): {detail}",
             status_code=response.status_code,
             permanent=400 <= response.status_code < 500 and response.status_code != 429,
+            provider_code=code,
         )
     try:
         payload = response.json()

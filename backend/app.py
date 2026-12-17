@@ -31,14 +31,23 @@ from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv
 from apscheduler.schedulers.background import BackgroundScheduler
 from PIL import Image, ImageOps, UnidentifiedImageError
-from post_utils import (
-    deduplicate_caption_hashtags,
-    hashtags_in_caption,
-    normalize_hashtags,
-)
-from recommendation import analyze_performance, prompt_context, rank_trends, topic_key
-import authentication
-import media_storage
+if __package__:
+    from .post_utils import (
+        deduplicate_caption_hashtags,
+        hashtags_in_caption,
+        normalize_hashtags,
+    )
+    from .recommendation import analyze_performance, prompt_context, rank_trends, topic_key
+    from . import authentication, media_storage
+else:  # Support `uvicorn app:app` when launched from the backend directory.
+    from post_utils import (
+        deduplicate_caption_hashtags,
+        hashtags_in_caption,
+        normalize_hashtags,
+    )
+    from recommendation import analyze_performance, prompt_context, rank_trends, topic_key
+    import authentication
+    import media_storage
 
 load_dotenv()
 
@@ -70,25 +79,48 @@ TZ = ZoneInfo(os.getenv("TIMEZONE", "Asia/Kolkata"))
 DB = DATA / "trendpilot.db"
 LOCK_FILE = DATA / "autopilot.lock"
 
-from trends import (
-    discover_trends,
-    display_title,
-    diversify_topics,
-    filter_software_it_topics,
-    is_software_it_topic,
-    _topics_are_similar,
-)
-from content import generate_post
-from imagegen import (
-    create_ai_post_image,
-    create_post_image,
-    create_reel_image,
-    persist_image,
-    search_unsplash_photo,
-    cloudflare_image_status,
-)
-from publisher import publish_post, publishing_status
-import reels as reel_tools
+if __package__:
+    from .trends import (
+        discover_trends,
+        display_title,
+        diversify_topics,
+        filter_software_it_topics,
+        is_software_it_topic,
+        valid_article_url,
+        _topics_are_similar,
+    )
+    from .content import generate_post
+    from .imagegen import (
+        create_ai_post_image,
+        create_post_image,
+        create_reel_image,
+        persist_image,
+        search_unsplash_photo,
+        cloudflare_image_status,
+    )
+    from .publisher import publish_post, publishing_status
+    from . import reels as reel_tools
+else:  # Support `uvicorn app:app` when launched from the backend directory.
+    from trends import (
+        discover_trends,
+        display_title,
+        diversify_topics,
+        filter_software_it_topics,
+        is_software_it_topic,
+        valid_article_url,
+        _topics_are_similar,
+    )
+    from content import generate_post
+    from imagegen import (
+        create_ai_post_image,
+        create_post_image,
+        create_reel_image,
+        persist_image,
+        search_unsplash_photo,
+        cloudflare_image_status,
+    )
+    from publisher import publish_post, publishing_status
+    import reels as reel_tools
 
 
 # --------------------------------------------------
@@ -273,6 +305,17 @@ def init_db():
                 url TEXT,
                 score INTEGER DEFAULT 50,
                 discovered_at TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS trend_post_generation(
+                owner_user_id TEXT NOT NULL,
+                trend_id INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                post_id INTEGER,
+                error TEXT,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(owner_user_id,trend_id)
             )
         """)
 
@@ -1109,7 +1152,7 @@ def release_process_lock():
 # TREND DISCOVERY
 # --------------------------------------------------
 
-def discover_and_store():
+def _discover_and_store():
     found = discover_trends()
 
     if not isinstance(found, list):
@@ -1178,9 +1221,43 @@ def discover_and_store():
             """,
             ("trend_last_refresh", now().isoformat(), now().isoformat())
         )
+        c.execute(
+            "INSERT INTO automation_state(key,value,updated_at) VALUES('trend_discovery_status','complete',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+            (now().isoformat(),),
+        )
+        c.execute("DELETE FROM automation_state WHERE key='trend_discovery_error'")
 
     log("trend_discovery", f"{len(found)} topics refreshed")
     return found
+
+
+def discover_and_store():
+    """Run a refresh with durable dashboard status and useful failure details."""
+    timestamp = now().isoformat()
+    with connect() as c:
+        c.execute(
+            "INSERT INTO automation_state(key,value,updated_at) VALUES('trend_discovery_status','running',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+            (timestamp,),
+        )
+        c.execute("DELETE FROM automation_state WHERE key='trend_discovery_error'")
+    try:
+        return _discover_and_store()
+    except Exception as exc:
+        detail = str(exc)[:1000]
+        with connect() as c:
+            c.execute(
+                "INSERT INTO automation_state(key,value,updated_at) VALUES('trend_discovery_status','failed',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                (now().isoformat(),),
+            )
+            c.execute(
+                "INSERT INTO automation_state(key,value,updated_at) VALUES('trend_discovery_error',?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                (detail, now().isoformat()),
+            )
+        raise
 
 
 def claim_daily_generation_run(run_date, user_id):
@@ -1202,10 +1279,12 @@ def claim_daily_generation_run(run_date, user_id):
             return token
 
         existing = c.execute(
-            "SELECT status,run_token,updated_at FROM daily_generation_runs WHERE run_date=?",
+            "SELECT status,run_token,updated_at,error FROM daily_generation_runs WHERE run_date=?",
             (run_key,),
         ).fetchone()
         if not existing or existing["status"] == "complete":
+            return None
+        if existing["status"] == "failed" and str(existing["error"] or "").startswith("permanent:"):
             return None
 
         stale = False
@@ -1236,6 +1315,55 @@ def claim_daily_generation_run(run_date, user_id):
             ),
         )
         return token if claimed.rowcount == 1 else None
+
+
+def claim_trend_generation(user_id, trend_id):
+    """Claim a trend once across scheduled and manually requested generation."""
+    timestamp = now().isoformat()
+    with connect() as c:
+        existing = c.execute(
+            "SELECT status,updated_at FROM trend_post_generation WHERE owner_user_id=? AND trend_id=?",
+            (str(user_id), int(trend_id)),
+        ).fetchone()
+        if existing and existing["status"] == "processing":
+            try:
+                updated_at = datetime.fromisoformat(existing["updated_at"])
+                if updated_at.tzinfo is None:
+                    updated_at = updated_at.replace(tzinfo=TZ)
+                stale = now() - updated_at.astimezone(TZ) > timedelta(minutes=30)
+            except (TypeError, ValueError):
+                stale = True
+            if not stale:
+                return False
+            c.execute(
+                "UPDATE trend_post_generation SET status='failed',error=?,updated_at=? "
+                "WHERE owner_user_id=? AND trend_id=? AND status='processing'",
+                ("Previous generation stopped before completion.", timestamp, str(user_id), int(trend_id)),
+            )
+        claimed = c.execute(
+            "INSERT INTO trend_post_generation(owner_user_id,trend_id,status,updated_at) VALUES(?,?,'processing',?) "
+            "ON CONFLICT(owner_user_id,trend_id) DO UPDATE SET status='processing',error=NULL,updated_at=excluded.updated_at "
+            "WHERE trend_post_generation.status!='processing'",
+            (str(user_id), int(trend_id), timestamp),
+        )
+    return claimed.rowcount == 1
+
+
+def finish_trend_generation(user_id, trend_id, *, post_id=None, error=None, connection=None):
+    status = "completed" if post_id is not None else "failed"
+    params = (
+        status, post_id, str(error)[:1000] if error else None, now().isoformat(),
+        str(user_id), int(trend_id),
+    )
+    sql = (
+        "UPDATE trend_post_generation SET status=?,post_id=?,error=?,updated_at=? "
+        "WHERE owner_user_id=? AND trend_id=? AND status='processing'"
+    )
+    if connection is not None:
+        connection.execute(sql, params)
+    else:
+        with connect() as c:
+            c.execute(sql, params)
 
 
 def update_daily_generation_run(run_date, user_id, token, status, generated_count, error=None):
@@ -2120,6 +2248,29 @@ def autopilot():
         generate_daily_reel_suggestions()
 
 
+def recover_technology_generation():
+    """Retry incomplete daily technology runs without restarting other automations."""
+    run_date = now().date().isoformat()
+    with connect() as c:
+        owners = [row["user_id"] for row in c.execute(
+            "SELECT user_id FROM instagram_accounts ORDER BY created_at"
+        ).fetchall()]
+        runs = {
+            row["run_date"]: dict(row) for row in c.execute(
+                "SELECT run_date,status,error FROM daily_generation_runs "
+                "WHERE run_date LIKE ?",
+                (f"{run_date}:%",),
+            ).fetchall()
+        }
+    for user_id in owners:
+        run = runs.get(f"{run_date}:{user_id}")
+        if run and run["status"] == "complete":
+            continue
+        if run and run["status"] == "failed" and str(run.get("error") or "").startswith("permanent:"):
+            continue
+        _autopilot_for_user(user_id)
+
+
 def _autopilot_for_user(user_id):
     if not acquire_process_lock():
         log("autopilot", "Another process is already running.")
@@ -2128,8 +2279,10 @@ def _autopilot_for_user(user_id):
     run_date = now().date().isoformat()
     run_token = None
     created = 0
+    existing = 0
     failed = 0
     attempts = 0
+    permanent_error = None
 
     try:
         run_token = claim_daily_generation_run(run_date, user_id)
@@ -2194,7 +2347,7 @@ def _autopilot_for_user(user_id):
         needed = max(0, DAILY_TARGET - existing)
 
         if needed == 0:
-            update_daily_generation_run(run_date, user_id, run_token, "complete", 0)
+            update_daily_generation_run(run_date, user_id, run_token, "complete", existing)
             log("autopilot", "Daily generation target already met.", user_id)
             return
 
@@ -2203,64 +2356,37 @@ def _autopilot_for_user(user_id):
         for trend in trends:
             topic = str(trend["topic"] or "").strip()
             key = topic.casefold()
-            if not topic or key in seen_topics:
+            if not topic or key in seen_topics or not valid_article_url(trend.get("url")):
                 continue
             seen_topics.add(key)
             candidates.append(trend)
 
-        evergreen_ideas = [
-            "Simple content planning tips for small businesses",
-            "A practical guide to building a consistent brand voice",
-            "How creators can turn audience questions into useful posts",
-            "Ways to make product photography feel more authentic",
-            "A beginner-friendly guide to Instagram content calendars",
-            "How to write useful captions without sounding salesy",
-            "Simple techniques for stronger visual storytelling",
-            "How small teams can plan a week of social content",
-            "Ideas for showcasing the people behind a small business",
-            "A checklist for creating accessible social media posts",
-            "How to repurpose one idea into several useful posts",
-            "Tips for choosing a clear visual style for a brand",
-            "Ways to invite meaningful audience conversation",
-            "A practical guide to behind-the-scenes content",
-            "How creators can organize ideas before content day",
-            "Simple ways to explain a product's everyday benefits",
-            "How to create educational posts from common questions",
-            "Tips for keeping social media content clear and readable",
-            "A guide to planning seasonal content responsibly",
-            "How to make a useful social media post more memorable",
-        ]
-        edition = now().strftime("%B %d, %Y")
-        for idea in evergreen_ideas:
-            topic = f"Creator idea: {idea} ({edition})"
-            key = topic.casefold()
-            if key not in seen_topics:
-                seen_topics.add(key)
-                candidates.append({
-                    "id": None,
-                    "topic": topic,
-                    "source": "Evergreen content idea",
-                    "url": "",
-                })
-
         for trend in candidates:
             if created >= needed or attempts >= MAX_GENERATION_ATTEMPTS:
                 break
+            trend_id = trend.get("id")
+            if not trend_id or not claim_trend_generation(user_id, trend_id):
+                continue
             attempts += 1
-            update_daily_generation_run(run_date, user_id, run_token, "running", created)
+            update_daily_generation_run(run_date, user_id, run_token, "running", existing + created)
 
             try:
                 topic = str(trend["topic"]).strip()
+                source_context = "\n".join(part for part in (
+                    str(trend.get("source") or "").strip(),
+                    f"Article summary: {str(trend.get('summary') or '').strip()}" if trend.get("summary") else "",
+                    f"Original article URL: {str(trend.get('url') or '').strip()}" if trend.get("url") else "",
+                ) if part)
                 draft = generate_draft_assets(
                     topic,
-                    trend.get("source", ""),
+                    source_context,
                     excluded_images=existing_images,
                     user_id=user_id,
                     enforce_limit=True,
                 )
 
                 with connect() as c:
-                    c.execute(
+                    inserted = c.execute(
                         """
                         INSERT INTO posts(
                             trend_id,
@@ -2276,7 +2402,7 @@ def _autopilot_for_user(user_id):
                             generation_attempt,
                             owner_user_id
                         )
-                        VALUES(?,?,?,?,?, ?,NULL,?,?,NULL,?,?)
+                        VALUES(?,?,?,?,?, ?,NULL,?,?,NULL,?,?) RETURNING id
                         """,
                         (
                             trend.get("id"),
@@ -2291,6 +2417,8 @@ def _autopilot_for_user(user_id):
                             user_id,
                         )
                     )
+                    post_id = inserted.fetchone()["id"]
+                    finish_trend_generation(user_id, trend_id, post_id=post_id, connection=c)
 
                 created += 1
                 existing_topics.add(topic.casefold())
@@ -2310,7 +2438,7 @@ def _autopilot_for_user(user_id):
                             (topic,)
                         )
 
-                update_daily_generation_run(run_date, user_id, run_token, "running", created)
+                update_daily_generation_run(run_date, user_id, run_token, "running", existing + created)
 
                 log(
                     "autopilot_post_created",
@@ -2320,6 +2448,7 @@ def _autopilot_for_user(user_id):
 
             except Exception as exc:
                 failed += 1
+                finish_trend_generation(user_id, trend_id, error=exc)
 
                 log(
                     "autopilot_post_error",
@@ -2327,21 +2456,37 @@ def _autopilot_for_user(user_id):
                     user_id,
                 )
                 message = str(exc).casefold()
-                if getattr(exc, "permanent", False):
+                provider_status = getattr(exc, "status_code", None)
+                if provider_status is None:
+                    match = re.search(r"\bHTTP\s+(\d{3})\b", str(exc), re.IGNORECASE)
+                    provider_status = int(match.group(1)) if match else None
+                if (getattr(exc, "permanent", False)
+                        or provider_status in (400, 401, 403, 404, 422)):
                     log("image_generation_permanent_error", str(exc)[:500], user_id)
+                    permanent_error = str(exc)[:900]
                     break
-                if "quota" in message or "rate limited" in message:
+                if "daily image limit" in message:
+                    permanent_error = str(exc)[:900]
+                    log("image_generation_paused", str(exc)[:500], user_id)
+                    break
+                if ("quota" in message or "rate limited" in message
+                        or "ai api" in message or "cloudflare" in message
+                        or provider_status in (429, 500, 502, 503, 504)):
                     log("image_generation_paused", str(exc)[:500], user_id)
                     break
 
         complete = existing + created >= DAILY_TARGET
-        run_status = "complete" if complete else "incomplete"
+        run_status = "complete" if complete else "failed" if permanent_error else "incomplete"
+        run_error = None if complete else (
+            f"permanent: {permanent_error}" if permanent_error
+            else f"Generated {existing + created} of {DAILY_TARGET} technology drafts."
+        )
         update_daily_generation_run(
             run_date, user_id,
             run_token,
             run_status,
-            created,
-            None if complete else f"Generated {existing + created} of {DAILY_TARGET} drafts.",
+            existing + created,
+            run_error,
         )
         log(
             "autopilot_completed",
@@ -2355,14 +2500,16 @@ def _autopilot_for_user(user_id):
         if not complete:
             log(
                 "daily_target_incomplete",
-                f"Generated {existing + created}/{DAILY_TARGET} drafts. A later recovery run can retry.",
+                f"Generated {existing + created}/{DAILY_TARGET} technology drafts. "
+                + ("This run is paused until the next daily quota reset." if permanent_error
+                   else "A scheduled recovery run will retry."),
                 user_id,
             )
 
     except Exception as exc:
         if run_token:
             try:
-                update_daily_generation_run(run_date, user_id, run_token, "failed", created, exc)
+                update_daily_generation_run(run_date, user_id, run_token, "failed", existing + created, exc)
             except Exception as update_error:
                 log("daily_run_state_error", str(update_error), user_id)
         log("autopilot_error", str(exc), user_id)
@@ -2463,7 +2610,7 @@ def publish_due():
                     continue
                 if row["post_type"] == "reel" and row["reel_id"]:
                     approved = c.execute(
-                        "UPDATE reel_suggestions SET status='publishing',error=NULL,updated_at=? WHERE id=? AND owner_user_id=? AND status='scheduled' AND provider='verified_free_ai_video'",
+                        "UPDATE reel_suggestions SET status='publishing',error=NULL,updated_at=? WHERE id=? AND owner_user_id=? AND status='scheduled' AND provider IN ('verified_free_ai_video','local_flux_ffmpeg_motion')",
                         (current.isoformat(), row["reel_id"], row["owner_user_id"]),
                     )
                     if approved.rowcount != 1:
@@ -2488,7 +2635,7 @@ def publish_due():
                     with connect() as c:
                         approval = c.execute("SELECT status,linked_post_id,provider FROM reel_suggestions WHERE id=? AND owner_user_id=?",
                                              (row["reel_id"], row["owner_user_id"])).fetchone()
-                    if not approval or approval["provider"] != "verified_free_ai_video" or approval["status"] != "publishing" or int(approval["linked_post_id"] or 0) != int(row["id"]):
+                    if not approval or not _reel_provider_is_renderable(approval["provider"]) or approval["status"] != "publishing" or int(approval["linked_post_id"] or 0) != int(row["id"]):
                         raise RuntimeError("Reel approval is no longer active; publishing was stopped.")
                 account = account_for_owner(row["owner_user_id"], with_token=True)
                 media_url = (
@@ -2659,6 +2806,17 @@ def startup():
             max_instances=1,
             coalesce=True,
             misfire_grace_time=3600
+        )
+
+        scheduler.add_job(
+            recover_technology_generation,
+            "interval",
+            minutes=max(15, TREND_DISCOVERY_INTERVAL_MINUTES),
+            id="technology_generation_recovery",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            next_run_time=now() + timedelta(minutes=1),
         )
 
         scheduler.add_job(
@@ -2944,6 +3102,7 @@ async def upload_migration_media(filename: str, request: Request):
 
 REEL_AUTO_GENERATION = os.getenv("REEL_AUTO_GENERATION", "true").lower() in ("1", "true", "yes", "on")
 REEL_OUTPUTS = OUTPUTS / "reels"
+REEL_RENDERABLE_PROVIDERS = ("verified_free_ai_video", "local_flux_ffmpeg_motion")
 _reel_job_lock = threading.Lock()
 _reel_quota_lock = threading.Lock()
 _reel_render_lock = threading.BoundedSemaphore(1)
@@ -2970,12 +3129,12 @@ def _reel_view(row: dict, user_id: str) -> dict:
                 logger.exception("Reel media restore from PostgreSQL failed")
     result["hashtags"] = json.loads(result.get("hashtags") or "[]")
     result.pop("owner_user_id", None)
-    verified_video = result.get("provider") == "verified_free_ai_video"
-    has_final = bool(result.get("final_video_path")) and verified_video
-    has_source = bool(result.get("video_path")) and verified_video
-    if not verified_video and result.get("status") == "ready_for_review":
+    renderable_video = result.get("provider") in REEL_RENDERABLE_PROVIDERS
+    has_final = bool(result.get("final_video_path")) and renderable_video
+    has_source = bool(result.get("video_path")) and renderable_video
+    if not renderable_video and result.get("status") == "ready_for_review":
         result["status"] = "failed"
-        result["error"] = "This legacy video was not created by a verified AI video model and cannot be approved."
+        result["error"] = "This Reel video was not produced by a supported video pipeline and cannot be approved."
     has_voiceover = bool(result.get("voiceover_path"))
     has_subtitles = bool(result.get("subtitles_path"))
     for private_path in ("video_path", "voiceover_path", "subtitles_path", "final_video_path"):
@@ -3108,7 +3267,11 @@ def _reel_generation_status() -> tuple[bool, str]:
         return False, "Install FFmpeg and FFprobe or configure FFMPEG_PATH to generate Reel videos."
     if not reel_tools.offline_voiceover_available():
         return False, "Install local Windows speech support or an FFmpeg build with the Flite voice filter."
-    return True, "Automatic local Reel generation is ready. Uses FLUX, FFmpeg, and offline Windows speech only."
+    return True, "Local Reel rendering is ready. It animates four FLUX images with FFmpeg and adds offline narration, subtitles, and audio; it does not generate AI video frames."
+
+
+def _reel_provider_is_renderable(provider: str | None) -> bool:
+    return provider in REEL_RENDERABLE_PROVIDERS
 
 
 def _reel_record(reel_id: int, user_id: str):
@@ -3610,7 +3773,7 @@ def edit_reel_suggestion(reel_id: int, payload: dict, user=Depends(require_user)
 def approve_reel_suggestion(reel_id: int, user=Depends(require_user)):
     current_owner = owner_id(user)
     reel = _reel_record(reel_id, current_owner)
-    if reel.get("provider") != "verified_free_ai_video":
+    if not _reel_provider_is_renderable(reel.get("provider")):
         raise HTTPException(409, "This Reel was not produced by a verified free AI video provider and cannot be scheduled.")
     if reel["status"] != "ready_for_review" or not reel.get("final_video_path"):
         raise HTTPException(409, "Preview and finish processing the Reel before approving it.")
@@ -3768,7 +3931,7 @@ def regenerate_reel_subtitles(reel_id: int, user=Depends(require_user)):
 def schedule_reel_suggestion(reel_id: int, payload: dict, user=Depends(require_user)):
     current_owner = owner_id(user)
     reel = _reel_record(reel_id, current_owner)
-    if reel.get("provider") != "verified_free_ai_video":
+    if not _reel_provider_is_renderable(reel.get("provider")):
         raise HTTPException(409, "This Reel was not produced by a verified free AI video provider and cannot be scheduled.")
     if reel["status"] != "approved":
         raise HTTPException(409, "Explicitly approve this Reel before scheduling it.")
@@ -3932,7 +4095,6 @@ def dashboard(user=Depends(require_user)):
             SELECT *
             FROM trends
             ORDER BY discovered_at DESC,id DESC
-            LIMIT 300
             """
         ).fetchall()), limit=30)
 
@@ -3963,6 +4125,12 @@ def dashboard(user=Depends(require_user)):
             "SELECT value FROM automation_state WHERE key='trend_last_refresh'"
         ).fetchone()
 
+        trend_state_rows = c.execute(
+            "SELECT key,value,updated_at FROM automation_state "
+            "WHERE key IN ('trend_discovery_status','trend_discovery_error')"
+        ).fetchall()
+        trend_state = {row["key"]: dict(row) for row in trend_state_rows}
+
         trend_refresh_at = (
             trend_refresh["value"] if trend_refresh else None
         )
@@ -3975,19 +4143,14 @@ def dashboard(user=Depends(require_user)):
             (f"{now().date().isoformat()}:{current_owner}",),
         ).fetchone()
 
-    valid_posts = [row for row in posts if _post_image_is_valid(row["image_path"])]
-    valid_count_rows = [
-        row for row in post_count_rows
-        if _post_image_is_valid(row["image_path"])
-    ]
     status_counts = {}
-    for row in valid_count_rows:
+    for row in post_count_rows:
         status = row["status"]
         status_counts[status] = status_counts.get(status, 0) + 1
     counts = dict(status_counts)
-    counts["total"] = len(valid_count_rows)
+    counts["total"] = len(post_count_rows)
     counts["scheduled"] = sum(
-        1 for row in valid_count_rows
+        1 for row in post_count_rows
         if row["status"] in ("approved", "scheduled") and row["scheduled_at"]
     )
     counts["approved"] = status_counts.get("approved", 0)
@@ -4012,7 +4175,10 @@ def dashboard(user=Depends(require_user)):
         )
 
     return {
-        "posts": [post_json(r) for r in valid_posts[:100]],
+        # Keep posts visible even if their image blob is unavailable.
+        # The UI can display its image fallback, while status and post actions
+        # remain accessible for recovery.
+        "posts": [post_json(r) for r in posts[:100]],
         "trends": [
             {
                 **dict(r),
@@ -4058,9 +4224,11 @@ def dashboard(user=Depends(require_user)):
         },
         "daily_run": dict(daily_run) if daily_run else None,
         "trend_last_refresh": trend_refresh_at,
-        "trend_discovery_status": (
-            "active" if trend_refresh_at else "starting"
-        )
+        "trend_discovery": {
+            "status": trend_state.get("trend_discovery_status", {}).get("value", "starting"),
+            "updated_at": trend_state.get("trend_discovery_status", {}).get("updated_at"),
+            "error": trend_state.get("trend_discovery_error", {}).get("value"),
+        },
     }
 
 
@@ -5782,6 +5950,7 @@ def generate_extra_post_worker(user_id):
                 ORDER BY discovered_at DESC,id DESC
                 LIMIT 300
             """).fetchall()), limit=100)
+            trends = [trend for trend in trends if valid_article_url(trend.get("url"))]
             existing_rows = c.execute(
                 "SELECT topic,image_path FROM posts WHERE owner_user_id=?",
                 (user_id,),
@@ -5806,22 +5975,29 @@ def generate_extra_post_worker(user_id):
                 topic = trend["topic"]
                 if topic.strip().casefold() in existing_topics:
                     continue
+                if not claim_trend_generation(user_id, trend["id"]):
+                    continue
+                source_context = "\n".join(part for part in (
+                    str(trend.get("source") or "").strip(),
+                    f"Article summary: {str(trend.get('summary') or '').strip()}" if trend.get("summary") else "",
+                    f"Original article URL: {str(trend.get('url') or '').strip()}" if trend.get("url") else "",
+                ) if part)
                 draft = generate_draft_assets(
                     topic,
-                    trend["source"] or "",
+                    source_context,
                     excluded_images=existing_images,
                     user_id=user_id,
                     enforce_limit=True,
                 )
                 with connect() as c:
-                    c.execute(
+                    inserted = c.execute(
                         """
                         INSERT INTO posts(
                             trend_id, topic, caption, hashtags,
                             image_path, source_url, scheduled_at, status, created_at,
                             owner_user_id
                         )
-                        VALUES(?,?,?,?,?,?,NULL,?,?,?)
+                        VALUES(?,?,?,?,?,?,NULL,?,?,?) RETURNING id
                         """,
                         (
                             trend["id"],
@@ -5835,6 +6011,8 @@ def generate_extra_post_worker(user_id):
                             user_id,
                         )
                     )
+                    post_id = inserted.fetchone()["id"]
+                    finish_trend_generation(user_id, trend["id"], post_id=post_id, connection=c)
                 if trend["id"]:
                     with connect() as c:
                         c.execute(
@@ -5845,6 +6023,8 @@ def generate_extra_post_worker(user_id):
                 return
             except Exception as exc:
                 last_error = exc
+                if trend.get("id"):
+                    finish_trend_generation(user_id, trend["id"], error=exc)
                 log("extra_post_attempt_error", str(exc), user_id)
         raise RuntimeError(
             f"Could not generate one extra post: {last_error}"
@@ -6153,6 +6333,54 @@ async def import_generated_image_zip(
 # --------------------------------------------------
 # TREND REFRESH
 # --------------------------------------------------
+
+@app.post("/api/trends/{trend_id}/generate-post")
+def generate_post_from_trend(trend_id: int, user=Depends(require_user)):
+    """Create one complete, owner-scoped pending draft from a discovered story."""
+    current_owner = owner_id(user)
+    with connect() as c:
+        trend_row = c.execute("SELECT * FROM trends WHERE id=?", (trend_id,)).fetchone()
+    if not trend_row:
+        raise HTTPException(404, "Trending topic not found. Refresh topics and try again.")
+    trend = dict(trend_row)
+    if not is_software_it_topic(trend.get("topic") or ""):
+        raise HTTPException(422, "This topic is no longer eligible for post generation.")
+
+    with connect() as c:
+        prior_post = c.execute(
+            "SELECT id,status FROM posts WHERE owner_user_id=? AND trend_id=? ORDER BY id DESC LIMIT 1",
+            (current_owner, trend_id),
+        ).fetchone()
+        if prior_post:
+            return {"ok": True, "post_id": prior_post["id"], "status": prior_post["status"], "existing": True}
+    if not claim_trend_generation(current_owner, trend_id):
+        raise HTTPException(409, "A draft for this topic is already being generated.")
+
+    try:
+        article_context = "\n".join(part for part in (
+            f"Article summary: {str(trend.get('summary') or '').strip()}" if trend.get("summary") else "",
+            f"Original article URL: {str(trend.get('url') or '').strip()}" if trend.get("url") else "",
+        ) if part) or str(trend.get("source") or "Trending topic")
+        draft = generate_draft_assets(
+            trend["topic"], article_context, user_id=current_owner, enforce_limit=True,
+        )
+        with connect() as c:
+            inserted = c.execute(
+                """INSERT INTO posts(trend_id,topic,caption,hashtags,image_path,source_url,
+                   scheduled_at,status,created_at,owner_user_id)
+                   VALUES(?,?,?,?,?,?,NULL,'pending_approval',?,?) RETURNING id""",
+                (trend_id, trend["topic"], draft["caption"], json.dumps(draft["hashtags"]),
+                 draft["image_path"], trend.get("url") or "", now().isoformat(), current_owner),
+            )
+            post_id = inserted.fetchone()["id"]
+            finish_trend_generation(current_owner, trend_id, post_id=post_id, connection=c)
+        log("trend_post_generated", f"Draft #{post_id} created from trend #{trend_id}.", current_owner)
+        return {"ok": True, "post_id": post_id, "status": "pending_approval"}
+    except Exception as exc:
+        safe_error = str(exc)[:1000]
+        finish_trend_generation(current_owner, trend_id, error=safe_error)
+        log("trend_post_generation_error", f"Trend #{trend_id}: {safe_error}", current_owner)
+        raise HTTPException(502, f"Could not complete this draft: {safe_error}") from exc
 
 @app.post("/api/trends/refresh")
 def refresh_trends(user=Depends(require_user)):
@@ -6508,7 +6736,7 @@ def reschedule(post_id: int, payload: dict, user=Depends(require_user)):
 
     with connect() as c:
         row = c.execute(
-            "SELECT id,status FROM posts WHERE id=? AND owner_user_id=?",
+            "SELECT id,status,approved_at,rejected_at FROM posts WHERE id=? AND owner_user_id=?",
             (post_id, current_owner),
         ).fetchone()
         if not row:
@@ -6518,6 +6746,8 @@ def reschedule(post_id: int, payload: dict, user=Depends(require_user)):
                 409,
                 "Approve this post before scheduling it.",
             )
+        if not row["approved_at"] or row["rejected_at"]:
+            raise HTTPException(409, "Only explicitly approved posts can be scheduled.")
 
         overlap = c.execute(
             """
@@ -6580,7 +6810,7 @@ def publish_now_immediately(post_id: int, user=Depends(require_user)):
         if post_data.get("post_type") == "reel" and post_data.get("reel_id"):
             approval = c.execute("SELECT status,linked_post_id,provider FROM reel_suggestions WHERE id=? AND owner_user_id=?",
                                  (post_data["reel_id"], current_owner)).fetchone()
-            if not approval or approval["provider"] != "verified_free_ai_video" or approval["status"] not in ("scheduled", "failed") or int(approval["linked_post_id"] or 0) != int(post_id):
+            if not approval or not _reel_provider_is_renderable(approval["provider"]) or approval["status"] not in ("scheduled", "failed") or int(approval["linked_post_id"] or 0) != int(post_id):
                 raise HTTPException(409, "This Reel is not approved for publishing.")
 
         updated = c.execute(
@@ -6603,7 +6833,7 @@ def publish_now_immediately(post_id: int, user=Depends(require_user)):
             )
         if post_data.get("post_type") == "reel" and post_data.get("reel_id"):
             claimed_reel = c.execute(
-                "UPDATE reel_suggestions SET status='publishing',error=NULL,updated_at=? WHERE id=? AND owner_user_id=? AND linked_post_id=? AND status IN ('scheduled','failed') AND provider='verified_free_ai_video'",
+                "UPDATE reel_suggestions SET status='publishing',error=NULL,updated_at=? WHERE id=? AND owner_user_id=? AND linked_post_id=? AND status IN ('scheduled','failed') AND provider IN ('verified_free_ai_video','local_flux_ffmpeg_motion')",
                 (now().isoformat(), post_data["reel_id"], current_owner, post_id),
             )
             if claimed_reel.rowcount != 1:
@@ -6617,7 +6847,7 @@ def publish_now_immediately(post_id: int, user=Depends(require_user)):
             with connect() as c:
                 approval = c.execute("SELECT status,linked_post_id,provider FROM reel_suggestions WHERE id=? AND owner_user_id=?",
                                      (post_data["reel_id"], current_owner)).fetchone()
-            if not approval or approval["provider"] != "verified_free_ai_video" or approval["status"] != "publishing" or int(approval["linked_post_id"] or 0) != int(post_id):
+            if not approval or not _reel_provider_is_renderable(approval["provider"]) or approval["status"] != "publishing" or int(approval["linked_post_id"] or 0) != int(post_id):
                 raise RuntimeError("Reel approval is no longer active; publishing was stopped.")
             image_url = signed_reel_url(current_owner, int(post_data["reel_id"]))
         elif stored_image_path.startswith("https://"):

@@ -265,6 +265,38 @@ class AuthenticationTests(unittest.TestCase):
                 app.media("b.png", request_a)
         self.assertEqual(error.exception.status_code, 404)
 
+    def test_dashboard_keeps_posts_visible_when_their_image_is_missing(self):
+        timestamp = app.now().isoformat()
+        with app.connect() as connection:
+            for status in ("pending_approval", "scheduled", "rejected"):
+                connection.execute(
+                    """INSERT INTO posts(
+                        topic,caption,hashtags,image_path,scheduled_at,status,
+                        created_at,owner_user_id
+                    ) VALUES(?,?,?,?,?,?,?,?)""",
+                    (
+                        f"Missing image {status}",
+                        "Post content remains available.",
+                        "[]",
+                        f"/media/missing-{status}.png",
+                        timestamp if status == "scheduled" else None,
+                        status,
+                        timestamp,
+                        "user-a",
+                    ),
+                )
+
+        dashboard = app.dashboard(USER_A)
+
+        self.assertEqual(
+            {post["status"] for post in dashboard["posts"]},
+            {"pending_approval", "scheduled", "rejected"},
+        )
+        self.assertEqual(dashboard["counts"]["pending_approval"], 2)
+        self.assertEqual(dashboard["counts"]["scheduled"], 1)
+        self.assertEqual(dashboard["counts"]["rejected"], 1)
+        self.assertEqual(dashboard["counts"]["total"], 4)
+
     def test_dashboard_hides_unrelated_legacy_trends_without_deleting_them(self):
         timestamp = app.now().isoformat()
         with app.connect() as connection:
@@ -291,6 +323,30 @@ class AuthenticationTests(unittest.TestCase):
                 ).fetchone()["n"],
                 1,
             )
+
+    def test_dashboard_finds_relevant_trends_beyond_recent_legacy_rows(self):
+        timestamp = app.now().isoformat()
+        with app.connect() as connection:
+            connection.execute(
+                """INSERT INTO trends(topic,source,url,score,discovered_at,category,hashtags)
+                   VALUES(?,?,?,?,?,?,?)""",
+                ("Python improves developer tooling", "Google News", "", 80,
+                 timestamp, "Programming languages", "[]"),
+            )
+            for index in range(300):
+                connection.execute(
+                    """INSERT INTO trends(topic,source,url,score,discovered_at,category,hashtags)
+                       VALUES(?,?,?,?,?,?,?)""",
+                    (f"Unrelated legacy headline {index}", "legacy source", "", 50,
+                     timestamp, "legacy category", "[]"),
+                )
+
+        dashboard = app.dashboard(USER_A)
+
+        self.assertIn(
+            "Python improves developer tooling",
+            [trend["topic"] for trend in dashboard["trends"]],
+        )
 
     def test_dashboard_labels_source_reported_popularity_and_shortens_display_title(self):
         timestamp = app.now().isoformat()

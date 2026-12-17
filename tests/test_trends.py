@@ -42,16 +42,42 @@ class SoftwareTrendFilterTests(unittest.TestCase):
             "Scientists discover a distant planet",
             "ChatGPT becomes popular among students",
             "React to the latest celebrity interview",
+            "Political candidates debate AI regulation at election rally",
+            "ChatGPT actor appears in a new film premiere",
+            "Robotics team wins the cricket championship",
+            "Gemini horoscope predicts a travel opportunity",
+            "AI lifestyle influencers launch a beauty routine",
         )
         for headline in rejected:
             with self.subTest(headline=headline):
                 self.assertIsNone(trends.topic_category(headline))
+
+    def test_allowlist_covers_requested_technology_areas(self):
+        headlines = (
+            "Artificial intelligence model improves document reasoning",
+            "Machine learning system detects new malware variants",
+            "ChatGPT adds a new coding workspace",
+            "Google Gemini model adds offline reasoning features",
+            "Anthropic Claude model improves code generation",
+            "Cybersecurity researchers disclose a software vulnerability",
+            "Rust programming language ships a compiler update",
+            "Enterprise software platform adds workflow automation",
+            "Cloud computing providers expand GPU infrastructure",
+            "DevOps team adopts Kubernetes deployment tooling",
+            "Humanoid robotics startup demonstrates a new robot platform",
+            "Semiconductor manufacturer opens advanced chip fabrication line",
+            "Technology startup raises funding for software development platform",
+        )
+        for headline in headlines:
+            with self.subTest(headline=headline):
+                self.assertIsNotNone(trends.topic_category(headline))
 
     def test_discovery_filters_broad_google_trends_results(self):
         parsed = SimpleNamespace(
             bozo=False,
             entries=[
                 {"title": "Rust language adds async improvements", "link": "https://example.test/rust", "ht_approx_traffic": "2K+"},
+                {"title": "Python adds a new language feature", "link": "javascript:alert(1)"},
                 {"title": "Local team wins championship", "link": "https://example.test/sports"},
                 {"title": "Spring Boot improves application development", "link": "https://example.test/spring"},
             ],
@@ -74,7 +100,7 @@ class SoftwareTrendFilterTests(unittest.TestCase):
     def test_discovery_reports_total_feed_failure_instead_of_silent_empty_success(self):
         with patch.object(trends, "make_session", return_value=object()):
             with patch.object(trends, "fetch_feed", side_effect=RuntimeError("offline")):
-                with self.assertRaisesRegex(RuntimeError, "All 9 trend feeds failed"):
+                with self.assertRaisesRegex(RuntimeError, "All 13 trend feeds failed"):
                     trends.discover_trends()
 
     def test_filter_removes_unrelated_legacy_rows_without_mutating_them(self):
@@ -108,6 +134,16 @@ class SoftwareTrendFilterTests(unittest.TestCase):
         self.assertEqual(trends._popularity_value({"ht_approx_traffic": "1.5M+"}), 1500000)
         self.assertIsNone(trends._popularity_value({}))
         self.assertIsNone(trends._popularity_value({"ht_approx_traffic": "not reported"}))
+
+    def test_article_links_must_be_absolute_http_urls_without_embedded_credentials(self):
+        self.assertTrue(trends.valid_article_url("https://news.example.test/story"))
+        self.assertTrue(trends.valid_article_url("http://news.example.test/story"))
+        for url in ("", "javascript:alert(1)", "//news.example.test/story",
+                    "https://user:password@news.example.test/story", "not a url",
+                    "https://news.example.test:bad/story", "http://localhost/story",
+                    "http://127.0.0.1/story", "http://news/story"):
+            with self.subTest(url=url):
+                self.assertFalse(trends.valid_article_url(url))
 
     def test_diversity_round_robins_categories_and_drops_similar_topics(self):
         items = [

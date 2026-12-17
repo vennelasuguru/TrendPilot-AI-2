@@ -20,7 +20,10 @@ import requests
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
-from imagegen import create_post_image
+if __package__:
+    from .imagegen import create_post_image
+else:  # Support imports when launched from the backend directory.
+    from imagegen import create_post_image
 
 
 DEFAULT_REEL_SECONDS = 8.0
@@ -90,8 +93,8 @@ def hardware_report(output_dir=None) -> dict:
 
 
 def select_video_provider(report=None) -> str:
-    """Use only local FFmpeg composition with the existing FLUX image provider."""
-    return "verified_free_ai_video"
+    """Identify the real pipeline: FLUX stills animated and rendered by FFmpeg."""
+    return "local_flux_ffmpeg_motion"
 
 
 def generate_reel_assets(topic: str, source: str = "") -> dict:

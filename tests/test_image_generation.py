@@ -172,10 +172,11 @@ class ImageGenerationWorkflowTests(unittest.TestCase):
         run_date = f"{app.now().date().isoformat()}:{self.owner}"
         with app.connect() as connection:
             run = connection.execute(
-                "SELECT status,generated_count FROM daily_generation_runs WHERE run_date=?",
+                "SELECT status,generated_count,error FROM daily_generation_runs WHERE run_date=?",
                 (run_date,),
             ).fetchone()
-        self.assertEqual(run["status"], "incomplete")
+        self.assertEqual(run["status"], "failed")
+        self.assertTrue(run["error"].startswith("permanent:"))
         self.assertEqual(run["generated_count"], 0)
 
     def test_suggestion_automation_stops_after_daily_image_quota_is_exhausted(self):
@@ -208,14 +209,68 @@ class ImageGenerationWorkflowTests(unittest.TestCase):
 
     def test_cloudflare_quota_failure_does_not_retry_or_save_an_image(self):
         response = Mock(ok=False, status_code=429)
+        response.json.return_value = {
+            "errors": [{"code": 3036, "message": "Daily free allocation exhausted"}]
+        }
         with patch.dict("os.environ", {
             "CLOUDFLARE_ACCOUNT_ID": "account-test",
             "CLOUDFLARE_API_TOKEN": "secret-test",
             "IMAGE_PROVIDER": "cloudflare",
         }), patch.object(imagegen.requests, "post", return_value=response) as post:
-            with self.assertRaisesRegex(RuntimeError, "quota is exhausted"):
+            with self.assertRaisesRegex(RuntimeError, "daily free allocation is exhausted"):
                 imagegen.create_post_image("Prompt", "Topic")
         self.assertEqual(post.call_count, 1)
+
+    def test_cloudflare_temporary_capacity_error_retries_once_and_saves_real_image(self):
+        raw = io.BytesIO()
+        Image.new("RGB", (512, 640), (90, 40, 130)).save(raw, format="PNG")
+        limited = Mock(ok=False, status_code=429)
+        limited.headers = {"Retry-After": "0"}
+        limited.json.return_value = {"errors": [{"code": 3040, "message": "Worker at capacity"}]}
+        success = Mock(ok=True, status_code=200)
+        success.json.return_value = {
+            "success": True,
+            "result": {"image": base64.b64encode(raw.getvalue()).decode("ascii")},
+        }
+        with patch.dict("os.environ", {
+            "CLOUDFLARE_ACCOUNT_ID": "account-test",
+            "CLOUDFLARE_API_TOKEN": "secret-test",
+            "IMAGE_PROVIDER": "cloudflare",
+        }), patch.object(imagegen, "OUTPUTS", self.outputs), patch.object(
+            imagegen.requests, "post", side_effect=[limited, success]
+        ) as post, patch.object(imagegen.time, "sleep") as sleep:
+            path = imagegen.create_post_image("Prompt", "Topic")
+        self.assertEqual(post.call_count, 2)
+        sleep.assert_called_once_with(0.0)
+        with Image.open(path) as generated:
+            self.assertEqual(generated.format, "JPEG")
+
+    def test_cloudflare_unclassified_429_is_not_retried(self):
+        response = Mock(ok=False, status_code=429)
+        response.json.return_value = {"errors": [{"code": 9999, "message": "Rate limit"}]}
+        with patch.dict("os.environ", {
+            "CLOUDFLARE_ACCOUNT_ID": "account-test",
+            "CLOUDFLARE_API_TOKEN": "secret-test",
+            "IMAGE_PROVIDER": "cloudflare",
+        }), patch.object(imagegen.requests, "post", return_value=response) as post:
+            with self.assertRaises(imagegen.CloudflareImageGenerationError) as error:
+                imagegen.create_post_image("Prompt", "Topic")
+        self.assertTrue(error.exception.permanent)
+        post.assert_called_once()
+
+    def test_cloudflare_invalid_credentials_fail_once_without_exposing_token(self):
+        response = Mock(ok=False, status_code=401)
+        response.json.return_value = {"errors": [{"code": 10000, "message": "invalid token secret-token"}]}
+        with patch.dict("os.environ", {
+            "CLOUDFLARE_ACCOUNT_ID": "account-test",
+            "CLOUDFLARE_API_TOKEN": "secret-token",
+            "IMAGE_PROVIDER": "cloudflare",
+        }), patch.object(imagegen.requests, "post", return_value=response) as post:
+            with self.assertRaises(imagegen.CloudflareImageGenerationError) as error:
+                imagegen.create_post_image("Prompt", "Topic")
+        self.assertIn("rejected the configured API token", str(error.exception))
+        self.assertNotIn("secret-token", str(error.exception))
+        post.assert_called_once()
 
     def test_paid_and_local_image_providers_are_rejected(self):
         with patch.dict("os.environ", {"IMAGE_PROVIDER": "openai"}):

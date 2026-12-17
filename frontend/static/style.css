@@ -3340,7 +3340,8 @@ select option { color: var(--tp-text); background: #fff; }
   background: #f8f0fb;
   color: #6847a9;
 }
-.status.failed, .reel-status.failed, .reel-status.rejected,
+.status.failed, .post-status.failed, .post-status.rejected,
+.reel-status.failed, .reel-status.rejected,
 .calendar-post-status.failed, .calendar-post-status.rejected,
 .api-warning, .suggestion-generation-error, .reel-error, .auth-error,
 .post-management-card .delete-instagram-action {

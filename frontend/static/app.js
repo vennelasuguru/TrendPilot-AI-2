@@ -1,7 +1,7 @@
 const state = {
   dashboard: null, insights: null, insightsDays: 30, route: "dashboard",
   reelSuggestions: [], reelsLoading: false, reelsBusy: new Set(), reelProvider: null, reelStatusFilter: "waiting",
-  suggestedPosts: [], suggestionsGeneration: null, suggestionsLoading: false,
+  suggestedPosts: [], suggestionsGeneration: null, suggestionsLoading: false, trendsBusy: new Set(),
   suggestionsError: "", suggestionsFilter: "active", suggestionsBusy: new Set(),
   suggestionsRequest: false, suggestionsRetrying: false,
   postsFilter: "all", search: "", calendarMonth: null, selectedDate: null,
@@ -435,12 +435,24 @@ function renderDashboard() {
   const imageUsage = state.dashboard?.daily_image_usage || {};
   const todayGenerated = imageUsage.generated ?? 0;
   const target = imageUsage.target ?? 15;
+  const dailyTarget = state.dashboard?.daily_target ?? target;
   const imageGenerationNotice = imageUsage.error
     ? `<div class="api-warning"><b>Image generation paused</b><p>${esc(imageUsage.error)}</p></div>`
     : todayGenerated >= target
       ? `<div class="api-warning"><b>Daily image limit reached</b><p>No more images will be generated today (${todayGenerated}/${target}).</p></div>`
       : "";
   const trendRefresh = state.dashboard?.trend_last_refresh;
+  const dailyRun = state.dashboard?.daily_run;
+  const runError = String(dailyRun?.error || "").replace(/^permanent:\s*/i, "");
+  const dailyRunNotice = dailyRun?.status === "running"
+    ? `<div class="api-warning"><b>Technology draft generation running</b><p>${Number(dailyRun.generated_count||0)} of ${dailyTarget} completed today. New drafts appear in Pending Approval after their images are saved.</p></div>`
+    : ["incomplete","failed"].includes(dailyRun?.status)
+      ? `<div class="api-warning"><b>Technology draft generation ${dailyRun.status}</b><p>${esc(runError || `Generated ${Number(dailyRun.generated_count||0)} of ${dailyTarget} drafts. Scheduled recovery will retry when allowed.`)}</p></div>`
+      : "";
+  const trendDiscovery = state.dashboard?.trend_discovery || {};
+  const trendDiscoveryNotice = trendDiscovery.status === "failed"
+    ? `<div class="api-warning"><b>Technology trend refresh failed</b><p>${esc(trendDiscovery.error || "Trend feeds could not be refreshed. The last successful topics are preserved.")}</p></div>`
+    : "";
   const engagementRate = latestMetric(metrics.engagement_rate);
   const engagementReason = unavailableReason(state.insights, "engagement_rate");
   $("app-content").innerHTML = `
@@ -448,6 +460,8 @@ function renderDashboard() {
       `<button class="secondary" onclick="navigate('calendar')">View Calendar &nbsp;→</button>`)}
     ${state.insights?.stale ? `<div class="api-warning"><b>Showing cached Instagram data</b><p>${esc(state.insights.stale_reason || "The latest metrics could not be refreshed.")}</p></div>` : ""}
     ${imageGenerationNotice}
+    ${dailyRunNotice}
+    ${trendDiscoveryNotice}
     <section class="summary-grid">
       <article class="summary-card purple"><div class="summary-icon">✦</div><div><b>${todayGenerated} / ${target}</b><small>Images Generated Today</small></div></article>
       <article class="summary-card green"><div class="summary-icon">◷</div><div><b>${counts.pending_approval || 0}</b><small>Pending Approval</small></div></article>
@@ -837,10 +851,30 @@ function renderTrends() {
     try { tags=typeof t.hashtags==="string"?JSON.parse(t.hashtags||"[]"): (t.hashtags||[]); } catch {}
     const tagText=tags.slice(0,6).map(tag=>`#${esc(tag)}`).join(" ");
     const title=esc(t.display_title||t.topic);
-    const sourceLink=/^https:\/\//i.test(t.url||"")?`<a href="${esc(t.url)}" target="_blank" rel="noopener noreferrer">Open source</a>`:"";
+    const sourceLink=/^https?:\/\//i.test(t.url||"")?`<a href="${esc(t.url)}" target="_blank" rel="noopener noreferrer">Open source</a>`:"";
     const popularity=t.popularity!==null&&t.popularity!==undefined?`Approx. search volume ${number(t.popularity)} (Google Trends)`:"Popularity not reported by source";
-    return `<article><span>${i+1}</span><div><b title="Original headline: ${esc(t.topic)}">${title}</b><small>${esc(t.source||"Trend source")} · ${esc(t.category||"Trending")}</small><small>${tagText||"Suggested hashtags unavailable"} · Discovered ${esc(t.discovered_at?dateLabel(t.discovered_at)+" "+timeLabel(t.discovered_at):"Recently")}</small><small>${sourceLink}</small></div><strong>${popularity}</strong></article>`;
+    const busy=state.trendsBusy.has(Number(t.id));
+    const summary=t.summary?`<details><summary>Article summary</summary><p>${esc(t.summary)}</p></details>`:"";
+    return `<article><span>${i+1}</span><div><b title="Original headline: ${esc(t.topic)}">${title}</b><small>${esc(t.source||"Trend source")} · ${esc(t.category||"Trending")}</small><small>${tagText||"Suggested hashtags unavailable"} · Discovered ${esc(t.discovered_at?dateLabel(t.discovered_at)+" "+timeLabel(t.discovered_at):"Recently")}</small><small>${sourceLink}</small>${summary}</div><strong>${popularity}<button class="primary" type="button" ${busy?"disabled":""} onclick="generatePostFromTrend(${Number(t.id)})">${busy?"Generating…":"Generate draft"}</button></strong></article>`;
   }).join(""):'<div class="empty-block">No trends discovered yet.</div>'}</div></section>`;
+}
+
+async function generatePostFromTrend(trendId) {
+  const id=Number(trendId);
+  if (!Number.isInteger(id) || id<1 || state.trendsBusy.has(id)) return;
+  state.trendsBusy.add(id);
+  if (state.route==="trends") renderTrends();
+  try {
+    const result=await api(`/api/trends/${id}/generate-post`, {method:"POST"});
+    state.dashboard=await api("/api/dashboard");
+    showToast(result.status==="pending_approval" ? "Draft is ready under Pending Approval." : `This topic already has a post with status ${result.status}.`);
+    if (state.route==="trends") renderTrends();
+  } catch (error) {
+    alert(error.message);
+  } finally {
+    state.trendsBusy.delete(id);
+    if (state.route==="trends") renderTrends();
+  }
 }
 
 function renderAnalytics() {
@@ -886,19 +920,13 @@ function postsWithInstagramMedia() {
 
 function renderPosts() {
   const posts = postsWithInstagramMedia();
-  const selected = state.postsFilter==="all"
-    ? posts
-    : posts.filter(p=>p.status===state.postsFilter);
+  const statusFilters = window.TrendPilotPostStatus;
+  const selected = statusFilters.filter(posts, state.postsFilter);
   const filtered = selected.filter(p=>!state.search || `${p.topic||""} ${p.caption||""}`.toLowerCase().includes(state.search));
-  const filters = ["all","pending_approval","scheduled","published","rejected"];
-  const filterLabels = {
-    all:"All", pending_approval:"Pending Approval",
-    scheduled:"Scheduled", published:"Published", rejected:"Rejected"
-  };
-  $("app-content").innerHTML = `${pageHeader("Posts","Manage generated and published Instagram posts")}<section class="posts-page-toolbar"><div>${filters.map(s=>`<button class="${state.postsFilter===s?"active":""}" onclick="setPostsFilter('${s}')">${filterLabels[s]}</button>`).join("")}</div><div><button onclick="document.getElementById('generated-image-zip').click()">Import image ZIP</button><input id="generated-image-zip" type="file" accept=".zip,application/zip" hidden onchange="importGeneratedImageZip(this)"><input type="search" placeholder="Search posts..." oninput="state.search=this.value.toLowerCase();renderPosts()"></div></section><section class="posts-management-grid">${filtered.length?filtered.map(p=>{
+  $("app-content").innerHTML = `${pageHeader("Posts","Manage generated and published Instagram posts")}<section class="posts-page-toolbar"><div>${statusFilters.filters.map(s=>`<button class="${state.postsFilter===s?"active":""}" onclick="setPostsFilter('${s}')">${statusFilters.labels[s]}</button>`).join("")}</div><div><button onclick="document.getElementById('generated-image-zip').click()">Import image ZIP</button><input id="generated-image-zip" type="file" accept=".zip,application/zip" hidden onchange="importGeneratedImageZip(this)"><input type="search" placeholder="Search posts..." oninput="state.search=this.value.toLowerCase();renderPosts()"></div></section><section class="posts-management-grid">${filtered.length?filtered.map(p=>{
     let actions = "";
     const busy = state.postsBusy.has(p.id);
-    if (p.status==="pending_approval") actions=`<button class="secondary" onclick="previewGeneratedPost(${p.id})">Preview</button><button class="secondary" onclick="editGeneratedPost(${p.id})">Edit</button><button class="approve-action" onclick="approveDraft(${p.id})">Approve &amp; Schedule</button><button class="reject-action" onclick="rejectPost(${p.id})">Reject</button>`;
+    if (p.status==="pending_approval") actions=`<button class="secondary" onclick="previewGeneratedPost(${p.id})">Preview</button><button class="secondary" onclick="editGeneratedPost(${p.id})">Edit</button><button class="secondary" ${busy?"disabled":""} onclick="regenerateDraft(${p.id})">${busy?"Regenerating…":"Regenerate image and caption"}</button><button class="approve-action" onclick="approveDraft(${p.id})">Approve &amp; Schedule</button><button class="reject-action" onclick="rejectPost(${p.id})">Reject</button>`;
     else if (p.status==="scheduled" || p.status==="approved") actions=`<button class="approve-action" ${busy?"disabled":""} onclick="publishLocalPost(${p.id})">Post Now</button><button class="reject-action" ${busy?"disabled":""} onclick="rejectPost(${p.id})">Reject</button>`;
     else if (p.status==="published" && p.instagram_id && Number.isInteger(p.id)) actions=`<button class="delete-instagram-action" ${busy?"disabled":""} onclick="deleteInstagramPost(${p.id})">Delete</button>`;
     const image = p.image_url
@@ -909,7 +937,7 @@ function renderPosts() {
       : "";
     if (p.instagram_permalink) actions += `<a class="secondary" href="${esc(p.instagram_permalink)}" target="_blank" rel="noopener noreferrer">View on Instagram</a>`;
     const status = String(p.status || "unknown");
-    const showStatusBadge = !busy && !["approved","publishing","failed"].includes(status);
+    const showStatusBadge = !busy;
     const statusBadge = showStatusBadge
       ? `<span class="post-status ${esc(status.toLowerCase().replace(/[^a-z0-9_-]/g, "-"))}">${esc(status.replaceAll("_"," ").replace(/\b\w/g, letter => letter.toUpperCase()))}</span>`
       : "";
@@ -1107,7 +1135,7 @@ function renderReelSuggestions() {
     const id = Number(reel.id), busy = state.reelsBusy.has(id);
     const video = reel.video_url
       ? `<video id="reel-video-${id}" class="reel-preview w-full h-full object-cover object-center" controls playsinline preload="metadata" poster="${esc(reel.thumbnail_url || "")}" src="${esc(reel.video_url)}"></video>`
-      : `<div class="reel-video-placeholder">${reel.status === "failed" ? "Generation failed. Automatic recovery will retry when available." : "Reel is being generated automatically."}</div>`;
+      : `<div class="reel-video-placeholder">${reel.status === "failed" ? "Reel generation failed. Review the error below and retry when ready." : "Reel is being generated automatically."}</div>`;
     let actions = "";
     if (reel.status === "processing" || reel.status === "trend_discovered") actions += `<span class="reel-processing">Working… this page will refresh automatically.</span>`;
     if (reel.status === "ready_for_review") {
@@ -1117,6 +1145,9 @@ function renderReelSuggestions() {
     if (reel.status === "scheduled" || (reel.status === "failed" && reel.linked_post_id)) {
       actions += `<button class="publish-action" ${busy?"disabled":""} onclick="publishReelNow(${id})">${busy?"Publishing…":"POST NOW"}</button>`;
       actions += `<button class="reject-action" ${busy?"disabled":""} onclick="reelAction(${id},'reject')">REJECT</button>`;
+    }
+    if (["failed","rejected","awaiting_video"].includes(reel.status) && !reel.linked_post_id) {
+      actions += `<button class="secondary" ${busy?"disabled":""} onclick="reelAction(${id},'regenerate')">${busy?"Retrying…":"Regenerate Reel"}</button>`;
     }
     actions += `<button type="button" class="reel-utility-action" ${reel.video_url ? `onclick="previewReel(${id})"` : "disabled"}>▶ Preview</button>`;
     actions += `<button type="button" class="reel-utility-action" ${reel.status === "ready_for_review" ? `onclick="toggleReelEdit(${id})"` : "disabled"}>Edit</button>`;
@@ -1173,7 +1204,7 @@ function renderReelSuggestions() {
       : "";
     return `<article class="reel-card panel"><div class="reel-card-media">${preview}</div><div class="reel-card-content"><h2>${esc(reel.caption || "Instagram Reel")}</h2><small>${esc(dateLabel(reel.published_at))}</small><div class="reel-actions">${sourceLink}</div></div></article>`;
   }).join("");
-  $("app-content").innerHTML = `${pageHeader("Suggested Reels",`${dailyReelMessage} Up to ${reelLimit} automatically generated topic-specific Reels, ready for your review.`)}${!provider.video_generation_available?`<div class="reel-provider-note"><b>Automatic Reel generation unavailable:</b> ${esc(empty)}</div>`:""}<section class="panel"><div class="section-head"><div><h2>Published Instagram Reels</h2><small>Reels and video media accessible to the connected account</small></div></div><section class="reel-suggestions-grid">${instagramReelCards || `<div class="reel-empty">${state.insightsLoading ? "Loading Instagram Reels…" : "No accessible Instagram Reels found."}</div>`}</section></section><div class="reel-status-filters" role="group" aria-label="Filter generated Reels by status">${filterButtons}</div><section class="reel-suggestions-grid">${filteredCards || `<div class="reel-empty panel">${cards.length ? `No Reels in ${selectedSection.title}.` : esc(empty)}</div>`}</section>`;
+  $("app-content").innerHTML = `${pageHeader("Suggested Reels",`${dailyReelMessage} Local video output animates four generated FLUX images with FFmpeg, narration, subtitles, and audio; it is not AI-generated video.`)}${!provider.video_generation_available?`<div class="reel-provider-note"><b>Automatic Reel generation unavailable:</b> ${esc(empty)}</div>`:""}<section class="panel"><div class="section-head"><div><h2>Published Instagram Reels</h2><small>Reels and video media accessible to the connected account</small></div></div><section class="reel-suggestions-grid">${instagramReelCards || `<div class="reel-empty">${state.insightsLoading ? "Loading Instagram Reels…" : "No accessible Instagram Reels found."}</div>`}</section></section><div class="reel-status-filters" role="group" aria-label="Filter generated Reels by status">${filterButtons}</div><section class="reel-suggestions-grid">${filteredCards || `<div class="reel-empty panel">${cards.length ? `No Reels in ${selectedSection.title}.` : esc(empty)}</div>`}</section>`;
 }
 
 function setReelStatusFilter(filter) {
@@ -1188,7 +1219,7 @@ async function reelAction(id, action) {
   state.reelsBusy.add(id); renderReelSuggestions();
   try {
     await api(`/api/reel-suggestions/${id}/${action}`, {method:"POST"});
-    showToast(action === "approve" ? "Reel approved and added to the existing schedule." : action === "reject" ? "Reel rejected and archived." : "Reel processing started.");
+    showToast(action === "approve" ? "Reel approved and added to the existing schedule." : action === "reject" ? "Reel rejected and archived." : action === "regenerate" ? "Reel regeneration started." : "Reel processing started.");
     await loadReelSuggestions();
   } catch (error) { alert(error.message); }
   finally { state.reelsBusy.delete(id); if (state.route==="reels") renderReelSuggestions(); }
@@ -1305,7 +1336,9 @@ async function approveDraft(postId) {
     renderPosts();
     state.dashboard = await api("/api/dashboard");
     renderPosts();
-    showToast("Post approved and scheduled.");
+    showToast(result.status === "scheduled"
+      ? "Post approved and scheduled."
+      : "Post approved. Automatic scheduling will retry when a slot is available.");
   } catch (error) {
     const post = (state.dashboard?.posts || []).find(item => item.id === postId);
     if (post) post.error = error.message;
@@ -1315,16 +1348,22 @@ async function approveDraft(postId) {
 }
 
 async function regenerateDraft(postId) {
+  if (state.postsBusy.has(postId)) return;
   if (!confirm("Generate a new caption, hashtags, and image for this draft?")) return;
+  state.postsBusy.add(postId);
+  if (state.route==="posts") renderPosts();
   try {
     await api(`/api/posts/${postId}/regenerate`, {method:"POST"});
     state.dashboard = await api("/api/dashboard");
-    renderPosts();
+    if (state.route==="posts") renderPosts();
     showToast("Draft content regenerated.");
   } catch (error) {
     alert(error.message);
     state.dashboard = await api("/api/dashboard");
-    renderPosts();
+    if (state.route==="posts") renderPosts();
+  } finally {
+    state.postsBusy.delete(postId);
+    if (state.route==="posts") renderPosts();
   }
 }
 
