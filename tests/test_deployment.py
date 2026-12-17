@@ -37,14 +37,19 @@ class DeploymentConfigurationTests(unittest.TestCase):
 
     def test_instagram_oauth_starts_and_returns_through_vercel_proxy(self):
         root = Path(__file__).resolve().parents[1]
-        login_url = "https://trendpilot-ai-2-frontend.vercel.app/auth/instagram"
         callback_url = "https://trendpilot-ai-2-frontend.vercel.app/auth/instagram/callback"
         frontend = (root / "frontend" / "static" / "app.js").read_text(encoding="utf-8")
-        self.assertIn(f'window.location.assign("{login_url}")', frontend)
+        self.assertIn('api("/api/auth/instagram-start")', frontend)
+        self.assertNotIn("trendpilot-ai-2-frontend.vercel.app/auth/instagram", frontend)
 
         import authentication
+        import app
         with patch.dict(os.environ, {"INSTAGRAM_REDIRECT_URI": callback_url}):
             self.assertEqual(authentication.oauth_redirect_uri(), callback_url)
+            self.assertEqual(
+                app.instagram_oauth_start_url(),
+                {"url": "https://trendpilot-ai-2-frontend.vercel.app/auth/instagram"},
+            )
 
         for config_path in (root / "vercel.json", root / "frontend" / "vercel.json"):
             config = json.loads(config_path.read_text(encoding="utf-8"))

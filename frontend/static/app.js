@@ -1635,8 +1635,17 @@ async function renderRoute() {
 
 window.addEventListener("hashchange", renderRoute);
 window.addEventListener("load", async () => {
-  $("instagram-login-button").addEventListener("click", () => {
-    window.location.assign("https://trendpilot-ai-2-frontend.vercel.app/auth/instagram");
+  $("instagram-login-button").addEventListener("click", async () => {
+    const button = $("instagram-login-button");
+    button.disabled = true;
+    try {
+      const {url} = await api("/api/auth/instagram-start");
+      if (!url) throw new Error("Could not determine the Instagram sign-in URL.");
+      window.location.assign(url);
+    } catch (error) {
+      showLogin(error.message || "Could not start Instagram sign-in. Please retry.");
+      button.disabled = false;
+    }
   });
   $("logout-button").addEventListener("click", logout);
   if (!await initializeAuth()) return;

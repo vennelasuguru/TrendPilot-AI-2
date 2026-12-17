@@ -837,6 +837,19 @@ def instagram_oauth_start(request: Request):
     return response
 
 
+@app.get("/api/auth/instagram-start")
+def instagram_oauth_start_url():
+    """Return the OAuth entry URL on the same host as the configured callback."""
+    try:
+        callback = urlsplit(authentication.oauth_redirect_uri())
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    # The callback URL has already been restricted to HTTPS and the expected
+    # path. Keep its host as the browser-visible OAuth host so its host-only
+    # nonce cookie will be sent back on the callback.
+    return {"url": f"{callback.scheme}://{callback.netloc}/auth/instagram"}
+
+
 @app.get("/auth/instagram/callback")
 def instagram_oauth_callback(request: Request):
     state = request.query_params.get("state", "")

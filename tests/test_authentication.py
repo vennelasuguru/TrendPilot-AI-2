@@ -205,6 +205,17 @@ class AuthenticationTests(unittest.TestCase):
         }):
             self.assertEqual(authentication.oauth_redirect_uri(), redirect_uri)
 
+    def test_oauth_start_url_uses_configured_callback_host(self):
+        redirect_uri = "https://trendpilot-ai-2-frontend.vercel.app/auth/instagram/callback"
+        with patch.dict(os.environ, {
+            "PUBLIC_BASE_URL": "https://trendpilot-ai-2-gexk.onrender.com",
+            "INSTAGRAM_REDIRECT_URI": redirect_uri,
+        }):
+            self.assertEqual(
+                app.instagram_oauth_start_url(),
+                {"url": "https://trendpilot-ai-2-frontend.vercel.app/auth/instagram"},
+            )
+
     def test_oauth_callback_logs_state_failure_reason_without_credentials(self):
         nonce_secret = "oauth-nonce-for-diagnostic-test"
         with app.connect() as connection:
