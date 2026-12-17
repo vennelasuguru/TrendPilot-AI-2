@@ -13,9 +13,10 @@ class DeploymentConfigurationTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         blueprint = (root / "render.yaml").read_text(encoding="utf-8")
 
-        self.assertIn("name: trendpilot-ai", blueprint)
-        self.assertIn("buildCommand: pip install -r backend/requirements.txt", blueprint)
-        self.assertIn("startCommand: uvicorn app:app --app-dir backend --host 0.0.0.0 --port $PORT", blueprint)
+        self.assertIn("name: TrendPilot-AI-2", blueprint)
+        self.assertIn("rootDir: backend", blueprint)
+        self.assertIn("buildCommand: pip install -r requirements.txt", blueprint)
+        self.assertIn("startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT", blueprint)
         self.assertIn("healthCheckPath: /api/health", blueprint)
         self.assertIn('value: "false"', blueprint)
         for required_secret in (
