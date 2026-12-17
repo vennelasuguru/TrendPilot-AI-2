@@ -2,11 +2,8 @@
   const filters = Object.freeze([
     "all",
     "pending_approval",
-    "approved",
     "scheduled",
-    "publishing",
     "published",
-    "failed",
     "rejected",
   ]);
   const labels = Object.freeze({
@@ -24,10 +21,15 @@
     failed: "Failed",
     rejected: "Rejected",
   });
-  const filter = (posts, selected) =>
-    selected === "all" ? posts : posts.filter((post) => post.status === selected);
+  const publishingFailure = /(?:instagram|meta).{0,60}(?:media creation|media publishing|publishing|publish).{0,40}(?:failed|failure|error)|(?:media creation|media publishing|instagram publishing).{0,40}(?:failed|failure|error)/i;
+  const isFailed = (post) => post?.status === "failed" ||
+    publishingFailure.test(String(post?.error || ""));
+  const filter = (posts, selected) => {
+    const visible = (posts || []).filter((post) => !isFailed(post));
+    return selected === "all" ? visible : visible.filter((post) => post.status === selected);
+  };
 
-  const api = Object.freeze({ filters, labels, filter });
+  const api = Object.freeze({ filters, labels, filter, isFailed });
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.TrendPilotPostStatus = api;
 })(typeof window !== "undefined" ? window : globalThis);

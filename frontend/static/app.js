@@ -8,7 +8,8 @@ const state = {
   calendarView: "month", calendarPosts: [], calendarTimeZone: "Asia/Kolkata", calendarLoading: false,
   calendarError: "", calendarRequest: 0, calendarBusy: new Set(), postsBusy: new Set(),
   postActionLabels: new Map(),
-  authenticated: false, csrfToken: "", account: null, insightsLoading: false
+  authenticated: false, csrfToken: "", account: null, insightsLoading: false,
+  insightsRequest: null, dashboardRequest: null
 };
 const $ = (id) => document.getElementById(id);
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
@@ -198,11 +199,27 @@ function calendarDateLabel(key, options = {weekday:"long", month:"long", day:"nu
 }
 
 function postCaption(post) {
-  const caption = String(post.caption ?? "");
+  const seen = new Set();
+  const hashtagPattern = /(^|[^\p{L}\p{N}_#])#([\p{L}\p{N}_]+)/gu;
+  const caption = String(post.caption ?? "")
+    .replace(hashtagPattern, (match, prefix, tag) => {
+      const key = tag.toLowerCase();
+      if (seen.has(key)) return prefix;
+      seen.add(key);
+      return `${prefix}#${tag}`;
+    })
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\s+([,.;:!?])/g, "$1")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
   const tags = Array.isArray(post.hashtags) ? post.hashtags : [];
-  const hashtags = tags.map(tag => {
-    const value = String(tag);
-    return value.startsWith("#") ? value : `#${value}`;
+  const hashtags = tags.flatMap(tag => {
+    const value = String(tag).trim().replace(/^#+/, "");
+    const key = value.toLowerCase();
+    if (!value || seen.has(key)) return [];
+    seen.add(key);
+    return [`#${value}`];
   });
   return [caption, hashtags.join(" ")].filter(Boolean).join("\n\n");
 }
@@ -341,46 +358,65 @@ function setConnection(data) {
 
 async function loadInsights(forceRefresh = false) {
   if (!state.authenticated) return;
+  if (state.insightsRequest) return state.insightsRequest;
   state.insightsLoading = true;
   if (state.route === "insights") renderInsights();
-  try {
-    const insights = await api(`/api/instagram/insights?days=${state.insightsDays}&refresh=${forceRefresh}`);
-    if (!state.authenticated) return;
-    state.insights = insights;
-    setConnection(state.insights);
-  } catch (error) {
-    if (!state.authenticated) return;
-    state.insights = {connected:false, reason:error.message, account:null, metrics:{}, published_posts:[], unavailable:[{metric:"account",reason:error.message}]};
-    setConnection(state.insights);
-  } finally {
-    state.insightsLoading = false;
-    if (state.authenticated && state.route === "insights") renderInsights();
-  }
+  const request = (async () => {
+    try {
+      const insights = await api(`/api/instagram/insights?days=${state.insightsDays}&refresh=${forceRefresh}`);
+      if (!state.authenticated) return;
+      state.insights = insights;
+      setConnection(state.insights);
+    } catch (error) {
+      if (!state.authenticated) return;
+      state.insights = {connected:false, reason:error.message, account:null, metrics:{}, published_posts:[], unavailable:[{metric:"account",reason:error.message}]};
+      setConnection(state.insights);
+    } finally {
+      state.insightsLoading = false;
+      state.insightsRequest = null;
+      if (state.authenticated) {
+        if (state.route === "insights") renderInsights();
+        if (state.route === "dashboard") renderDashboard();
+      }
+    }
+  })();
+  state.insightsRequest = request;
+  return request;
 }
 
 async function loadDashboard() {
   if (!state.authenticated) return;
+  if (state.dashboardRequest) return state.dashboardRequest;
   const previous = state.dashboard;
-  const dashboard = await api("/api/dashboard");
-  if (!state.authenticated) return;
-  state.dashboard = dashboard;
-  if (previous) {
-    const knownIds = new Set(previous.posts.map(post => post.id));
-    const newDrafts = state.dashboard.posts.filter(
-      post => post.status === "pending_approval" && !knownIds.has(post.id)
-    ).length;
-    if (newDrafts) showToast(`${newDrafts} new draft${newDrafts === 1 ? "" : "s"} generated.`);
-  } else if (state.dashboard.daily_run?.status === "complete" &&
-             state.dashboard.daily_run.generated_count > 0) {
-    showToast(`${state.dashboard.daily_run.generated_count} daily drafts are ready for review.`);
-  }
-  await loadInsights();
-  if (!state.authenticated) return;
-  if (state.route === "dashboard") renderDashboard();
-  if (state.route === "insights") renderInsights();
-  if (state.route === "analytics") renderAnalytics();
-  if (state.route === "posts") renderPosts();
-  if (state.route === "calendar") loadCalendarPosts();
+  const request = (async () => {
+    try {
+      const dashboard = await api("/api/dashboard");
+      if (!state.authenticated) return;
+      state.dashboard = dashboard;
+      if (previous) {
+        const knownIds = new Set(previous.posts.map(post => post.id));
+        const newDrafts = state.dashboard.posts.filter(
+          post => post.status === "pending_approval" && !knownIds.has(post.id)
+        ).length;
+        if (newDrafts) showToast(`${newDrafts} new draft${newDrafts === 1 ? "" : "s"} generated.`);
+      } else if (state.dashboard.daily_run?.status === "complete" &&
+                 state.dashboard.daily_run.generated_count > 0) {
+        showToast(`${state.dashboard.daily_run.generated_count} daily drafts are ready for review.`);
+      }
+      if (state.route === "dashboard") renderDashboard();
+      if (state.route === "insights") renderInsights();
+      if (state.route === "analytics") renderAnalytics();
+      if (state.route === "posts") renderPosts();
+      if (state.route === "calendar") loadCalendarPosts();
+      // Instagram calls are slower and already cached server-side; keep them off
+      // the critical path for the dashboard and other local content screens.
+      if (state.route === "dashboard" || state.route === "insights") void loadInsights();
+    } finally {
+      state.dashboardRequest = null;
+    }
+  })();
+  state.dashboardRequest = request;
+  return request;
 }
 
 function showToast(message) {
@@ -900,7 +936,7 @@ function postsWithInstagramMedia() {
       id: local?.id ?? `instagram-${instagramId}`,
       source: "instagram",
       instagram_id: instagramId,
-      status: "published",
+      status: local?.status || "published",
       topic: media.topic || media.caption || "Instagram post",
       caption: media.caption || local?.caption || "",
       image_url: media.image_url || media.thumbnail_url || local?.image_url || null,
@@ -922,14 +958,15 @@ function postsWithInstagramMedia() {
 function renderPosts() {
   const posts = postsWithInstagramMedia();
   const statusFilters = window.TrendPilotPostStatus;
+  if (!statusFilters.filters.includes(state.postsFilter)) state.postsFilter = "all";
   const selected = statusFilters.filter(posts, state.postsFilter);
   const filtered = selected.filter(p=>!state.search || `${p.topic||""} ${p.caption||""}`.toLowerCase().includes(state.search));
-  $("app-content").innerHTML = `${pageHeader("Posts","Manage generated and published Instagram posts")}<section class="posts-page-toolbar"><div>${statusFilters.filters.map(s=>`<button class="${state.postsFilter===s?"active":""}" onclick="setPostsFilter('${s}')">${statusFilters.labels[s]}</button>`).join("")}</div><div><button onclick="document.getElementById('generated-image-zip').click()">Import image ZIP</button><input id="generated-image-zip" type="file" accept=".zip,application/zip" hidden onchange="importGeneratedImageZip(this)"><input type="search" placeholder="Search posts..." oninput="state.search=this.value.toLowerCase();renderPosts()"></div></section><section class="posts-management-grid">${filtered.length?filtered.map(p=>{
+  $("app-content").innerHTML = `${pageHeader("Posts","Manage generated and published Instagram posts")}<section class="posts-page-toolbar"><div>${statusFilters.filters.map(s=>`<button class="${state.postsFilter===s?"active":""}" onclick="setPostsFilter('${s}')">${statusFilters.labels[s]}</button>`).join("")}</div><div><button onclick="document.getElementById('generated-image-zip').click()">Import image ZIP</button><input id="generated-image-zip" type="file" accept=".zip,application/zip" hidden onchange="importGeneratedImageZip(this)"><input id="posts-search" type="search" placeholder="Search posts..." value="${esc(state.search)}" oninput="updatePostsSearch(this.value,this.selectionStart)"></div></section><section class="posts-management-grid">${filtered.length?filtered.map(p=>{
     let actions = "";
     const busy = state.postsBusy.has(p.id);
     if (p.status==="pending_approval") actions=`<button class="secondary" onclick="previewGeneratedPost(${p.id})">Preview</button><button class="secondary" onclick="editGeneratedPost(${p.id})">Edit</button><button class="secondary" ${busy?"disabled":""} onclick="regenerateDraft(${p.id})">${busy?"Regenerating…":"Regenerate image and caption"}</button><button class="approve-action" onclick="approveDraft(${p.id})">Approve &amp; Schedule</button><button class="reject-action" onclick="rejectPost(${p.id})">Reject</button>`;
     else if (p.status==="scheduled" || p.status==="approved") actions=`<button class="approve-action" ${busy?"disabled":""} onclick="publishLocalPost(${p.id})">Post Now</button><button class="reject-action" ${busy?"disabled":""} onclick="rejectPost(${p.id})">Reject</button>`;
-    else if (p.status==="published" && p.instagram_id && Number.isInteger(p.id)) actions=`<button class="delete-instagram-action" ${busy?"disabled":""} onclick="deleteInstagramPost(${p.id})">Delete</button>`;
+    else if (p.status==="published" && !String(p.id).startsWith("instagram-")) actions=`<button class="delete-instagram-action" ${busy?"disabled":""} onclick="deleteInstagramPost('${esc(String(p.id))}')">Delete</button>`;
     const image = p.image_url
       ? `<img class="w-full h-full object-cover object-center" src="${esc(p.image_url)}" alt="${esc(p.topic||"Instagram post")}" loading="lazy" decoding="async" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><div class="image-fallback" hidden>Image unavailable</div>`
       : `<div class="image-fallback">Image unavailable</div>`;
@@ -948,8 +985,19 @@ function renderPosts() {
       p.published_at && `Published ${dateLabel(p.published_at)}`,
       p.error && `Issue: ${p.error}`,
     ].filter(Boolean).map(text => `<small>${esc(text)}</small>`).join("");
-    return `<article class="post-management-card">${image}<div class="post-management-body">${statusBadge}<b>${esc(p.topic||"Untitled Post")}</b><small>${esc(p.caption || "")}</small><small>${esc(p.format || "Instagram media")}</small><small>Created ${dateLabel(p.created_at)}</small>${activityDates}${scheduledDate}<div class="post-actions">${actions}</div></div></article>`;
+    return `<article class="post-management-card">${image}<div class="post-management-body">${statusBadge}<b>${esc(p.topic||"Untitled Post")}</b><small>${esc(postCaption(p))}</small><small>${esc(p.format || "Instagram media")}</small><small>Created ${dateLabel(p.created_at)}</small>${activityDates}${scheduledDate}<div class="post-actions">${actions}</div></div></article>`;
   }).join(""):'<div class="empty-block">No posts found.</div>'}</section>`;
+}
+
+function updatePostsSearch(value, caretPosition) {
+  state.search = String(value || "").toLowerCase();
+  renderPosts();
+  const search = $("posts-search");
+  if (search) {
+    search.focus();
+    const caret = Math.min(Number(caretPosition) || 0, search.value.length);
+    search.setSelectionRange(caret, caret);
+  }
 }
 
 async function importGeneratedImageZip(input) {
@@ -1427,16 +1475,28 @@ async function publishLocalPost(postId) {
 }
 
 async function deleteInstagramPost(postId) {
-  if (state.postsBusy.has(postId)) return;
-  const post = (state.dashboard?.posts || []).find(item => item.id === postId);
-  if (!post || post.status !== "published" || !post.instagram_id) return;
-  if (!confirm("Are you sure you want to permanently delete this post from Instagram?")) return;
-  state.postsBusy.add(postId);
+  const selectedId = String(postId);
+  const post = postsWithInstagramMedia().find(item => String(item.id) === selectedId);
+  if (!post || post.status !== "published") return;
+  if (state.postsBusy.has(post.id)) return;
+  if (!post.instagram_id) {
+    alert("This post has no Instagram media ID. Nothing was deleted.");
+    return;
+  }
+  if (!confirm("Are you sure you want to delete this post from Instagram and TrendPilot AI? This action cannot be undone.")) return;
+  state.postsBusy.add(post.id);
   if (state.route === "posts") renderPosts();
   try {
-    const result = await api(`/api/posts/${postId}/instagram`, {method:"DELETE"});
+    const result = await api(`/api/posts/${encodeURIComponent(selectedId)}/instagram`, {method:"DELETE"});
     if (state.dashboard) {
-      state.dashboard.posts = (state.dashboard.posts || []).filter(item => item.id !== postId);
+      state.dashboard.posts = (state.dashboard.posts || []).filter(item =>
+        String(item.id) !== selectedId && String(item.instagram_id || "") !== String(post.instagram_id)
+      );
+    }
+    if (state.insights) {
+      state.insights.published_posts = (state.insights.published_posts || []).filter(item =>
+        String(item.instagram_id || "") !== String(post.instagram_id)
+      );
     }
     if (state.route === "posts") renderPosts();
     showToast(result.message || "Instagram post deleted successfully.");
@@ -1448,9 +1508,9 @@ async function deleteInstagramPost(postId) {
     if (state.route === "posts") renderPosts();
     if (state.route === "calendar") await loadCalendarPosts(true);
   } catch (error) {
-    alert(error.message);
+    alert(`Instagram deletion failed: ${error.message}`);
   } finally {
-    state.postsBusy.delete(postId);
+    state.postsBusy.delete(post.id);
     if (state.route === "posts") renderPosts();
   }
 }
@@ -1680,12 +1740,11 @@ setInterval(() => {
 setInterval(async () => {
   if (!state.authenticated || state.route !== "posts") return;
   try {
-    state.dashboard = await api("/api/dashboard");
-    if (state.route === "posts") renderPosts();
+    await loadDashboard();
   } catch (error) {
     console.error("Automatic post status refresh failed:", error);
   }
-}, 5000);
+}, 15000);
 
 setInterval(() => {
   if (state.authenticated && state.route === "reels" &&

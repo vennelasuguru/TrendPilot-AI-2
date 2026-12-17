@@ -566,6 +566,9 @@ def init_db():
             "CREATE INDEX IF NOT EXISTS idx_posts_owner_schedule ON posts(owner_user_id,status,scheduled_at)"
         )
         c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_posts_owner_created ON posts(owner_user_id,created_at DESC)"
+        )
+        c.execute(
             "CREATE INDEX IF NOT EXISTS idx_trends_discovered ON trends(discovered_at,processed)"
         )
         c.execute(
@@ -1241,6 +1244,7 @@ def _discover_and_store():
         )
         c.execute("DELETE FROM automation_state WHERE key='trend_discovery_error'")
 
+    _invalidate_dashboard_trends_cache()
     log("trend_discovery", f"{len(found)} topics refreshed")
     return found
 
@@ -4137,6 +4141,31 @@ def health():
 # DASHBOARD API
 # --------------------------------------------------
 
+_dashboard_trends_cache_lock = threading.Lock()
+_dashboard_trends_cache = {"expires_at": 0.0, "database_key": None, "trends": []}
+
+
+def _invalidate_dashboard_trends_cache():
+    with _dashboard_trends_cache_lock:
+        _dashboard_trends_cache["expires_at"] = 0.0
+
+
+def _dashboard_trends():
+    database_key = (str(DB), DATABASE_URL)
+    with _dashboard_trends_cache_lock:
+        if (_dashboard_trends_cache["database_key"] == database_key and
+                time.monotonic() < _dashboard_trends_cache["expires_at"]):
+            return [dict(item) for item in _dashboard_trends_cache["trends"]]
+        with connect() as c:
+            rows = c.execute(
+                "SELECT * FROM trends ORDER BY discovered_at DESC,id DESC"
+            ).fetchall()
+        trends = diversify_topics(filter_software_it_topics(rows), limit=30)
+        _dashboard_trends_cache["trends"] = [dict(item) for item in trends]
+        _dashboard_trends_cache["database_key"] = database_key
+        _dashboard_trends_cache["expires_at"] = time.monotonic() + 60
+        return [dict(item) for item in _dashboard_trends_cache["trends"]]
+
 @app.get("/api/dashboard")
 def dashboard(user=Depends(require_user)):
     current_owner = owner_id(user)
@@ -4153,20 +4182,15 @@ def dashboard(user=Depends(require_user)):
         ).fetchall()
         post_count_rows = c.execute(
             """
-            SELECT status,scheduled_at,image_path
+            SELECT status,COUNT(*) AS count,
+                   SUM(CASE WHEN status IN ('approved','scheduled') AND scheduled_at IS NOT NULL
+                            THEN 1 ELSE 0 END) AS scheduled_count
             FROM posts
             WHERE owner_user_id=?
+            GROUP BY status
             """,
             (current_owner,),
         ).fetchall()
-
-        trends = diversify_topics(filter_software_it_topics(c.execute(
-            """
-            SELECT *
-            FROM trends
-            ORDER BY discovered_at DESC,id DESC
-            """
-        ).fetchall()), limit=30)
 
         activity = c.execute(
             """
@@ -4213,16 +4237,17 @@ def dashboard(user=Depends(require_user)):
             (f"{now().date().isoformat()}:{current_owner}",),
         ).fetchone()
 
+    trends = _dashboard_trends()
+
     status_counts = {}
+    scheduled_count = 0
     for row in post_count_rows:
         status = row["status"]
-        status_counts[status] = status_counts.get(status, 0) + 1
+        status_counts[status] = int(row["count"] or 0)
+        scheduled_count += int(row["scheduled_count"] or 0)
     counts = dict(status_counts)
-    counts["total"] = len(post_count_rows)
-    counts["scheduled"] = sum(
-        1 for row in post_count_rows
-        if row["status"] in ("approved", "scheduled") and row["scheduled_at"]
-    )
+    counts["total"] = sum(status_counts.values())
+    counts["scheduled"] = scheduled_count
     counts["approved"] = status_counts.get("approved", 0)
     counts["published"] = status_counts.get("published", 0)
     counts["rejected"] = status_counts.get("rejected", 0)
@@ -5232,24 +5257,38 @@ def instagram_post_insights(post_id: int, user=Depends(require_user)):
     )
 
 
-@app.delete("/api/posts/{post_id}/instagram")
-def delete_instagram_post(post_id: int, user=Depends(require_user)):
+@app.delete("/api/posts/{post_key}/instagram")
+def delete_instagram_post(post_key: str, user=Depends(require_user)):
     """Delete a successfully published post from Instagram before removing it locally."""
+    post_key = str(post_key)
     current_owner = owner_id(user)
     account = account_for_owner(current_owner, with_token=True)
-    with connect() as c:
-        row = c.execute(
-            """
-            SELECT instagram_id FROM posts
-            WHERE id=? AND owner_user_id=? AND status='published'
-              AND instagram_id IS NOT NULL AND TRIM(instagram_id)!=''
-            """,
-            (post_id, current_owner),
-        ).fetchone()
-    if not row:
+    if not post_key.isdecimal():
         raise HTTPException(404, "Published Instagram post not found.")
 
-    media_id = str(row["instagram_id"]).strip()
+    with connect() as c:
+        row = c.execute(
+            "SELECT id,status,instagram_id FROM posts WHERE id=? AND owner_user_id=?",
+            (int(post_key), current_owner),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Published Instagram post not found.")
+        if row["status"] != "published":
+            raise HTTPException(409, "Only published Instagram posts can be deleted.")
+        if not str(row["instagram_id"] or "").strip():
+            raise HTTPException(409, "This post has no Instagram media ID. Nothing was deleted.")
+        local_post_id = int(row["id"])
+        media_id = str(row["instagram_id"]).strip()
+        matching = c.execute(
+            "SELECT id FROM posts WHERE owner_user_id=? AND instagram_id=? ORDER BY id LIMIT 2",
+            (current_owner, media_id),
+        ).fetchall()
+        if len(matching) != 1 or int(matching[0]["id"]) != local_post_id:
+            raise HTTPException(
+                409,
+                "More than one TrendPilot post is linked to this Instagram media. Resolve the duplicate records before deleting.",
+            )
+
     version = os.getenv("META_API_VERSION", "v26.0")
     try:
         permission_response = requests.get(
@@ -5265,9 +5304,12 @@ def delete_instagram_post(post_id: int, user=Depends(require_user)):
             raise HTTPException(502, "Could not verify Instagram deletion permissions with Meta.")
         if not isinstance(permissions, dict):
             raise HTTPException(502, "Meta returned an invalid permission response.")
+        permission_rows = permissions.get("data")
+        if not isinstance(permission_rows, list):
+            raise HTTPException(502, "Meta returned an invalid permission response.")
         granted = {
             item.get("permission") for item in permissions.get("data", [])
-            if item.get("status") == "granted"
+            if isinstance(item, dict) and item.get("status") == "granted"
         }
         missing_permissions = {"instagram_basic", "instagram_manage_contents"} - granted
         if missing_permissions:
@@ -5276,15 +5318,45 @@ def delete_instagram_post(post_id: int, user=Depends(require_user)):
                 "Instagram deletion requires instagram_basic and instagram_manage_contents permissions. "
                 "Update the Meta Login for Business configuration and reconnect.",
             )
+        media_response = requests.get(
+            f"https://graph.facebook.com/{version}/{media_id}",
+            params={"fields": "id,username", "access_token": account["access_token"]},
+            timeout=30,
+        )
+        media = media_response.json()
+        media_error = (media.get("error") or {}) if isinstance(media, dict) else {}
+        if not media_response.ok or media_error:
+            if media_error.get("code") == 190:
+                raise HTTPException(401, "Instagram authorization expired. Reconnect the account and try again.")
+            if media_error.get("code") in (100, 803):
+                raise HTTPException(404, "Instagram could not find this media for the connected account. Nothing was deleted.")
+            raise HTTPException(502, "Could not verify that this Instagram media belongs to the connected account.")
+        if not isinstance(media, dict):
+            raise HTTPException(502, "Meta returned an invalid response while verifying media ownership.")
+        expected_username = str(account.get("username") or "").strip().lstrip("@").casefold()
+        actual_username = str(media.get("username") or "").strip().lstrip("@").casefold()
+        if (str(media.get("id") or "") != media_id or not expected_username
+                or not actual_username or actual_username != expected_username):
+            raise HTTPException(403, "Instagram media ownership could not be verified for the connected account. Nothing was deleted.")
         response = requests.delete(
             f"https://graph.facebook.com/{version}/{media_id}",
             params={"access_token": account["access_token"]},
             timeout=30,
         )
         payload = response.json()
-    except HTTPException:
+    except HTTPException as exc:
+        _log_publishing_event(
+            "instagram_post_delete_error",
+            f"Post {post_key}: Meta deletion was not completed ({exc.status_code}).",
+            current_owner,
+        )
         raise
     except (requests.RequestException, ValueError) as exc:
+        _log_publishing_event(
+            "instagram_post_delete_error",
+            f"Post {post_key}: Meta request or response could not be verified ({type(exc).__name__}).",
+            current_owner,
+        )
         raise HTTPException(502, "Could not contact Meta to verify permissions or confirm deletion. Try again.") from exc
 
     if not response.ok or (isinstance(payload, dict) and payload.get("error")):
@@ -5304,18 +5376,44 @@ def delete_instagram_post(post_id: int, user=Depends(require_user)):
         else:
             detail = f"Instagram deletion failed ({code or response.status_code}): {message[:400]}"
             status_code = 502
+        _log_publishing_event(
+            "instagram_post_delete_error",
+            f"Post {post_key}: Meta rejected deletion ({code or response.status_code}).",
+            current_owner,
+        )
         raise HTTPException(status_code, detail)
 
     if not isinstance(payload, dict) or payload.get("success") is not True:
+        _log_publishing_event(
+            "instagram_post_delete_error",
+            f"Post {post_key}: Meta did not confirm deletion.",
+            current_owner,
+        )
         raise HTTPException(502, "Instagram did not confirm deletion; the post remains in TrendPilot.")
 
-    with connect() as c:
-        deleted = c.execute(
-            "DELETE FROM posts WHERE id=? AND owner_user_id=? AND status='published' AND instagram_id=?",
-            (post_id, current_owner, media_id),
+    try:
+        with connect() as c:
+            deleted = c.execute(
+                "DELETE FROM posts WHERE id=? AND owner_user_id=? AND status='published' AND instagram_id=?",
+                (local_post_id, current_owner, media_id),
+            )
+            if deleted.rowcount != 1:
+                raise HTTPException(409, "Instagram deleted the post, but its local record changed. Refresh the dashboard.")
+    except HTTPException as exc:
+        _log_publishing_event(
+            "instagram_post_delete_error",
+            f"Post {post_key}: Instagram deletion succeeded but local deletion was not confirmed ({exc.status_code}).",
+            current_owner,
         )
-        if deleted.rowcount != 1:
-            raise HTTPException(409, "Instagram deleted the post, but its local record changed. Refresh the dashboard.")
+        raise
+    except Exception as exc:
+        _log_publishing_event(
+            "instagram_post_delete_error",
+            f"Post {post_key}: Instagram deletion succeeded but local database deletion failed ({type(exc).__name__}).",
+            current_owner,
+        )
+        raise HTTPException(503, "Instagram deleted the media, but TrendPilot could not confirm removing its local record. Refresh before retrying.") from exc
+    log("instagram_post_deleted", f"Deleted Instagram media {media_id} and its TrendPilot record.", current_owner)
     return {"ok": True, "message": "Instagram post deleted successfully."}
 
 
