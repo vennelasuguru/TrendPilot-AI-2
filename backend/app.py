@@ -1178,8 +1178,8 @@ def _discover_and_store():
                     summary=excluded.summary,
                     url=excluded.url,
                     discovered_at=excluded.discovered_at,
-                    category=COALESCE(excluded.category,category),
-                    hashtags=COALESCE(excluded.hashtags,hashtags)
+                    category=COALESCE(excluded.category,trends.category),
+                    hashtags=COALESCE(excluded.hashtags,trends.hashtags)
                 """,
                 (
                     topic,

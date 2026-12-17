@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -135,6 +136,35 @@ class ScheduledTechnologyAutomationTests(unittest.TestCase):
         self.assertEqual(dashboard["trend_discovery"]["status"], "failed")
         self.assertIn("all RSS feeds unavailable", dashboard["trend_discovery"]["error"])
         self.assertTrue(any(row["topic"] == "Python compiler adds type improvements" for row in dashboard["trends"]))
+
+    def test_trend_upsert_updates_existing_story_without_ambiguous_columns(self):
+        story = {
+            "topic": "Python release adds safer dependency verification",
+            "source": "Python Security Blog",
+            "summary": "A new package verification feature is available.",
+            "url": "https://news.example.test/python-verification",
+            "score": 25,
+            "popularity": 25,
+            "category": "Programming languages",
+            "hashtags": ["Python", "Security"],
+        }
+        with patch.object(app, "discover_trends", return_value=[story]):
+            app.discover_and_store()
+            updated = {**story, "summary": "The feature now verifies package provenance.",
+                       "score": 50, "popularity": 50}
+            with patch.object(app, "discover_trends", return_value=[updated]):
+                app.discover_and_store()
+
+        with app.connect() as connection:
+            rows = connection.execute(
+                "SELECT summary,score,category,hashtags FROM trends WHERE topic=?",
+                (story["topic"],),
+            ).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["summary"], updated["summary"])
+        self.assertEqual(rows[0]["score"], 50)
+        self.assertEqual(rows[0]["category"], "Programming languages")
+        self.assertEqual(json.loads(rows[0]["hashtags"]), ["Python", "Security"])
 
 
 if __name__ == "__main__":
