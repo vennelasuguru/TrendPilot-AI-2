@@ -35,6 +35,26 @@ class DeploymentConfigurationTests(unittest.TestCase):
                 config = json.loads(config_path.read_text(encoding="utf-8"))
                 self.assertEqual(config["rewrites"][0]["destination"], destination)
 
+    def test_instagram_oauth_starts_and_returns_through_vercel_proxy(self):
+        root = Path(__file__).resolve().parents[1]
+        login_url = "https://trendpilot-ai-2-frontend.vercel.app/auth/instagram"
+        callback_url = "https://trendpilot-ai-2-frontend.vercel.app/auth/instagram/callback"
+        frontend = (root / "frontend" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn(f'window.location.assign("{login_url}")', frontend)
+
+        import authentication
+        with patch.dict(os.environ, {"INSTAGRAM_REDIRECT_URI": callback_url}):
+            self.assertEqual(authentication.oauth_redirect_uri(), callback_url)
+
+        for config_path in (root / "vercel.json", root / "frontend" / "vercel.json"):
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+            rewrite = config["rewrites"][0]
+            self.assertEqual(rewrite["source"], "/(.*)")
+            self.assertEqual(
+                rewrite["destination"],
+                "https://trendpilot-ai-2-gexk.onrender.com/$1",
+            )
+
     def test_neon_url_without_query_gets_tls_required(self):
         url = app.normalize_database_url(
             "postgresql://user:password@ep-example.us-east-2.aws.neon.tech/db"

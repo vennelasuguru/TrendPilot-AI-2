@@ -1636,7 +1636,7 @@ async function renderRoute() {
 window.addEventListener("hashchange", renderRoute);
 window.addEventListener("load", async () => {
   $("instagram-login-button").addEventListener("click", () => {
-    window.location.assign("/auth/instagram");
+    window.location.assign("https://trendpilot-ai-2-frontend.vercel.app/auth/instagram");
   });
   $("logout-button").addEventListener("click", logout);
   if (!await initializeAuth()) return;
