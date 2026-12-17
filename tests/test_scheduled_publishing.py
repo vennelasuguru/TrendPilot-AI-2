@@ -69,7 +69,7 @@ class ScheduledPublishingTests(unittest.TestCase):
                 "account_for_owner",
                 return_value={"access_token": "token", "ig_user_id": "account"},
             ),
-            patch.object(app, "signed_media_url", return_value="https://example.test/image.png"),
+            patch.object(app, "instagram_media_url", return_value="https://example.test/image.png"),
             patch.object(app, "publish_post", side_effect=publish_post),
             patch.object(app, "log"),
         )

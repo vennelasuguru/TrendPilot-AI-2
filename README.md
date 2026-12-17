@@ -134,12 +134,12 @@ Never commit or share `.env` credentials. Do not put API keys in the UI or logs.
 ## Instagram sign-in and account isolation
 
 1. In the Meta Developer dashboard, configure the existing Login for Business setup with the Instagram permissions needed by the selected API features. Add `https://trendpilot-ai-2-frontend.vercel.app/auth/instagram/callback` to the valid OAuth redirect URI allow-list.
-2. In Render, set `META_APP_ID`, `META_APP_SECRET`, `META_LOGIN_CONFIG_ID`, `INSTAGRAM_REDIRECT_URI=https://trendpilot-ai-2-frontend.vercel.app/auth/instagram/callback`, and `PUBLIC_BASE_URL` to the Render service's public HTTPS URL. Generate `TOKEN_ENCRYPTION_KEY` once and keep it stable across restarts and deployments.
+2. In Render, set `META_APP_ID`, `META_APP_SECRET`, `META_LOGIN_CONFIG_ID`, `INSTAGRAM_REDIRECT_URI=https://trendpilot-ai-2-frontend.vercel.app/auth/instagram/callback`, and `PUBLIC_BASE_URL` to the Render service's public HTTPS URL. Keep the existing Meta credentials and `TOKEN_ENCRYPTION_KEY` unchanged.
 3. Users select **Continue with Instagram** and authorize on Meta. TrendPilot validates one-time OAuth state against a browser-bound nonce, exchanges the code on the server, and stores the authorized account token encrypted in the database.
 4. The app creates an independent server-side session using an opaque, hashed session ID in an HttpOnly cookie. State-changing requests also require a CSRF token. Logout revokes that session.
 5. Account posts, media, schedules, analytics, and publishing are scoped to the connected Instagram identity. The scheduler uses each account's own encrypted token. Instagram receives only short-lived, signed HTTPS media URLs when it fetches an image for publishing.
 
-The OAuth start and callback must use the same browser-visible host. Production sign-in starts at Vercel and returns to the Vercel callback URL; Vercel forwards the callback request to Render. The host-only nonce cookie and one-time OAuth state checks remain enabled.
+The OAuth start and callback use the same browser-visible Vercel host. Vercel proxies the callback request to Render. The host-only nonce cookie and one-time OAuth state checks remain enabled.
 
 Each Meta authorization must resolve to exactly one connected professional Instagram account. If the Login for Business configuration returns no account or multiple accounts, TrendPilot fails the sign-in rather than selecting one silently.
 

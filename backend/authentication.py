@@ -261,3 +261,25 @@ def valid_media_signature(user_id, filename, expires_at, signature):
     except RuntimeError:
         return False
     return hmac.compare_digest(expected, signature or "")
+
+
+def permanent_media_signature(user_id, filename):
+    """Create a stable capability signature for durable Instagram image URLs."""
+    key = os.getenv("TOKEN_ENCRYPTION_KEY", "").strip()
+    if not key:
+        raise RuntimeError("TOKEN_ENCRYPTION_KEY must be configured before signing media URLs.")
+    _fernet()
+    try:
+        signing_key = base64.urlsafe_b64decode(key.encode("ascii"))
+    except (ValueError, UnicodeEncodeError) as exc:
+        raise RuntimeError("TOKEN_ENCRYPTION_KEY must be a valid Fernet key.") from exc
+    message = f"public-instagram-media\n{user_id}\n{filename}".encode("utf-8")
+    return hmac.new(signing_key, message, hashlib.sha256).hexdigest()
+
+
+def valid_permanent_media_signature(user_id, filename, signature):
+    try:
+        expected = permanent_media_signature(user_id, filename)
+    except RuntimeError:
+        return False
+    return hmac.compare_digest(expected, signature or "")

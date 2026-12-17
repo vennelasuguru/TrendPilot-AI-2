@@ -7,6 +7,7 @@ const state = {
   postsFilter: "all", search: "", calendarMonth: null, selectedDate: null,
   calendarView: "month", calendarPosts: [], calendarTimeZone: "Asia/Kolkata", calendarLoading: false,
   calendarError: "", calendarRequest: 0, calendarBusy: new Set(), postsBusy: new Set(),
+  postActionLabels: new Map(),
   authenticated: false, csrfToken: "", account: null, insightsLoading: false
 };
 const $ = (id) => document.getElementById(id);
@@ -938,10 +939,16 @@ function renderPosts() {
     if (p.instagram_permalink) actions += `<a class="secondary" href="${esc(p.instagram_permalink)}" target="_blank" rel="noopener noreferrer">View on Instagram</a>`;
     const status = String(p.status || "unknown");
     const showStatusBadge = !busy;
-    const statusBadge = showStatusBadge
-      ? `<span class="post-status ${esc(status.toLowerCase().replace(/[^a-z0-9_-]/g, "-"))}">${esc(status.replaceAll("_"," ").replace(/\b\w/g, letter => letter.toUpperCase()))}</span>`
-      : "";
-    return `<article class="post-management-card">${image}<div class="post-management-body">${statusBadge}<b>${esc(p.topic||"Untitled Post")}</b><small>${esc(p.caption || "")}</small><small>${esc(p.format || "Instagram media")}</small><small>Created ${dateLabel(p.published_at || p.created_at)}</small>${scheduledDate}<div class="post-actions">${actions}</div></div></article>`;
+    const visibleStatus = busy ? (state.postActionLabels.get(p.id) || "Processing") : status;
+    const statusBadge = `<span class="post-status ${esc(visibleStatus.toLowerCase().replace(/[^a-z0-9_-]/g, "-"))}" ${busy ? 'role="status" aria-live="polite"' : ""}>${busy ? '<i class="post-status-spinner" aria-hidden="true"></i>' : ""}${esc(visibleStatus.replaceAll("_"," ").replace(/\b\w/g, letter => letter.toUpperCase()))}</span>`;
+    const activityDates = [
+      p.generation_started_at && `Generation started ${dateLabel(p.generation_started_at)}`,
+      p.approved_at && `Approved ${dateLabel(p.approved_at)}`,
+      p.rejected_at && `Rejected ${dateLabel(p.rejected_at)}`,
+      p.published_at && `Published ${dateLabel(p.published_at)}`,
+      p.error && `Issue: ${p.error}`,
+    ].filter(Boolean).map(text => `<small>${esc(text)}</small>`).join("");
+    return `<article class="post-management-card">${image}<div class="post-management-body">${statusBadge}<b>${esc(p.topic||"Untitled Post")}</b><small>${esc(p.caption || "")}</small><small>${esc(p.format || "Instagram media")}</small><small>Created ${dateLabel(p.created_at)}</small>${activityDates}${scheduledDate}<div class="post-actions">${actions}</div></div></article>`;
   }).join(""):'<div class="empty-block">No posts found.</div>'}</section>`;
 }
 
@@ -1324,6 +1331,10 @@ async function runSuggestionAction(suggestionId, action) {
 function setPostsFilter(filter) { state.postsFilter = filter; renderPosts(); }
 
 async function approveDraft(postId) {
+  if (state.postsBusy.has(postId)) return;
+  state.postsBusy.add(postId);
+  state.postActionLabels.set(postId, "Approving");
+  if (state.route === "posts") renderPosts();
   try {
     const result = await api(`/api/posts/${postId}/approve`, {method:"POST"});
     const post = (state.dashboard?.posts || []).find(item => item.id === postId);
@@ -1336,14 +1347,16 @@ async function approveDraft(postId) {
     renderPosts();
     state.dashboard = await api("/api/dashboard");
     renderPosts();
-    showToast(result.status === "scheduled"
-      ? "Post approved and scheduled."
-      : "Post approved. Automatic scheduling will retry when a slot is available.");
+    showToast(result.message || (result.status === "scheduled" ? "Post approved and scheduled." : "Post approved."));
   } catch (error) {
     const post = (state.dashboard?.posts || []).find(item => item.id === postId);
     if (post) post.error = error.message;
     renderPosts();
-    alert(error.message);
+    showToast(`Approval failed: ${error.message}`);
+  } finally {
+    state.postsBusy.delete(postId);
+    state.postActionLabels.delete(postId);
+    if (state.route === "posts") renderPosts();
   }
 }
 
@@ -1351,6 +1364,7 @@ async function regenerateDraft(postId) {
   if (state.postsBusy.has(postId)) return;
   if (!confirm("Generate a new caption, hashtags, and image for this draft?")) return;
   state.postsBusy.add(postId);
+  state.postActionLabels.set(postId, "Generating caption and image");
   if (state.route==="posts") renderPosts();
   try {
     await api(`/api/posts/${postId}/regenerate`, {method:"POST"});
@@ -1363,6 +1377,7 @@ async function regenerateDraft(postId) {
     if (state.route==="posts") renderPosts();
   } finally {
     state.postsBusy.delete(postId);
+    state.postActionLabels.delete(postId);
     if (state.route==="posts") renderPosts();
   }
 }
@@ -1371,6 +1386,7 @@ async function publishLocalPost(postId) {
   if (state.postsBusy.has(postId)) return;
   if (!confirm("Publish this post to Instagram now?")) return;
   state.postsBusy.add(postId);
+  state.postActionLabels.set(postId, "Publishing");
   if (state.route === "posts") renderPosts();
   try {
     let result;
@@ -1405,6 +1421,7 @@ async function publishLocalPost(postId) {
     }
   } finally {
     state.postsBusy.delete(postId);
+    state.postActionLabels.delete(postId);
     if (state.route === "posts") renderPosts();
   }
 }
@@ -1478,15 +1495,25 @@ async function schedulePost(postId) {
 }
 
 async function rejectPost(postId) {
+  if (state.postsBusy.has(postId)) return;
   if (!confirm("Are you sure you want to reject this post?")) return;
+  state.postsBusy.add(postId);
+  state.postActionLabels.set(postId, "Rejecting");
+  if (state.route === "calendar") renderCalendar();
+  else if (state.route === "posts") renderPosts();
   try {
     await api(`/api/posts/${postId}/reject`, {method:"POST"});
     state.dashboard = await api("/api/dashboard");
     if (state.route === "calendar") await loadCalendarPosts();
     else if (state.route === "posts") renderPosts();
-    showToast("Post rejected.");
+    showToast("Post rejected and saved.");
   } catch (error) {
-    alert(error.message);
+    showToast(`Rejection failed: ${error.message}`);
+  } finally {
+    state.postsBusy.delete(postId);
+    state.postActionLabels.delete(postId);
+    if (state.route === "calendar") renderCalendar();
+    else if (state.route === "posts") renderPosts();
   }
 }
 
@@ -1638,6 +1665,16 @@ setInterval(() => {
   if (state.authenticated && state.route === "suggested" &&
       state.suggestionsGeneration?.status === "running") {
     loadSuggestedPosts(true);
+  }
+}, 5000);
+
+setInterval(async () => {
+  if (!state.authenticated || state.route !== "posts") return;
+  try {
+    state.dashboard = await api("/api/dashboard");
+    if (state.route === "posts") renderPosts();
+  } catch (error) {
+    console.error("Automatic post status refresh failed:", error);
   }
 }, 5000);
 

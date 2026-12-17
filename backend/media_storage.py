@@ -86,6 +86,20 @@ def ensure_local(path: str | Path, root: str | Path) -> bool:
     return target.is_file()
 
 
+def read_file(path: str | Path, root: str | Path) -> bytes | None:
+    """Read a durable blob without depending on the local cache filesystem."""
+    if not enabled():
+        return None
+    key = _key(path, root)
+    with _connect() as connection:
+        row = connection.execute(
+            "SELECT content FROM media_blobs WHERE key=?", (key,)
+        ).fetchone()
+    if not row:
+        return None
+    return bytes(row["content"] if isinstance(row, dict) else row[0])
+
+
 def delete_tree(folder: str | Path, root: str | Path) -> None:
     if not enabled():
         return

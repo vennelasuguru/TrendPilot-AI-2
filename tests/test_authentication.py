@@ -1,3 +1,4 @@
+import io
 import os
 import tempfile
 import unittest
@@ -168,13 +169,14 @@ class AuthenticationTests(unittest.TestCase):
                 (True, "validated"),
             )
 
-    def test_oauth_start_sets_secure_host_only_nonce_cookie_and_logs_host_mismatch(self):
+    def test_oauth_start_sets_secure_host_only_nonce_cookie_on_vercel_callback_host(self):
         public_host = "https://trendpilot-ai-2-frontend.vercel.app"
         request = make_request(
-            headers={"host": "127.0.0.1:8502", "x-forwarded-proto": "https"},
+            headers={"host": "trendpilot-ai-2-frontend.vercel.app", "x-forwarded-proto": "https"},
             path="/auth/instagram",
         )
         with patch.dict(os.environ, {
+            "PUBLIC_BASE_URL": "https://trendpilot-ai-2-gexk.onrender.com",
             "INSTAGRAM_REDIRECT_URI": public_host + "/auth/instagram/callback",
             "META_APP_ID": "test-app-id",
             "META_LOGIN_CONFIG_ID": "test-config",
@@ -192,8 +194,16 @@ class AuthenticationTests(unittest.TestCase):
         diagnostic = "\n".join(captured.output)
         self.assertIn("request_scheme=https", diagnostic)
         self.assertIn("forwarded_proto=https", diagnostic)
-        self.assertIn("host_matches_callback=False", diagnostic)
+        self.assertIn("host_matches_callback=True", diagnostic)
         self.assertIn("nonce_cookie_domain=host-only", diagnostic)
+
+    def test_vercel_oauth_callback_is_compatible_with_render_public_base_url(self):
+        redirect_uri = "https://trendpilot-ai-2-frontend.vercel.app/auth/instagram/callback"
+        with patch.dict(os.environ, {
+            "PUBLIC_BASE_URL": "https://trendpilot-ai-2-gexk.onrender.com",
+            "INSTAGRAM_REDIRECT_URI": redirect_uri,
+        }):
+            self.assertEqual(authentication.oauth_redirect_uri(), redirect_uri)
 
     def test_oauth_callback_logs_state_failure_reason_without_credentials(self):
         nonce_secret = "oauth-nonce-for-diagnostic-test"
@@ -215,9 +225,39 @@ class AuthenticationTests(unittest.TestCase):
         self.assertNotIn(nonce_secret, diagnostic)
         self.assertEqual(response.status_code, 303)
 
+    def test_oauth_callback_rejects_missing_nonce_cookie(self):
+        with app.connect() as connection:
+            state_secret, _ = authentication.new_oauth_state(connection)
+        request = make_request(
+            path="/auth/instagram/callback",
+            query=urlencode({"state": state_secret, "code": "must-not-be-used"}),
+        )
+
+        with self.assertLogs("app", level="WARNING") as captured:
+            response = app.instagram_oauth_callback(request)
+
+        self.assertIn("reason=missing_nonce_cookie", "\n".join(captured.output))
+        self.assertEqual(response.status_code, 303)
+
+    def test_oauth_callback_rejects_invalid_nonce_cookie(self):
+        with app.connect() as connection:
+            state_secret, _ = authentication.new_oauth_state(connection)
+        request = make_request(
+            path="/auth/instagram/callback",
+            query=urlencode({"state": state_secret, "code": "must-not-be-used"}),
+            cookies={authentication.OAUTH_NONCE_COOKIE: "invalid-nonce"},
+        )
+
+        with self.assertLogs("app", level="WARNING") as captured:
+            response = app.instagram_oauth_callback(request)
+
+        self.assertIn("reason=nonce_mismatch", "\n".join(captured.output))
+        self.assertEqual(response.status_code, 303)
+
     def test_instagram_login_uses_the_configured_meta_business_redirect(self):
         redirect_uri = "https://trendpilot-ai-2-frontend.vercel.app/auth/instagram/callback"
         with patch.dict(os.environ, {
+            "PUBLIC_BASE_URL": "https://trendpilot-ai-2-gexk.onrender.com",
             "INSTAGRAM_REDIRECT_URI": redirect_uri,
             "META_APP_ID": "test-app-id",
             "META_LOGIN_CONFIG_ID": "test-config",
@@ -409,6 +449,55 @@ class AuthenticationTests(unittest.TestCase):
 
         self.assertEqual(response.media_type, "image/jpeg")
         self.assertTrue(response.body.startswith(b"\xff\xd8\xff"))
+
+    def test_permanent_postgres_image_url_is_direct_jpeg_and_publishable(self):
+        from publisher import publish_post
+
+        Image.new("RGB", (1024, 1536), "navy").save(self.outputs / "a.png")
+        with patch.object(app.media_storage, "_connect", app.connect), patch.object(
+            app.media_storage, "_enabled", True
+        ):
+            url = app.instagram_media_url("user-a", "a.png")
+            parsed = urlsplit(url)
+            query = {key: values[0] for key, values in parse_qs(parsed.query).items()}
+            self.assertNotIn("expires", query)
+            self.assertEqual(query["permanent"], "1")
+            # Simulate Render losing its local cache after a restart.
+            (self.outputs / "a.png").unlink()
+
+            image_response = app.media(
+                "a.png",
+                make_request(path="/media/a.png", query=urlsplit(url).query),
+                format="instagram",
+            )
+
+            self.assertEqual(image_response.media_type, "image/jpeg")
+            self.assertEqual(
+                image_response.headers["cache-control"],
+                "public, max-age=31536000, immutable",
+            )
+            with Image.open(io.BytesIO(image_response.body)) as decoded:
+                decoded.verify()
+                self.assertEqual(decoded.format, "JPEG")
+
+            created = MagicMock(ok=True, text="")
+            created.json.return_value = {"id": "container-id"}
+            published = MagicMock(ok=True, text="")
+            published.json.return_value = {"id": "instagram-media-id"}
+            with patch.object(
+                app.requests, "post", side_effect=[created, published]
+            ) as graph_post:
+                result = publish_post(
+                    {"caption": "A verified image", "hashtags": [], "image_path": "/media/a.png"},
+                    access_token="test-token",
+                    ig_user_id="instagram-a",
+                    image_url=url,
+                )
+
+        self.assertEqual(result, {"instagram_id": "instagram-media-id"})
+        self.assertEqual(
+            graph_post.call_args_list[0].kwargs["data"]["image_url"], url
+        )
 
     def _session_cookie(self, user_id):
         with app.connect() as connection:
@@ -678,8 +767,7 @@ class AuthenticationTests(unittest.TestCase):
                 "client_id": "test-app-id",
                 "client_secret": "test-app-secret",
                 "redirect_uri": (
-                    "https://trendpilot-ai-2-frontend.vercel.app/"
-                    "auth/instagram/callback"
+                    "https://trendpilot-ai-2-frontend.vercel.app/auth/instagram/callback"
                 ),
                 "code": "one-time-code",
             },

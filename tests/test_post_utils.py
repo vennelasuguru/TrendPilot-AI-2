@@ -340,7 +340,7 @@ class PostNowWorkflowTests(unittest.TestCase):
             with patch.object(app, "account_for_owner", return_value={
                 "access_token": "test-token", "ig_user_id": "test-account"
             }):
-                with patch.object(app, "signed_media_url", return_value="https://trendpilot.example/signed"):
+                with patch.object(app, "instagram_media_url", return_value="https://trendpilot.example/signed"):
                     with patch.object(app, "publish_post") as publish:
                         with self.assertRaises(HTTPException) as error:
                             app.publish_now_immediately(9, TEST_USER)
@@ -375,7 +375,7 @@ class PostNowWorkflowTests(unittest.TestCase):
             with patch.object(app, "account_for_owner", return_value={
                 "access_token": "test-token", "ig_user_id": "test-account"
             }):
-                with patch.object(app, "signed_media_url", return_value="https://trendpilot.example/signed"):
+                with patch.object(app, "instagram_media_url", return_value="https://trendpilot.example/signed"):
                     with patch.object(app, "publish_post", return_value={
                         "instagram_id": "published-id"
                     }) as publish:

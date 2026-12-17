@@ -2641,7 +2641,7 @@ def publish_due():
                 media_url = (
                     signed_reel_url(row["owner_user_id"], int(row["reel_id"]))
                     if row["post_type"] == "reel" and row["reel_id"]
-                    else signed_media_url(row["owner_user_id"], Path(row["image_path"]).name)
+                    else instagram_media_url(row["owner_user_id"], Path(row["image_path"]).name)
                 )
                 result = publish_post(
                     dict(row),
@@ -2960,9 +2960,43 @@ def signed_media_url(user_id, filename):
     )
 
 
+def instagram_media_url(user_id, filename):
+    """Persist an Instagram-ready image and return a stable public URL for Meta."""
+    from urllib.parse import quote
+
+    if not media_storage.enabled():
+        raise RuntimeError(
+            "Instagram image publishing requires PostgreSQL-backed persistent media storage."
+        )
+    if Path(filename).name != filename or not filename:
+        raise RuntimeError("Invalid generated image reference.")
+    base = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if not base.startswith("https://"):
+        raise RuntimeError("PUBLIC_BASE_URL must be HTTPS to publish Instagram media.")
+    path = (OUTPUTS / filename).resolve()
+    if path.parent != OUTPUTS.resolve():
+        raise RuntimeError("Invalid generated image reference.")
+    if not path.is_file():
+        media_storage.ensure_local(path, OUTPUTS)
+    if not path.is_file():
+        raise RuntimeError("Generated image file is missing from persistent media storage.")
+    try:
+        media_storage.store_file(path, OUTPUTS, replace_existing=True)
+        # Fail before contacting Meta if the source cannot be decoded or converted.
+        instagram_image_bytes(path)
+    except (HTTPException, OSError, ValueError) as exc:
+        raise RuntimeError("Generated image is invalid or could not be stored persistently.") from exc
+    signature = authentication.permanent_media_signature(user_id, filename)
+    return (
+        f"{base}/media/{quote(filename)}?owner={quote(str(user_id))}"
+        f"&signature={signature}&format=instagram&permanent=1"
+    )
+
+
 def instagram_image_bytes(path):
     try:
-        with Image.open(path) as source:
+        source_file = io.BytesIO(path) if isinstance(path, (bytes, bytearray)) else path
+        with Image.open(source_file) as source:
             image = ImageOps.exif_transpose(source)
             if image.mode in ("RGBA", "LA") or "transparency" in image.info:
                 rgba = image.convert("RGBA")
@@ -3007,17 +3041,26 @@ def media(filename: str, request: Request, format: str = "original"):
         raise HTTPException(400, "Unsupported media format.")
 
     authorized = False
-    try:
-        user = require_user(request)
-        authorized = _owner_has_media(user["user_id"], filename)
-    except HTTPException:
-        owner = request.query_params.get("owner", "")
-        expires = request.query_params.get("expires", "")
-        signature = request.query_params.get("signature", "")
-        if owner and authentication.valid_media_signature(
-            owner, filename, expires, signature
-        ):
-            authorized = _owner_has_media(owner, filename)
+    owner = request.query_params.get("owner", "")
+    signature = request.query_params.get("signature", "")
+    permanent = request.query_params.get("permanent") == "1"
+    if permanent:
+        authorized = bool(
+            media_storage.enabled()
+            and owner
+            and authentication.valid_permanent_media_signature(owner, filename, signature)
+            and _owner_has_media(owner, filename)
+        )
+    else:
+        try:
+            user = require_user(request)
+            authorized = _owner_has_media(user["user_id"], filename)
+        except HTTPException:
+            expires = request.query_params.get("expires", "")
+            if owner and authentication.valid_media_signature(
+                owner, filename, expires, signature
+            ):
+                authorized = _owner_has_media(owner, filename)
     if not authorized:
         raise HTTPException(404)
 
@@ -3025,6 +3068,20 @@ def media(filename: str, request: Request, format: str = "original"):
 
     if path.parent != OUTPUTS.resolve():
         raise HTTPException(404)
+    if permanent:
+        try:
+            image_data = media_storage.read_file(path, OUTPUTS)
+        except Exception as exc:
+            logger.exception("Persistent Instagram media lookup failed")
+            raise HTTPException(503, "Persistent media storage is temporarily unavailable.") from exc
+        if image_data is None:
+            raise HTTPException(404)
+        return Response(
+            content=instagram_image_bytes(image_data),
+            media_type="image/jpeg",
+            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+        )
+
     if not path.is_file():
         try:
             media_storage.ensure_local(path, OUTPUTS)
@@ -6853,7 +6910,7 @@ def publish_now_immediately(post_id: int, user=Depends(require_user)):
         elif stored_image_path.startswith("https://"):
             image_url = stored_image_path
         else:
-            image_url = signed_media_url(
+            image_url = instagram_media_url(
                 current_owner,
                 Path(stored_image_path).name,
             )

@@ -3590,3 +3590,6 @@ button:focus-visible, a:focus-visible { outline-color: #a66dce; }
   .reel-actions { gap:5px; }
   .reel-actions button, .reel-actions a { min-height:30px; font-size:9px; }
 }
+.post-status-spinner { display:inline-block; width:11px; height:11px; margin-right:6px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; vertical-align:-1px; animation:post-status-spin .75s linear infinite; }
+@keyframes post-status-spin { to { transform:rotate(360deg); } }
+.post-status.approving,.post-status.rejecting,.post-status.generating,.post-status.processing { opacity:.9; }

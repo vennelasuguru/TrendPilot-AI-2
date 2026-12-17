@@ -345,7 +345,7 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
             "access_token": "test-token",
             "ig_user_id": "test-account",
         }):
-            with patch.object(app, "signed_media_url", return_value="https://example.test/media.png"):
+            with patch.object(app, "instagram_media_url", return_value="https://example.test/media.png"):
                 with patch.object(app, "publish_post", return_value={
                     "instagram_id": "published-id",
                 }) as publish:
@@ -391,7 +391,7 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
             "access_token": "test-token",
             "ig_user_id": "test-account",
         }):
-            with patch.object(app, "signed_media_url", return_value="https://example.test/media.png"):
+            with patch.object(app, "instagram_media_url", return_value="https://example.test/media.png"):
                 with patch.object(app, "publish_post", return_value={
                     "instagram_id": "manual-published-id",
                 }) as publish:
@@ -434,7 +434,7 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
             "access_token": "test-token",
             "ig_user_id": "test-account",
         }):
-            with patch.object(app, "signed_media_url", return_value="https://example.test/media.png"):
+            with patch.object(app, "instagram_media_url", return_value="https://example.test/media.png"):
                 with patch.object(app, "publish_post", return_value={
                     "instagram_id": "confirmed-instagram-id",
                 }):
@@ -509,7 +509,7 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
             "access_token": "test-token",
             "ig_user_id": "test-account",
         }):
-            with patch.object(app, "signed_media_url", return_value="https://example.test/media.png"):
+            with patch.object(app, "instagram_media_url", return_value="https://example.test/media.png"):
                 with patch.object(app, "publish_post", side_effect=RuntimeError("Meta rejected the image")):
                     with patch.object(app, "log"):
                         with self.assertRaises(HTTPException) as error:
