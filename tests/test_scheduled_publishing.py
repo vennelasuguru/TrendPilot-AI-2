@@ -12,6 +12,9 @@ class ScheduledPublishingTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
+        self.postgres_patch = patch.object(app, "USE_POSTGRES", False)
+        self.postgres_patch.start()
+        self.addCleanup(self.postgres_patch.stop)
         self.db_patch = patch.object(
             app, "DB", Path(self.directory.name) / "scheduled-publishing.db"
         )
@@ -34,6 +37,7 @@ class ScheduledPublishingTests(unittest.TestCase):
         status="scheduled",
         scheduled_at=None,
         publishing_started_at=None,
+        unscheduled=False,
     ):
         Image.new("RGB", (4, 4), "red").save(
             self.outputs / f"post-{post_id}.png"
@@ -52,7 +56,7 @@ class ScheduledPublishingTests(unittest.TestCase):
                     f"Caption {post_id}",
                     "[]",
                     f"post-{post_id}.png",
-                    (scheduled_at or self.current - timedelta(hours=1)).isoformat(),
+                    None if unscheduled else (scheduled_at or self.current - timedelta(hours=1)).isoformat(),
                     status,
                     self.current.isoformat(),
                     "test-user",
@@ -166,6 +170,62 @@ class ScheduledPublishingTests(unittest.TestCase):
         self.assertEqual([(row["id"], row["status"]) for row in rows], [
             (1, "pending_approval"), (2, "rejected")
         ])
+
+    def test_auto_publish_false_blocks_auto_scheduled_unscheduled_pending_and_rejected_posts(self):
+        self._insert_post(1, status="scheduled")
+        self._insert_post(2, status="approved", unscheduled=True)
+        self._insert_post(3, status="pending_approval")
+        self._insert_post(4, status="rejected")
+        with app.connect() as connection:
+            connection.execute(
+                "UPDATE posts SET rejected_at=? WHERE id=4",
+                (self.current.isoformat(),),
+            )
+
+        published_ids = []
+        patches = self._publisher_mocks(
+            lambda post, **_kwargs: published_ids.append(post["id"])
+        )
+        with patch.object(app, "AUTO_PUBLISH", False), patches[1], patches[2], patches[3], patches[4]:
+            app.publish_due()
+
+        self.assertEqual(published_ids, [])
+        with app.connect() as connection:
+            rows = connection.execute("SELECT id,status FROM posts ORDER BY id").fetchall()
+        self.assertEqual([row["status"] for row in rows], [
+            "scheduled", "approved", "pending_approval", "rejected"
+        ])
+
+    def test_explicit_schedule_publishes_with_auto_publish_off_and_is_not_duplicated(self):
+        self._insert_post(1, status="approved", unscheduled=True)
+        scheduled_at = self.current + timedelta(minutes=10)
+        result = app.reschedule(
+            1,
+            {"scheduled_at": scheduled_at.isoformat()},
+            {"user_id": "test-user"},
+        )
+        self.assertEqual(result["status"], "scheduled")
+
+        published_ids = []
+        patches = self._publisher_mocks(
+            lambda post, **_kwargs: (
+                published_ids.append(post["id"]) or {"instagram_id": "instagram-1"}
+            )
+        )
+        with patch.object(app, "AUTO_PUBLISH", False), patches[1], patches[2], patches[3], patches[4]:
+            with patch.object(app, "now", return_value=scheduled_at):
+                app.init_db()  # Simulate restart before the overdue recovery pass.
+                app.publish_due()
+                app.publish_due()
+
+        self.assertEqual(published_ids, [1])
+        with app.connect() as connection:
+            post = connection.execute(
+                "SELECT status,instagram_id,explicitly_scheduled FROM posts WHERE id=1"
+            ).fetchone()
+        self.assertEqual(post["status"], "published")
+        self.assertEqual(post["instagram_id"], "instagram-1")
+        self.assertEqual(post["explicitly_scheduled"], 1)
 
     def test_rejected_post_cannot_be_manually_published_or_rescheduled(self):
         self._insert_post(1, status="rejected")

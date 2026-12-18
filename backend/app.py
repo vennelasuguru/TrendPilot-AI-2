@@ -550,6 +550,7 @@ def init_db():
         ensure_column("posts", "publish_attempts", "INTEGER NOT NULL DEFAULT 0")
         ensure_column("posts", "publish_next_attempt_at", "TEXT")
         ensure_column("posts", "publishing_started_at", "TEXT")
+        ensure_column("posts", "explicitly_scheduled", "INTEGER NOT NULL DEFAULT 0")
         ensure_column("posts", "approved_at", "TEXT")
         ensure_column("posts", "rejected_at", "TEXT")
         ensure_column(
@@ -2540,11 +2541,6 @@ def _autopilot_for_user(user_id):
 # --------------------------------------------------
 
 def publish_due():
-    # AUTO_PUBLISH only controls approved scheduled posts.
-    # It NEVER permits publishing pending-approval posts.
-    if not AUTO_PUBLISH:
-        return
-
     current = now()
     stale_before = (current - timedelta(minutes=5)).isoformat()
 
@@ -2582,11 +2578,12 @@ def publish_due():
               AND scheduled_at IS NOT NULL
               AND (publish_next_attempt_at IS NULL OR publish_next_attempt_at<=?)
               AND approved_at IS NOT NULL AND rejected_at IS NULL
+              AND (explicitly_scheduled=1 OR ?=1)
               AND owner_user_id IS NOT NULL
               AND (instagram_id IS NULL OR TRIM(instagram_id)='')
             ORDER BY scheduled_at ASC
             """,
-            (current.isoformat(),),
+            (current.isoformat(), int(AUTO_PUBLISH)),
         ).fetchall()
 
     for row in rows:
@@ -2612,6 +2609,7 @@ def publish_due():
                     WHERE id=? AND owner_user_id=?
                       AND status IN ('approved','scheduled')
                       AND approved_at IS NOT NULL AND rejected_at IS NULL
+                      AND (explicitly_scheduled=1 OR ?=1)
                       AND (publish_next_attempt_at IS NULL OR publish_next_attempt_at<=?)
                       AND (instagram_id IS NULL OR TRIM(instagram_id)='')
                     """,
@@ -2619,6 +2617,7 @@ def publish_due():
                         current.isoformat(),
                         row["id"],
                         row["owner_user_id"],
+                        int(AUTO_PUBLISH),
                         current.isoformat(),
                     )
                 )
@@ -4036,7 +4035,7 @@ def schedule_reel_suggestion(reel_id: int, payload: dict, user=Depends(require_u
             raise HTTPException(409, "Reel status changed or it was already scheduled.")
         inserted = c.execute(
             """INSERT INTO posts(topic,caption,hashtags,image_path,scheduled_at,status,created_at,
-               owner_user_id,post_type,reel_id,approved_at) VALUES(?,?,?,?,?,'scheduled',?,?,'reel',?,?)
+               owner_user_id,post_type,reel_id,approved_at,explicitly_scheduled) VALUES(?,?,?,?,?,'scheduled',?,?,'reel',?,?,1)
                RETURNING id""",
             (reel["topic"], reel["caption"], reel["hashtags"], reel["final_video_path"],
              selected.isoformat(), now().isoformat(), current_owner, reel_id, now().isoformat()),
@@ -6933,7 +6932,7 @@ def reschedule(post_id: int, payload: dict, user=Depends(require_user)):
             """
             UPDATE posts
             SET scheduled_at=?, recommended_at=?,
-                status='scheduled', error=NULL,
+                status='scheduled', explicitly_scheduled=1, error=NULL,
                 publish_next_attempt_at=NULL,publishing_started_at=NULL
             WHERE id=? AND owner_user_id=?
               AND status IN ('approved','scheduled','failed')

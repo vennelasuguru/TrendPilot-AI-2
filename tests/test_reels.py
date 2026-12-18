@@ -194,6 +194,9 @@ class ReelWorkflowTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         root = Path(self.directory.name)
+        postgres_patch = patch.object(app, "USE_POSTGRES", False)
+        postgres_patch.start()
+        self.addCleanup(postgres_patch.stop)
         self.db_patch = patch.object(app, "DB", root / "reels.db")
         self.output_patch = patch.object(app, "OUTPUTS", root / "outputs")
         self.reel_output_patch = patch.object(app, "REEL_OUTPUTS", root / "outputs" / "reels")
@@ -384,12 +387,13 @@ class ReelWorkflowTests(unittest.TestCase):
         self.assertEqual(result["status"], "scheduled")
         with app.connect() as connection:
             row = connection.execute(
-                "SELECT r.status,r.linked_post_id,p.status AS post_status,p.post_type "
+                "SELECT r.status,r.linked_post_id,p.status AS post_status,p.post_type,p.explicitly_scheduled "
                 "FROM reel_suggestions r JOIN posts p ON p.id=r.linked_post_id WHERE r.id=?",
                 (self.reel_id,),
             ).fetchone()
         self.assertEqual((row["status"], row["post_status"], row["post_type"]),
                          ("scheduled", "scheduled", "reel"))
+        self.assertEqual(row["explicitly_scheduled"], 0)
 
     def test_real_provider_reel_approval_schedules_in_existing_calendar(self):
         with app.connect() as connection:
@@ -415,8 +419,9 @@ class ReelWorkflowTests(unittest.TestCase):
         result = app.schedule_reel_suggestion(self.reel_id, {"scheduled_at": scheduled.isoformat()}, self.user)
         self.assertEqual(result["status"], "scheduled")
         with app.connect() as connection:
-            post = connection.execute("SELECT post_type,status,reel_id FROM posts WHERE id=?", (result["post_id"],)).fetchone()
+            post = connection.execute("SELECT post_type,status,reel_id,explicitly_scheduled FROM posts WHERE id=?", (result["post_id"],)).fetchone()
         self.assertEqual((post["post_type"], post["status"], post["reel_id"]), ("reel", "scheduled", self.reel_id))
+        self.assertEqual(post["explicitly_scheduled"], 1)
 
     def test_rejected_reel_cannot_be_scheduled(self):
         app.reject_reel_suggestion(self.reel_id, self.user)
