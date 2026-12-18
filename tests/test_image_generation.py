@@ -217,9 +217,29 @@ class ImageGenerationWorkflowTests(unittest.TestCase):
             "CLOUDFLARE_API_TOKEN": "secret-test",
             "IMAGE_PROVIDER": "cloudflare",
         }), patch.object(imagegen.requests, "post", return_value=response) as post:
-            with self.assertRaisesRegex(RuntimeError, "daily free allocation is exhausted"):
+            with self.assertRaisesRegex(RuntimeError, "HTTP 429, provider code 3036"):
                 imagegen.create_post_image("Prompt", "Topic")
         self.assertEqual(post.call_count, 1)
+
+    def test_quota_like_message_with_different_provider_code_is_not_marked_exhausted(self):
+        response = Mock(ok=False, status_code=429)
+        response.json.return_value = {
+            "errors": [{"code": 4006, "message": "daily free allocation exhausted"}],
+            "messages": [{"message": "account dashboard reports remaining usage"}],
+        }
+        with patch.dict("os.environ", {
+            "CLOUDFLARE_ACCOUNT_ID": "account-test",
+            "CLOUDFLARE_API_TOKEN": "secret-test",
+            "IMAGE_PROVIDER": "cloudflare",
+        }), patch.object(imagegen.requests, "post", return_value=response) as post:
+            with self.assertRaises(imagegen.CloudflareImageGenerationError) as error:
+                imagegen.create_post_image("Prompt", "Topic")
+        self.assertFalse(error.exception.permanent)
+        self.assertEqual(error.exception.provider_code, 4006)
+        self.assertIn("HTTP 429", str(error.exception))
+        self.assertIn("dashboard reports remaining usage", str(error.exception))
+        self.assertNotIn("secret-test", str(error.exception))
+        post.assert_called_once()
 
     def test_cloudflare_temporary_capacity_error_retries_once_and_saves_real_image(self):
         raw = io.BytesIO()
@@ -245,7 +265,7 @@ class ImageGenerationWorkflowTests(unittest.TestCase):
         with Image.open(path) as generated:
             self.assertEqual(generated.format, "JPEG")
 
-    def test_cloudflare_unclassified_429_is_not_retried(self):
+    def test_cloudflare_unclassified_429_is_left_retryable_by_the_job_backoff(self):
         response = Mock(ok=False, status_code=429)
         response.json.return_value = {"errors": [{"code": 9999, "message": "Rate limit"}]}
         with patch.dict("os.environ", {
@@ -255,7 +275,8 @@ class ImageGenerationWorkflowTests(unittest.TestCase):
         }), patch.object(imagegen.requests, "post", return_value=response) as post:
             with self.assertRaises(imagegen.CloudflareImageGenerationError) as error:
                 imagegen.create_post_image("Prompt", "Topic")
-        self.assertTrue(error.exception.permanent)
+        self.assertFalse(error.exception.permanent)
+        self.assertEqual(error.exception.status_code, 429)
         post.assert_called_once()
 
     def test_cloudflare_invalid_credentials_fail_once_without_exposing_token(self):

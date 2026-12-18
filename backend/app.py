@@ -3391,6 +3391,27 @@ def _generate_reel_artifacts(user_id: str, reel_id: int, topic: str, source_cont
     if len(scenes) != REEL_IMAGE_COUNT:
         raise RuntimeError("A Reel must have exactly four unique image scenes.")
     scenes = scenes[:REEL_IMAGE_COUNT]
+    # A retry reuses each successfully persisted FLUX image. This keeps one
+    # failed render from paying for images that were already generated.
+    with connect() as c:
+        existing = c.execute("SELECT scenes_json FROM reel_suggestions WHERE id=? AND owner_user_id=?",
+                              (reel_id, user_id)).fetchone()
+    try:
+        prior_scenes = json.loads(existing["scenes_json"] or "[]") if existing else []
+    except (TypeError, ValueError):
+        prior_scenes = []
+    for index, scene in enumerate(scenes):
+        if index < len(prior_scenes):
+            prior_path = Path(prior_scenes[index].get("image_path") or "")
+            if not prior_path.is_file() and str(prior_path):
+                try:
+                    media_storage.ensure_local(prior_path, OUTPUTS)
+                except Exception:
+                    pass
+            if prior_path.is_file() and prior_path.stat().st_size >= 128:
+                scene["image_path"] = str(prior_path)
+    missing_images = sum(not Path(scene.get("image_path") or "").is_file()
+                         or Path(scene.get("image_path") or "").stat().st_size < 128 for scene in scenes)
     reel_date = now().astimezone(ZoneInfo("UTC")).date().isoformat()
     reel_usage_owner = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip() or "shared-cloudflare-account"
     with connect() as c:
@@ -3408,10 +3429,10 @@ def _generate_reel_artifacts(user_id: str, reel_id: int, topic: str, source_cont
             owner_user_id,run_date,generated_count,reserved_count,updated_at)
             VALUES(?,?,0,0,?) ON CONFLICT(owner_user_id,run_date) DO NOTHING""",
             (reel_usage_owner, reel_date, now().isoformat()))
-        c.execute("UPDATE reel_image_generation_usage SET reserved_count=reserved_count+4,updated_at=? WHERE owner_user_id=? AND run_date=?",
-                  (now().isoformat(), reel_usage_owner, reel_date))
-        c.execute("UPDATE reel_suggestions SET reservation_owner=?,reservation_date=?,reserved_images=4,generated_images=0 WHERE id=? AND owner_user_id=?",
-                  (reel_usage_owner, reel_date, reel_id, user_id))
+        c.execute("UPDATE reel_image_generation_usage SET reserved_count=reserved_count+?,updated_at=? WHERE owner_user_id=? AND run_date=?",
+                  (missing_images, now().isoformat(), reel_usage_owner, reel_date))
+        c.execute("UPDATE reel_suggestions SET reservation_owner=?,reservation_date=?,reserved_images=?,generated_images=0 WHERE id=? AND owner_user_id=?",
+                  (reel_usage_owner, reel_date, missing_images, reel_id, user_id))
     try:
         assets["hashtags"] = normalize_hashtags(assets.get("hashtags", []))
         with connect() as c:
@@ -3427,6 +3448,9 @@ def _generate_reel_artifacts(user_id: str, reel_id: int, topic: str, source_cont
         scene_signatures = set()
         with _reel_render_lock:
             for index, scene in enumerate(scenes):
+                existing_image = Path(scene.get("image_path") or "")
+                if existing_image.is_file() and existing_image.stat().st_size >= 128:
+                    continue
                 prompt = str(scene.get("image_prompt") or scene.get("description") or topic)
                 with connect() as c:
                     c.execute("UPDATE reel_suggestions SET updated_at=? WHERE id=? AND owner_user_id=? AND status='processing'",
@@ -3548,17 +3572,18 @@ def _start_reel_worker(user_id: str, trend: dict, reel_id: int):
             if not status or status["status"] != "ready_for_review":
                 raise RuntimeError("Reel rendering did not pass final MP4 validation.")
         except Exception as exc:
-            quota_exhausted = "quota is exhausted" in str(exc).casefold() or "daily free allocation" in str(exc).casefold()
+            permanent_provider_error = bool(getattr(exc, "permanent", False))
+            quota_exhausted = str(getattr(exc, "provider_code", "")) == "3036"
             with connect() as c:
                 row = c.execute("SELECT generation_attempts FROM reel_suggestions WHERE id=? AND owner_user_id=?",
                                 (reel_id, user_id)).fetchone()
                 attempts = int(row["generation_attempts"] or 1) if row else REEL_MAX_GENERATION_ATTEMPTS
                 retry_at = None
-                if attempts < REEL_MAX_GENERATION_ATTEMPTS:
+                if attempts < REEL_MAX_GENERATION_ATTEMPTS and not permanent_provider_error:
                     delay = min(60 * (2 ** max(0, attempts - 1)), 15 * 60)
                     retry_at = (now() + timedelta(seconds=delay)).isoformat()
                 c.execute("UPDATE reel_suggestions SET status='failed',error=?,next_retry_at=?,updated_at=? WHERE id=? AND owner_user_id=? AND status!='ready_for_review'",
-                          (str(exc)[:1000], retry_at, now().isoformat(), reel_id, user_id))
+                          (str(exc), retry_at, now().isoformat(), reel_id, user_id))
             log("reel_generation_error", f"Reel #{reel_id}: {exc}", user_id)
         finally:
             with _reel_job_lock:
@@ -3799,8 +3824,10 @@ def regenerate_reel(reel_id: int, user=Depends(require_user)):
     reel = _reel_record(reel_id, current_owner)
     if reel["status"] not in ("failed", "rejected", "awaiting_video"):
         raise HTTPException(409, "Only an unfinished, failed, or rejected Reel can be regenerated.")
+    if "provider code 3036" in str(reel.get("error") or "").casefold():
+        raise HTTPException(409, "Cloudflare reported provider error 3036. Check Workers AI usage and account configuration before retrying.")
     with connect() as c:
-        claimed = c.execute("UPDATE reel_suggestions SET status='trend_discovered',error=NULL,updated_at=? WHERE id=? AND owner_user_id=? AND status IN ('failed','rejected','awaiting_video')",
+        claimed = c.execute("UPDATE reel_suggestions SET status='trend_discovered',error=NULL,next_retry_at=NULL,generation_attempts=0,updated_at=? WHERE id=? AND owner_user_id=? AND status IN ('failed','rejected','awaiting_video')",
                             (now().isoformat(), reel_id, current_owner))
     if claimed.rowcount != 1:
         raise HTTPException(409, "Reel status changed before regeneration.")
@@ -3944,7 +3971,7 @@ def _process_reel_files(user_id: str, reel_id: int, voice_path: str | Path | Non
     except Exception as exc:
         with connect() as c:
             c.execute("UPDATE reel_suggestions SET status='failed',error=?,updated_at=? WHERE id=? AND owner_user_id=?",
-                      (str(exc)[:1000], now().isoformat(), reel_id, user_id))
+                      (str(exc), now().isoformat(), reel_id, user_id))
         log("reel_processing_error", f"Reel #{reel_id}: {exc}", user_id)
         raise
 

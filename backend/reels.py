@@ -440,8 +440,9 @@ def create_motion_video(topic: str, scenes: list[dict], output_path: str | Path,
         raise ValueError("A Reel must contain exactly four topic-specific image scenes.")
     duration = max(0.1, float(duration))
     images = [Path(scene.get("image_path") or "") for scene in scenes]
-    if any(not path.is_file() for path in images):
-        raise ValueError("Every Reel scene must have a generated image file.")
+    invalid = [str(path) for path in images if not path.is_file() or path.stat().st_size < 128]
+    if invalid:
+        raise ValueError(f"Reel input image validation failed; missing or empty image(s): {invalid}")
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
     filters, inputs = [], []
@@ -475,7 +476,12 @@ def create_motion_video(topic: str, scenes: list[dict], output_path: str | Path,
         capture_output=True, text=True, timeout=300, check=False,
     )
     if result.returncode or not output.is_file() or output.stat().st_size < 1024:
-        raise RuntimeError("FFmpeg could not create the animated Reel. " + (result.stderr or "")[-900:])
+        output_state = f"exists={output.is_file()}, size={output.stat().st_size if output.is_file() else 0}"
+        raise RuntimeError(
+            f"FFmpeg animated Reel command failed: exit_code={result.returncode}; "
+            f"output=({output_state}); inputs={[str(path) for path in images]}; "
+            f"complete_stderr={result.stderr or '<empty>'}"
+        )
     validate_video(output)
     return output
 
@@ -517,6 +523,11 @@ def process_video(video_path: str | Path, voice_path: str | Path, subtitle_path:
     if background_music_path is None:
         background_music_path = generate_background_music(output.parent / "background-music.wav", duration)
     duration_text = f"{duration:.6f}"
+    required_inputs = [Path(video_path), Path(voice_path), Path(subtitle_path), Path(background_music_path)]
+    invalid_inputs = [f"{path} (missing/empty)" for path in required_inputs
+                      if not path.is_file() or path.stat().st_size == 0]
+    if invalid_inputs:
+        raise ValueError(f"FFmpeg input validation failed: {invalid_inputs}")
     srt = str(Path(subtitle_path).resolve()).replace("\\", "/").replace(":", r"\:")
     subtitle_filter = (
         f"subtitles='{srt}':force_style='FontName=Arial,FontSize=8,"
@@ -535,5 +546,10 @@ def process_video(video_path: str | Path, voice_path: str | Path, subtitle_path:
         capture_output=True, text=True, timeout=300, check=False,
     )
     if result.returncode or not output.is_file() or output.stat().st_size < 1024:
-        raise RuntimeError("FFmpeg could not finish the Reel. " + (result.stderr or "")[-700:])
+        output_state = f"exists={output.is_file()}, size={output.stat().st_size if output.is_file() else 0}"
+        raise RuntimeError(
+            f"FFmpeg final Reel command failed: exit_code={result.returncode}; "
+            f"output=({output_state}); inputs={[str(path) for path in required_inputs]}; "
+            f"complete_stderr={result.stderr or '<empty>'}"
+        )
     return output

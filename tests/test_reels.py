@@ -133,6 +133,8 @@ class ReelToolsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             video, voice, subtitles, output = [root / name for name in ("source.mp4", "voice.wav", "captions.srt", "final.mp4")]
+            video.write_bytes(b"source")
+            voice.write_bytes(b"voice")
             subtitles.write_text("1\n00:00:00,000 --> 00:00:01,000\nTest\n", encoding="utf-8")
             def fake_run(args, **kwargs):
                 output.write_bytes(b"x" * 2048)
@@ -194,9 +196,6 @@ class ReelWorkflowTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         root = Path(self.directory.name)
-        postgres_patch = patch.object(app, "USE_POSTGRES", False)
-        postgres_patch.start()
-        self.addCleanup(postgres_patch.stop)
         self.db_patch = patch.object(app, "DB", root / "reels.db")
         self.output_patch = patch.object(app, "OUTPUTS", root / "outputs")
         self.reel_output_patch = patch.object(app, "REEL_OUTPUTS", root / "outputs" / "reels")
@@ -206,9 +205,10 @@ class ReelWorkflowTests(unittest.TestCase):
         app.OUTPUTS.mkdir(parents=True, exist_ok=True)
         app.init_db()
         with app.connect() as connection:
-            columns = {row["name"] for row in connection.execute("PRAGMA table_info(trends)")}
-            if "category" not in columns:
-                connection.execute("ALTER TABLE trends ADD COLUMN category TEXT NOT NULL DEFAULT ''")
+            if not app.USE_POSTGRES:
+                columns = {row["name"] for row in connection.execute("PRAGMA table_info(trends)")}
+                if "category" not in columns:
+                    connection.execute("ALTER TABLE trends ADD COLUMN category TEXT NOT NULL DEFAULT ''")
         self.user = {"user_id": "reel-owner"}
         self.video = app._reel_folder("reel-owner", 1) / "final.mp4"
         self.video.parent.mkdir(parents=True, exist_ok=True)

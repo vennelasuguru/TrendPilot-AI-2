@@ -12,9 +12,6 @@ class ScheduledPublishingTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
-        self.postgres_patch = patch.object(app, "USE_POSTGRES", False)
-        self.postgres_patch.start()
-        self.addCleanup(self.postgres_patch.stop)
         self.db_patch = patch.object(
             app, "DB", Path(self.directory.name) / "scheduled-publishing.db"
         )
