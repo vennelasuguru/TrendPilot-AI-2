@@ -10,15 +10,62 @@
   <link rel="stylesheet" href="/static/style.css?v=analytics-pink-lavender-20261214">
   <style>
     /* Page-scoped additions so the shared dashboard stylesheet stays untouched. */
-    html, body { height: auto; overflow-y: auto; overflow-x: hidden; }
+    /* The shared stylesheet locks scrolling (overflow/height rules) and pins the
+       login card with position:absolute + !important. Both are undone here only
+       for the privacy page so the whole policy renders in normal document flow. */
+    html {
+      height: auto !important;
+      max-height: none !important;
+      min-height: 100%;
+      overflow: visible !important;
+      overflow-y: auto !important;
+      overflow-x: hidden !important;
+    }
+    /* overflow on <body> would turn it into a scroll container and break the
+       sticky header, so only height is reset here. */
+    body.privacy-page {
+      height: auto !important;
+      max-height: none !important;
+      min-height: 100%;
+      overflow: visible !important;
+    }
     body.privacy-page .auth-screen {
       display: block;
+      position: relative;
+      height: auto;
+      max-height: none;
+      min-height: 100vh;
+      overflow: visible;
       padding: 40px 18px 64px;
     }
     body.privacy-page .auth-card {
+      position: static !important;
+      top: auto !important;
+      left: auto !important;
+      right: auto !important;
+      bottom: auto !important;
+      transform: none !important;
+      margin: 0 auto !important;
       width: min(100%, 880px);
-      margin: 0 auto;
+      max-width: 880px;
+      height: auto;
+      max-height: none;
+      overflow: visible;
       text-align: left;
+    }
+    /* Sticky page header: keeps the TrendPilot AI brand visible while the
+       long policy text is scrolled, without redesigning the page. */
+    body.privacy-page .auth-brand {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      display: inline-flex;
+      align-items: center;
+      margin-bottom: 26px;
+      padding: 10px 14px 12px 2px;
+      border-bottom: 1px solid #efecf6;
+      background: rgb(255 255 255 / 94%);
+      backdrop-filter: blur(8px);
     }
     .privacy-body h2 {
       margin: 30px 0 10px;
