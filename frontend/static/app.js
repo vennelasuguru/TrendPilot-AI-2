@@ -493,7 +493,7 @@ function renderDashboard() {
   const engagementRate = latestMetric(metrics.engagement_rate);
   const engagementReason = unavailableReason(state.insights, "engagement_rate");
   $("app-content").innerHTML = `
-    ${pageHeader("Welcome back, Vennela Sagar!", "Here's your Instagram performance overview",
+    ${pageHeader(`Welcome back${state.account?.username ? `, @${esc(state.account.username)}` : ""}!`, "Here's your Instagram performance overview",
       `<button class="secondary" onclick="navigate('calendar')">View Calendar &nbsp;→</button>`)}
     ${state.insights?.stale ? `<div class="api-warning"><b>Showing cached Instagram data</b><p>${esc(state.insights.stale_reason || "The latest metrics could not be refreshed.")}</p></div>` : ""}
     ${imageGenerationNotice}

@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import app
+import authentication
 import reels
 import publisher
 from fastapi import HTTPException
@@ -220,13 +221,13 @@ class ReelWorkflowTests(unittest.TestCase):
             cursor = connection.execute(
                 """INSERT INTO reel_suggestions(owner_user_id,topic_key,topic,video_prompt,
                    narration,caption,hashtags,status,final_video_path,created_at,updated_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?) RETURNING id""",
                 (self.user["user_id"], f"topic-{status}", "Python developer tools",
                  "Cinematic editor scene", "Python helps teams ship safer code.",
                  "A better way to build software.", '["Python"]', status,
                  str(self.video), app.now().isoformat(), app.now().isoformat()),
             )
-            return cursor.lastrowid
+            return cursor.fetchone()["id"]
 
     def _insert_trend_and_account(self):
         with app.connect() as connection:
@@ -244,6 +245,9 @@ class ReelWorkflowTests(unittest.TestCase):
                 (self.user["user_id"], "ig-test", "reel-test", "test-token",
                  app.now().isoformat(), app.now().isoformat()),
             )
+            # Automatic Reel generation follows the authorized account, so the
+            # scheduler needs a live session for this owner.
+            authentication.create_session(connection, self.user["user_id"])
 
     def test_daily_reel_quota_is_three_and_fourth_manual_request_is_blocked(self):
         self.assertEqual(app.DAILY_IMAGE_LIMIT, 15)
@@ -282,6 +286,24 @@ class ReelWorkflowTests(unittest.TestCase):
         self.assertEqual(row["topic"], "Satellite launch delivers new climate-monitoring instruments")
         self.assertEqual(row["status"], "trend_discovered")
         start_worker.assert_called_once()
+
+    def test_daily_reel_scheduler_skips_accounts_without_an_authenticated_session(self):
+        self._insert_trend_and_account()
+        with app.connect() as connection:
+            connection.execute("DELETE FROM auth_sessions")
+        with patch.object(app, "_reel_auto_enabled", return_value=True), \
+                patch.object(app, "_reel_generation_status", return_value=(True, "ready")), \
+                patch.object(app, "discover_and_store"), \
+                patch.object(app, "_start_reel_worker", return_value=True) as start_worker:
+            app.generate_daily_reel_suggestions()
+
+        start_worker.assert_not_called()
+        with app.connect() as connection:
+            rows = connection.execute(
+                "SELECT COUNT(*) AS n FROM reel_suggestions WHERE topic=?",
+                ("Satellite launch delivers new climate-monitoring instruments",),
+            ).fetchone()
+        self.assertEqual(rows["n"], 0)
 
     def test_daily_reel_scheduler_fills_three_slots_and_never_creates_a_fourth(self):
         self._insert_trend_and_account()
@@ -432,11 +454,11 @@ class ReelWorkflowTests(unittest.TestCase):
         with app.connect() as connection:
             cursor = connection.execute(
                 """INSERT INTO posts(topic,caption,hashtags,image_path,status,created_at,owner_user_id,post_type,reel_id)
-                   VALUES(?,?,?,?,?,?,?,?,?)""",
+                   VALUES(?,?,?,?,?,?,?,?,?) RETURNING id""",
                 ("Python developer tools", "Caption", '["Python"]', str(self.video), "scheduled",
                  app.now().isoformat(), self.user["user_id"], "reel", self.reel_id),
             )
-            post_id = cursor.lastrowid
+            post_id = cursor.fetchone()["id"]
             connection.execute("UPDATE reel_suggestions SET linked_post_id=? WHERE id=?", (post_id, self.reel_id))
         with patch.object(app, "account_for_owner", return_value={"access_token":"test", "ig_user_id":"ig"}), \
                 patch.object(app, "publish_post") as publish:

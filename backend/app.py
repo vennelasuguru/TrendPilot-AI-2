@@ -681,6 +681,33 @@ def account_for_owner(user_id, *, with_token=False):
     return result
 
 
+def authenticated_account_user_ids():
+    """Return owners of accounts the user has actually authorized.
+
+    Background draft, suggestion, and Reel automation must follow the
+    currently authenticated Instagram accounts (a live browser session plus a
+    usable stored token) instead of generating content for every account row
+    that has ever connected.
+    """
+    timestamp = authentication.utc_iso()
+    with connect() as c:
+        c.execute("DELETE FROM auth_sessions WHERE expires_at<=?", (timestamp,))
+        rows = c.execute(
+            """
+            SELECT a.user_id AS user_id
+            FROM instagram_accounts a
+            WHERE (a.token_expires_at IS NULL OR a.token_expires_at>?)
+              AND EXISTS(
+                  SELECT 1 FROM auth_sessions s
+                  WHERE s.user_id=a.user_id AND s.expires_at>?
+              )
+            ORDER BY a.created_at
+            """,
+            (timestamp, timestamp),
+        ).fetchall()
+    return [row["user_id"] for row in rows]
+
+
 def _oauth_error_redirect(message):
     from urllib.parse import quote
 
@@ -1002,16 +1029,18 @@ def instagram_oauth_callback(request: Request):
                     ),
                 )
 
-            configured_ig_id = os.getenv("IG_USER_ID", "").strip()
-            if configured_ig_id and configured_ig_id == str(profile["id"]):
-                c.execute(
-                    "UPDATE posts SET owner_user_id=? WHERE owner_user_id IS NULL",
-                    (user_id,),
-                )
-                c.execute(
-                    "UPDATE activity SET owner_user_id=? WHERE owner_user_id IS NULL",
-                    (user_id,),
-                )
+            # Legacy single-account rows were stored without an owner. The
+            # account that just authorized adopts those unclaimed rows so its
+            # dashboard, calendar, and publishing history stay complete. Rows
+            # already owned by another account are never reassigned.
+            c.execute(
+                "UPDATE posts SET owner_user_id=? WHERE owner_user_id IS NULL",
+                (user_id,),
+            )
+            c.execute(
+                "UPDATE activity SET owner_user_id=? WHERE owner_user_id IS NULL",
+                (user_id,),
+            )
             authentication.revoke_session(
                 c, request.cookies.get(authentication.SESSION_COOKIE)
             )
@@ -2242,13 +2271,7 @@ def _daily_generation_completed(run_date, user_id):
 
 
 def autopilot():
-    with connect() as c:
-        owners = [
-            row["user_id"]
-            for row in c.execute(
-                "SELECT user_id FROM instagram_accounts ORDER BY created_at"
-            ).fetchall()
-        ]
+    owners = authenticated_account_user_ids()
     completed_any = False
     for user_id in owners:
         run_date = now().date().isoformat()
@@ -2269,10 +2292,8 @@ def autopilot():
 def recover_technology_generation():
     """Retry incomplete daily technology runs without restarting other automations."""
     run_date = now().date().isoformat()
+    owners = authenticated_account_user_ids()
     with connect() as c:
-        owners = [row["user_id"] for row in c.execute(
-            "SELECT user_id FROM instagram_accounts ORDER BY created_at"
-        ).fetchall()]
         runs = {
             row["run_date"]: dict(row) for row in c.execute(
                 "SELECT run_date,status,error FROM daily_generation_runs "
@@ -3632,9 +3653,7 @@ def generate_daily_reel_suggestions():
                 return
         discover_and_store()
         with connect() as c:
-            users = [row["user_id"] for row in c.execute(
-                "SELECT user_id FROM instagram_accounts ORDER BY created_at"
-            ).fetchall()]
+            users = authenticated_account_user_ids()
             trends = diversify_topics([dict(row) for row in c.execute(
                 "SELECT * FROM trends ORDER BY discovered_at DESC,id DESC LIMIT 300"
             ).fetchall()], limit=100)

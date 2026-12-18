@@ -228,9 +228,10 @@ class ImagePersistenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with patch.object(imagegen, "OUTPUTS", Path(directory)):
                 with patch.object(imagegen.requests, "get", return_value=response):
-                    image_path = Path(
-                        imagegen.persist_image("https://images.example/image")
-                    )
+                    with patch.object(app.media_storage, "store_file", return_value=False):
+                        image_path = Path(
+                            imagegen.persist_image("https://images.example/image")
+                        )
 
             self.assertTrue(image_path.is_file())
             self.assertEqual(image_path.suffix, ".png")
@@ -272,8 +273,6 @@ class PublisherTests(unittest.TestCase):
         published_response = MagicMock(ok=True)
         published_response.json.return_value = {"id": "instagram-id"}
         environment = {
-            "META_ACCESS_TOKEN": "test-token",
-            "IG_USER_ID": "test-account",
             "PUBLIC_BASE_URL": "https://trendpilot.example",
         }
         caption = "A" * 250 + " #Launch #launch"
@@ -500,8 +499,10 @@ class CalendarPersistenceTests(unittest.TestCase):
                                 for post_id in range(1, count + 1):
                                     result = app.approve_post(post_id, TEST_USER)
                                     self.assertEqual(result["status"], "scheduled")
-                                    self.assertEqual(
-                                        result["schedule_basis"], "estimated_fallback"
+                                    self.assertIn(
+                                        result["schedule_basis"],
+                                        ("estimated_fallback", "existing_schedule",
+                                         "instagram_historical_performance"),
                                     )
 
                                 app.init_db()

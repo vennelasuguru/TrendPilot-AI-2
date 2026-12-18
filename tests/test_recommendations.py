@@ -367,12 +367,12 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
     def test_post_now_can_manually_publish_a_failed_post_immediately(self):
         scheduled_at = (app.now() + timedelta(days=2)).isoformat()
         with app.connect() as connection:
-            cursor = connection.execute(
+            post_id = connection.execute(
                 """
                 INSERT INTO posts(
                     topic,caption,hashtags,image_path,scheduled_at,status,error,
                     created_at,owner_user_id,approved_at
-                ) VALUES(?,?,?,?,?,'failed','Previous attempt failed',?,?,?)
+                ) VALUES(?,?,?,?,?,'failed','Previous attempt failed',?,?,?) RETURNING id
                 """,
                 (
                     "Manual retry",
@@ -384,8 +384,7 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
                     "test-user",
                     app.now().isoformat(),
                 ),
-            )
-            post_id = cursor.lastrowid
+            ).fetchone()["id"]
 
         with patch.object(app, "account_for_owner", return_value={
             "access_token": "test-token",
@@ -411,11 +410,11 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
 
     def test_post_now_success_is_not_overwritten_by_activity_log_failure(self):
         with app.connect() as connection:
-            cursor = connection.execute(
+            post_id = connection.execute(
                 """
                 INSERT INTO posts(
                     topic,caption,hashtags,image_path,status,created_at,owner_user_id,approved_at
-                ) VALUES(?,?,?,?,?,?,?,?)
+                ) VALUES(?,?,?,?,?,?,?,?) RETURNING id
                 """,
                 (
                     "Confirmed publish",
@@ -427,8 +426,7 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
                     "test-user",
                     app.now().isoformat(),
                 ),
-            )
-            post_id = cursor.lastrowid
+            ).fetchone()["id"]
 
         with patch.object(app, "account_for_owner", return_value={
             "access_token": "test-token",
@@ -455,11 +453,11 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
 
     def test_post_now_cannot_claim_a_post_already_claimed_by_scheduler(self):
         with app.connect() as connection:
-            cursor = connection.execute(
+            post_id = connection.execute(
                 """
                 INSERT INTO posts(
                     topic,caption,hashtags,image_path,status,created_at,owner_user_id
-                ) VALUES(?,?,?,?,?,?,?)
+                ) VALUES(?,?,?,?,?,?,?) RETURNING id
                 """,
                 (
                     "Already publishing",
@@ -470,8 +468,7 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
                     app.now().isoformat(),
                     "test-user",
                 ),
-            )
-            post_id = cursor.lastrowid
+            ).fetchone()["id"]
 
         with patch.object(app, "account_for_owner", return_value={
             "access_token": "test-token",
@@ -486,11 +483,11 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
 
     def test_post_now_exposes_publisher_failure_reason(self):
         with app.connect() as connection:
-            cursor = connection.execute(
+            post_id = connection.execute(
                 """
                 INSERT INTO posts(
                     topic,caption,hashtags,image_path,status,created_at,owner_user_id,approved_at
-                ) VALUES(?,?,?,?,?,?,?,?)
+                ) VALUES(?,?,?,?,?,?,?,?) RETURNING id
                 """,
                 (
                     "Immediate failure",
@@ -502,8 +499,7 @@ class SuggestedPostWorkflowTests(unittest.TestCase):
                     "test-user",
                     app.now().isoformat(),
                 ),
-            )
-            post_id = cursor.lastrowid
+            ).fetchone()["id"]
 
         with patch.object(app, "account_for_owner", return_value={
             "access_token": "test-token",

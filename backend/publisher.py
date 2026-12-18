@@ -25,7 +25,7 @@ def publish_post(post, *, access_token, ig_user_id, image_url=None):
     if not token:
         raise RuntimeError("The user's Instagram authorization token is missing.")
     if not ig:
-        raise RuntimeError("IG_USER_ID is missing.")
+        raise RuntimeError("The connected Instagram account ID is missing.")
     if not base.startswith("https://"):
         raise RuntimeError("PUBLIC_BASE_URL must be a public HTTPS URL.")
     caption = post.get("caption") or ""

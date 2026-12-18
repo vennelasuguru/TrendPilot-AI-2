@@ -26,13 +26,13 @@ class InstagramDeletionTests(unittest.TestCase):
 
     def add_post(self, status="published", media_id="media-123"):
         with app.connect() as connection:
-            connection.execute(
+            row = connection.execute(
                 """INSERT INTO posts(topic,caption,hashtags,image_path,status,instagram_id,
-                   created_at,owner_user_id) VALUES(?,?,?,?,?,?,?,?)""",
+                   created_at,owner_user_id) VALUES(?,?,?,?,?,?,?,?) RETURNING id""",
                 ("Test", "Caption", "[]", "image.jpg", status, media_id,
                  "2026-12-11T00:00:00", self.user["user_id"]),
-            )
-            return connection.execute("SELECT last_insert_rowid()").fetchone()[0]
+            ).fetchone()
+            return row["id"]
 
     def test_success_deletes_from_instagram_then_local_record(self):
         post_id = self.add_post()
@@ -162,10 +162,26 @@ class InstagramDeletionTests(unittest.TestCase):
     def test_local_database_failure_is_not_reported_as_success(self):
         post_id = self.add_post()
         with app.connect() as connection:
-            connection.execute(
-                """CREATE TRIGGER prevent_post_delete BEFORE DELETE ON posts
-                   BEGIN SELECT RAISE(FAIL, 'database unavailable'); END"""
-            )
+            if app.USE_POSTGRES:
+                connection.execute(
+                    """
+                    CREATE OR REPLACE FUNCTION prevent_post_delete_fn()
+                    RETURNS trigger LANGUAGE plpgsql AS
+                    $$ BEGIN RAISE EXCEPTION 'database unavailable'; END $$
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TRIGGER prevent_post_delete
+                    BEFORE DELETE ON posts
+                    FOR EACH ROW EXECUTE PROCEDURE prevent_post_delete_fn()
+                    """
+                )
+            else:
+                connection.execute(
+                    """CREATE TRIGGER prevent_post_delete BEFORE DELETE ON posts
+                       BEGIN SELECT RAISE(FAIL, 'database unavailable'); END"""
+                )
         permission_response = Mock(ok=True)
         permission_response.json.return_value = {"data": [
             {"permission": "instagram_basic", "status": "granted"},

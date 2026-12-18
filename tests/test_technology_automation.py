@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import app
+import authentication
 
 
 class ScheduledTechnologyAutomationTests(unittest.TestCase):
@@ -27,6 +28,9 @@ class ScheduledTechnologyAutomationTests(unittest.TestCase):
                    created_at,updated_at) VALUES(?,?,?,?,?,?)""",
                 (self.owner, "ig-technology-test", "tech_test", "not-a-real-token", created, created),
             )
+            # Automation follows the account the user has authorized, so the
+            # recovery and autopilot jobs need a live session for this owner.
+            authentication.create_session(connection, self.owner)
 
     def tearDown(self):
         self.temp.cleanup()
@@ -62,11 +66,11 @@ class ScheduledTechnologyAutomationTests(unittest.TestCase):
         with app.connect() as connection:
             trend_insert = connection.execute(
                 """INSERT INTO trends(topic,source,summary,url,score,discovered_at,category)
-                   VALUES(?,?,?,?,?,?,?)""",
+                   VALUES(?,?,?,?,?,?,?) RETURNING id""",
                 (topic, "Google News Cybersecurity", "Researchers describe improved malware detection.",
                  "https://news.example.test/ml-security", 400, created, "Machine learning"),
             )
-            trend_id = trend_insert.lastrowid
+            trend_id = trend_insert.fetchone()["id"]
         draft = {"caption": "Machine learning adds a new defensive signal.",
                  "hashtags": ["MachineLearning", "Cybersecurity"],
                  "image_path": "/media/ml-security.jpg"}
@@ -120,6 +124,18 @@ class ScheduledTechnologyAutomationTests(unittest.TestCase):
         with patch.object(app, "_autopilot_for_user") as retry:
             app.recover_technology_generation()
         retry.assert_not_called()
+
+    def test_automation_is_skipped_when_no_account_is_authenticated(self):
+        with app.connect() as connection:
+            connection.execute("DELETE FROM auth_sessions")
+        with patch.object(app, "_autopilot_for_user") as retry, \
+                patch.object(app, "_generate_suggestions_for_user") as suggestions, \
+                patch.object(app, "generate_daily_reel_suggestions") as reels:
+            app.recover_technology_generation()
+            app.autopilot()
+        retry.assert_not_called()
+        suggestions.assert_not_called()
+        reels.assert_not_called()
 
     def test_trend_refresh_failure_is_saved_for_dashboard_without_erasing_topics(self):
         created = app.now().isoformat()

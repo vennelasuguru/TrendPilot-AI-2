@@ -380,7 +380,8 @@ class ImageGenerationWorkflowTests(unittest.TestCase):
             )
 
         self.assertEqual(app.daily_image_generation_status(self.owner)["generated"], 1)
-        with patch.object(app, "_autopilot_for_user"), patch.object(
+        with patch.object(app, "authenticated_account_user_ids", return_value=[self.owner]), \
+             patch.object(app, "_autopilot_for_user"), patch.object(
             app, "_daily_generation_completed", return_value=True
         ), patch.object(app, "_generate_suggestions_for_user") as suggestions, patch.object(
             app, "generate_daily_reel_suggestions"

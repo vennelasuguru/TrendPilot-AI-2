@@ -734,7 +734,6 @@ class AuthenticationTests(unittest.TestCase):
             "INSTAGRAM_REDIRECT_URI": (
                 "https://trendpilot-ai-2-frontend.vercel.app/auth/instagram/callback"
             ),
-            "IG_USER_ID": "instagram-oauth",
         }):
             with app.connect() as connection:
                 connection.execute(
@@ -817,6 +816,32 @@ class AuthenticationTests(unittest.TestCase):
                 "SELECT owner_user_id FROM posts WHERE topic='Legacy draft'"
             ).fetchone()
             self.assertEqual(migrated["owner_user_id"], account["user_id"])
+            # Rows already owned by another account stay with that account;
+            # only unowned legacy rows follow the newly authorized account.
+            retained = connection.execute(
+                "SELECT owner_user_id FROM posts WHERE topic='A private draft'"
+            ).fetchone()
+            self.assertEqual(retained["owner_user_id"], "user-a")
+
+    def test_background_automation_targets_only_authenticated_accounts(self):
+        timestamp = app.now().isoformat()
+        with app.connect() as connection:
+            authentication.create_session(connection, "user-a")
+            connection.execute(
+                "UPDATE instagram_accounts SET token_expires_at=? WHERE user_id='user-b'",
+                ("2000-01-01T00:00:00+00:00",),
+            )
+        self.assertEqual(app.authenticated_account_user_ids(), ["user-a"])
+
+        with app.connect() as connection:
+            connection.execute(
+                "UPDATE instagram_accounts SET token_expires_at=NULL WHERE user_id='user-b'"
+            )
+            connection.execute(
+                "UPDATE auth_sessions SET expires_at=?",
+                ("2000-01-01T00:00:00+00:00",),
+            )
+        self.assertEqual(app.authenticated_account_user_ids(), [])
 
     def test_oauth_callback_logs_meta_error_details_without_credentials(self):
         app_secret = "test-app-secret"
