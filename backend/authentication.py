@@ -105,19 +105,44 @@ def consume_oauth_state(connection, state, browser_nonce):
     return valid
 
 
-def create_session(connection, user_id):
+def create_session(connection, user_id, active_account_id=None):
     raw_session = secrets.token_urlsafe(48)
     csrf_token = secrets.token_urlsafe(32)
     expires_at = utc_iso(utc_now() + SESSION_TTL)
     connection.execute(
         """
-        INSERT INTO auth_sessions(session_hash,user_id,csrf_token,created_at,expires_at)
-        VALUES(?,?,?,?,?)
+        INSERT INTO auth_sessions(
+            session_hash,user_id,csrf_token,created_at,expires_at,active_account_id
+        )
+        VALUES(?,?,?,?,?,?)
         """,
         (hashlib.sha256(raw_session.encode("ascii")).hexdigest(),
-         user_id, csrf_token, utc_iso(), expires_at),
+         user_id, csrf_token, utc_iso(), expires_at, active_account_id),
     )
     return raw_session, csrf_token, expires_at
+
+
+def update_session(connection, raw_session, user_id=None, active_account_id=None):
+    """Switch a live session's Meta workspace or active Instagram account."""
+    if not raw_session:
+        return False
+    session_hash = hashlib.sha256(raw_session.encode("utf-8")).hexdigest()
+    assignments = []
+    parameters = []
+    if user_id is not None:
+        assignments.append("user_id=?")
+        parameters.append(user_id)
+    if active_account_id is not None:
+        assignments.append("active_account_id=?")
+        parameters.append(active_account_id)
+    if not assignments:
+        return False
+    parameters.append(session_hash)
+    updated = connection.execute(
+        f"UPDATE auth_sessions SET {', '.join(assignments)} WHERE session_hash=?",
+        tuple(parameters),
+    )
+    return updated.rowcount == 1
 
 
 def find_session(connection, raw_session):
@@ -126,11 +151,14 @@ def find_session(connection, raw_session):
     session_hash = hashlib.sha256(raw_session.encode("utf-8")).hexdigest()
     row = connection.execute(
         """
-        SELECT s.user_id,s.csrf_token,s.expires_at,
-               a.ig_user_id,a.username,a.profile_picture_url,
-               a.followers_count,a.media_count
+        SELECT COALESCE(a.meta_authorization_id, s.user_id) AS user_id,
+               s.csrf_token, s.expires_at,
+               COALESCE(s.active_account_id, s.user_id) AS active_account_id,
+               a.ig_user_id, a.username, a.profile_picture_url,
+               a.followers_count, a.media_count
         FROM auth_sessions s
-        JOIN instagram_accounts a ON a.user_id=s.user_id
+        LEFT JOIN instagram_accounts a
+          ON a.user_id = COALESCE(s.active_account_id, s.user_id)
         WHERE s.session_hash=?
         """,
         (session_hash,),

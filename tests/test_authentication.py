@@ -762,7 +762,23 @@ class AuthenticationTests(unittest.TestCase):
                     "followers_count": 12,
                     "media_count": 3,
                 }):
-                    response = app.instagram_oauth_callback(request)
+                    with patch.object(
+                        app,
+                        "_instagram_profiles_for_token",
+                        return_value=([{
+                            "id": "instagram-oauth",
+                            "username": "authorized_account",
+                            "profile_picture_url": "https://cdn.example/profile.jpg",
+                            "followers_count": 12,
+                            "media_count": 3,
+                        }], {"instagram-oauth": "oauth-secret-token"}),
+                    ):
+                        with patch.object(
+                            app,
+                            "_meta_authorization_for_token",
+                            return_value={"id": "meta:oauth-test", "display_name": "Meta Test"},
+                        ):
+                            response = app.instagram_oauth_callback(request)
 
         self.assertEqual(response.status_code, 303)
         self.assertEqual(response.headers["location"], "/#dashboard")
@@ -803,19 +819,31 @@ class AuthenticationTests(unittest.TestCase):
         self.assertTrue(refreshed_auth["authenticated"])
         self.assertEqual(refreshed_auth["account"]["username"], "authorized_account")
         with app.connect() as connection:
-            account = connection.execute(
+            accounts = connection.execute(
                 "SELECT * FROM instagram_accounts WHERE ig_user_id=?",
                 ("instagram-oauth",),
-            ).fetchone()
+            ).fetchall()
+            self.assertEqual(len(accounts), 1)
+            account = accounts[0]
+            self.assertEqual(account["meta_authorization_id"], "meta:oauth-test")
             self.assertEqual(
                 authentication.decrypt_token(account["access_token_ciphertext"]),
                 "oauth-secret-token",
             )
             self.assertNotIn("oauth-secret-token", account["access_token_ciphertext"])
+            session_row = connection.execute(
+                "SELECT user_id,active_account_id FROM auth_sessions ORDER BY created_at DESC"
+            ).fetchone()
+            self.assertEqual(session_row["user_id"], "meta:oauth-test")
+            self.assertEqual(session_row["active_account_id"], account["user_id"])
+            meta_row = connection.execute(
+                "SELECT display_name FROM meta_authorizations WHERE meta_id='meta:oauth-test'"
+            ).fetchone()
+            self.assertEqual(meta_row["display_name"], "Meta Test")
             migrated = connection.execute(
                 "SELECT owner_user_id FROM posts WHERE topic='Legacy draft'"
             ).fetchone()
-            self.assertEqual(migrated["owner_user_id"], account["user_id"])
+            self.assertEqual(migrated["owner_user_id"], "meta:oauth-test")
             # Rows already owned by another account stay with that account;
             # only unowned legacy rows follow the newly authorized account.
             retained = connection.execute(

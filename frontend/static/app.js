@@ -8,7 +8,9 @@ const state = {
   calendarView: "month", calendarPosts: [], calendarTimeZone: "Asia/Kolkata", calendarLoading: false,
   calendarError: "", calendarRequest: 0, calendarBusy: new Set(), postsBusy: new Set(),
   postActionLabels: new Map(),
-  authenticated: false, csrfToken: "", account: null, insightsLoading: false,
+  authenticated: false, csrfToken: "", account: null,
+  activeAccountId: null, activeMetaId: null, accounts: [], metaAuthorizations: [],
+  insightsLoading: false,
   insightsRequest: null, dashboardRequest: null
 };
 const $ = (id) => document.getElementById(id);
@@ -46,6 +48,11 @@ function showLogin(message = "") {
   state.authenticated = false;
   state.csrfToken = "";
   state.account = null;
+  state.activeAccountId = null;
+  state.activeMetaId = null;
+  state.activeMetaName = null;
+  state.accounts = [];
+  state.metaAuthorizations = [];
   state.dashboard = null;
   state.insights = null;
   state.suggestedPosts = [];
@@ -73,7 +80,8 @@ function showApp(account, csrfToken) {
   $("auth-loading").hidden = true;
   $("auth-screen").hidden = true;
   $("instagram-username").textContent = account.username ? `@${account.username}` : "Instagram account";
-  $("instagram-account-status").textContent = "Connected account";
+  const metaName = state.activeMetaName || (state.metaAuthorizations.find(item => item.active)?.display_name);
+  $("instagram-account-status").textContent = metaName ? `Connected · ${metaName}` : "Connected account";
   const avatar = $("profile-avatar");
   avatar.textContent = "IG";
   const pictureUrl = String(account.profile_picture_url || "");
@@ -85,6 +93,126 @@ function showApp(account, csrfToken) {
     image.src = pictureUrl;
     avatar.replaceChildren(image);
   }
+  renderAccountSelectors();
+}
+
+function accountOption(account) {
+  const username = account.username ? `@${account.username}` : "Instagram account";
+  const suffix = account.connected === false ? " — reconnect needed" : "";
+  return `${username}${suffix}`;
+}
+
+function renderAccountSelectors() {
+  const metaSelect = $("meta-account-select");
+  const accountSelect = $("instagram-account-select");
+  if (!metaSelect || !accountSelect) return;
+  const metas = state.metaAuthorizations || [];
+  metaSelect.replaceChildren();
+  for (const meta of metas) {
+    const option = document.createElement("option");
+    option.value = meta.id;
+    option.textContent = meta.connected === false
+      ? `${meta.display_name} — reconnect needed`
+      : `${meta.display_name}${meta.active ? " (active)" : ""}`;
+    option.selected = !!meta.active;
+    metaSelect.appendChild(option);
+  }
+  metaSelect.disabled = metas.length === 0;
+  accountSelect.replaceChildren();
+  for (const account of state.accounts || []) {
+    const option = document.createElement("option");
+    option.value = account.user_id;
+    option.textContent = accountOption(account);
+    option.selected = String(account.user_id) === String(state.activeAccountId);
+    accountSelect.appendChild(option);
+  }
+  accountSelect.disabled = (state.accounts || []).length === 0;
+  const disconnect = $("disconnect-meta-button");
+  if (disconnect) disconnect.disabled = !(state.activeMetaId || metas.some(item => item.active));
+}
+
+async function refreshAuthState() {
+  const response = await fetch("/api/auth/me", {
+    headers: {"Accept":"application/json"},
+    credentials: "same-origin"
+  });
+  if (!response.ok) throw new Error("Could not verify your Instagram session.");
+  const auth = await response.json();
+  if (!auth.authenticated) {
+    showLogin(auth.reason || "Your session has ended. Please sign in again.");
+    return false;
+  }
+  state.account = auth.account;
+  state.csrfToken = auth.csrf_token;
+  state.activeAccountId = auth.active_account_id || null;
+  state.accounts = auth.accounts || [];
+  state.metaAuthorizations = auth.meta_authorizations || [];
+  state.activeMetaId = auth.meta?.id || null;
+  state.activeMetaName = auth.meta?.display_name || null;
+  state.insights = null;
+  state.insightsRequest = null;
+  showApp(auth.account, auth.csrf_token);
+  return true;
+}
+
+async function refreshAccountContext() {
+  try { await loadDashboard(); } catch (error) { console.error(error); }
+  void loadInsights(true);
+  await renderRoute();
+}
+
+async function switchInstagramAccount(accountId) {
+  if (!accountId || accountId === String(state.activeAccountId)) return;
+  try {
+    await api("/api/auth/accounts/active", {method:"POST", body:JSON.stringify({account_id:accountId})});
+    if (await refreshAuthState()) {
+      showToast("Instagram account switched. Only its accounts are shown now.");
+      await refreshAccountContext();
+    }
+  } catch (error) { alert(error.message); await refreshAuthState(); }
+}
+
+async function switchMetaAccount(metaId) {
+  if (!metaId) return;
+  const active = (state.metaAuthorizations || []).find(item => item.active);
+  if (active && active.id === metaId) return;
+  try {
+    await api("/api/auth/meta/active", {method:"POST", body:JSON.stringify({meta_id:metaId})});
+    if (await refreshAuthState()) {
+      showToast("Meta account switched. The Instagram account list was refreshed.");
+      await refreshAccountContext();
+    }
+  } catch (error) { alert(error.message); await refreshAuthState(); }
+}
+
+async function addMetaAccount() {
+  const button = $("add-meta-button");
+  if (button) button.disabled = true;
+  try {
+    const {url} = await api("/api/auth/instagram-start");
+    if (!url) throw new Error("Could not determine the Instagram sign-in URL.");
+    window.location.assign(url);
+  } catch (error) {
+    if (state.authenticated) alert(error.message || "Could not start Instagram sign-in. Please retry.");
+    else showLogin(error.message || "Could not start Instagram sign-in. Please retry.");
+    if (button) button.disabled = false;
+  }
+}
+
+async function disconnectActiveMeta() {
+  const metaId = state.activeMetaId || (state.metaAuthorizations || []).find(item => item.active)?.id;
+  if (!metaId) return;
+  if (!confirm("Disconnect this Meta authorization? Other connected Meta authorizations and shared AI content stay intact.")) return;
+  try {
+    await api(`/api/auth/meta/${encodeURIComponent(metaId)}`, {method:"DELETE"});
+    const authed = await refreshAuthState();
+    if (authed) {
+      showToast("Meta authorization disconnected. Remaining authorizations are unchanged.");
+      await refreshAccountContext();
+    } else {
+      showLogin("That Meta authorization was disconnected and no other authorization is active. Sign in to reconnect.");
+    }
+  } catch (error) { alert(error.message); await refreshAuthState(); }
 }
 
 async function initializeAuth() {
@@ -111,6 +239,11 @@ async function initializeAuth() {
       showLogin("Could not verify your Instagram session. Please sign in again.");
       return false;
     }
+    state.activeAccountId = auth.active_account_id || null;
+    state.accounts = auth.accounts || [];
+    state.metaAuthorizations = auth.meta_authorizations || [];
+    state.activeMetaId = auth.meta?.id || null;
+    state.activeMetaName = auth.meta?.display_name || null;
     showApp(auth.account, auth.csrf_token);
     return true;
   } catch {

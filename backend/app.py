@@ -419,6 +419,15 @@ def init_db():
             )
         """)
         c.execute("""
+            CREATE TABLE IF NOT EXISTS meta_authorizations(
+                meta_id TEXT PRIMARY KEY,
+                meta_user_id TEXT,
+                display_name TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
             CREATE TABLE IF NOT EXISTS auth_sessions(
                 session_hash TEXT PRIMARY KEY,
                 user_id TEXT NOT NULL,
@@ -563,6 +572,19 @@ def init_db():
         ensure_column("suggested_posts", "photographer_url", "TEXT")
         ensure_column("suggested_posts", "image_source_url", "TEXT")
         ensure_column("activity", "owner_user_id", "TEXT")
+        # Meta-account based Instagram visibility: every Instagram account is
+        # linked to the Meta authorization that granted its token, sessions
+        # remember the active Instagram account, and posts carry the Instagram
+        # account they were assigned to publish to.
+        ensure_column("instagram_accounts", "meta_authorization_id", "TEXT")
+        ensure_column("auth_sessions", "active_account_id", "TEXT")
+        ensure_column("posts", "target_account_id", "TEXT")
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_accounts_meta ON instagram_accounts(meta_authorization_id)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_posts_target_account ON posts(target_account_id)"
+        )
         c.execute(
             "CREATE INDEX IF NOT EXISTS idx_posts_owner_schedule ON posts(owner_user_id,status,scheduled_at)"
         )
@@ -681,31 +703,165 @@ def account_for_owner(user_id, *, with_token=False):
     return result
 
 
+def active_account_id(user):
+    """Return the Instagram account the session is currently operating as."""
+    if not isinstance(user, dict) or not user.get("user_id"):
+        raise HTTPException(401, "Please sign in with Instagram.")
+    return str(user.get("active_account_id") or user.get("user_id"))
+
+
+def _account_is_expired(account):
+    expires_at = (account or {}).get("token_expires_at")
+    return bool(expires_at and expires_at <= authentication.utc_iso())
+
+
+def _account_public(account):
+    """Serialize an Instagram account without its stored token material."""
+    result = dict(account or {})
+    result.pop("access_token_ciphertext", None)
+    result.pop("access_token", None)
+    result["connected"] = not _account_is_expired(result)
+    return result
+
+
+def workspace_account_rows(workspace_id):
+    """List every Instagram account granted by this Meta authorization.
+
+    Legacy single-account rows that were stored before Meta authorizations
+    existed keep working: their workspace id is their own user_id.
+    """
+    with connect() as c:
+        rows = c.execute(
+            """
+            SELECT * FROM instagram_accounts
+            WHERE meta_authorization_id=?
+               OR (meta_authorization_id IS NULL AND user_id=?)
+            ORDER BY created_at, username
+            """,
+            (workspace_id, workspace_id),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def workspace_account_ids(workspace_id):
+    return [str(row["user_id"]) for row in workspace_account_rows(workspace_id)]
+
+
+def account_for_workspace(workspace_id, *, with_token=False):
+    """Load the first usable Instagram account granted by a Meta authorization."""
+    candidates = [str(workspace_id)] + [
+        account_id
+        for account_id in workspace_account_ids(workspace_id)
+        if account_id != str(workspace_id)
+    ]
+    last_error = None
+    for account_id in candidates:
+        try:
+            return account_for_owner(account_id, with_token=with_token)
+        except HTTPException as exc:
+            last_error = exc
+    if last_error is not None:
+        raise last_error
+    raise HTTPException(401, "Instagram account is no longer connected.")
+
+
+def _account_belongs_to_workspace(account_row, workspace_id):
+    meta_id = (account_row or {}).get("meta_authorization_id")
+    if meta_id:
+        return str(meta_id) == str(workspace_id)
+    return str(account_row.get("user_id")) == str(workspace_id)
+
+
+def _publish_account_for_row(row, user=None):
+    """Resolve the Instagram account a queued or approved post must publish to.
+
+    Priority: the account explicitly assigned to the post, then the session's
+    active account, then the legacy owner id, then the first connected account
+    of the post's Meta authorization. Expired or disconnected accounts are
+    skipped so one expired authorization never blocks another.
+
+    Falls back to `account_for_owner(owner_id)` for mocked tests that patch
+    account_for_owner directly without setting up instagram_accounts rows.
+    """
+    row_dict = dict(row) if not isinstance(row, dict) else row
+    workspace_id = str(row_dict.get("owner_user_id") or "").strip()
+    target = str(row_dict.get("target_account_id") or "").strip()
+
+    # Build the ordered list of candidate account ids to try.
+    candidate_ids = []
+    if target:
+        candidate_ids.append(target)
+    if user is not None:
+        try:
+            active = active_account_id(user)
+        except HTTPException:
+            active = ""
+        if active and active not in candidate_ids:
+            candidate_ids.append(active)
+    if workspace_id and workspace_id not in candidate_ids:
+        candidate_ids.append(workspace_id)
+
+    # First try every candidate without the extra DB lookup; this keeps
+    # mocked tests that patch account_for_owner globally working without
+    # requiring extra connect() calls.
+    last_error = None
+    for account_id in candidate_ids:
+        try:
+            return account_for_owner(account_id, with_token=True)
+        except HTTPException as exc:
+            last_error = exc
+
+    # If none of the simple candidates worked (e.g. workspace_id is a Meta
+    # authorization id with multiple IG accounts underneath), enumerate the
+    # real Instagram account rows that belong to this workspace.
+    if workspace_id:
+        for account_id in workspace_account_ids(workspace_id):
+            if account_id in candidate_ids:
+                continue
+            with connect() as c:
+                account_row = c.execute(
+                    "SELECT * FROM instagram_accounts WHERE user_id=?",
+                    (account_id,),
+                ).fetchone()
+            if account_row and not _account_belongs_to_workspace(dict(account_row), workspace_id):
+                continue
+            try:
+                return account_for_owner(account_id, with_token=True)
+            except HTTPException as exc:
+                last_error = exc
+
+    if last_error is not None:
+        raise last_error
+    raise HTTPException(401, "Instagram authorization expired. Continue with Instagram to reconnect.")
+
+
 def authenticated_account_user_ids():
-    """Return owners of accounts the user has actually authorized.
+    """Return Meta authorization workspaces the user has actually authorized.
 
     Background draft, suggestion, and Reel automation must follow the
-    currently authenticated Instagram accounts (a live browser session plus a
+    currently authenticated Meta authorizations (a live browser session plus a
     usable stored token) instead of generating content for every account row
-    that has ever connected.
+    that has ever connected. Legacy accounts without a Meta authorization map
+    to their own workspace id.
     """
     timestamp = authentication.utc_iso()
     with connect() as c:
         c.execute("DELETE FROM auth_sessions WHERE expires_at<=?", (timestamp,))
         rows = c.execute(
             """
-            SELECT a.user_id AS user_id
+            SELECT DISTINCT COALESCE(a.meta_authorization_id, a.user_id) AS workspace_id
             FROM instagram_accounts a
             WHERE (a.token_expires_at IS NULL OR a.token_expires_at>?)
               AND EXISTS(
                   SELECT 1 FROM auth_sessions s
-                  WHERE s.user_id=a.user_id AND s.expires_at>?
+                  WHERE s.user_id IN (a.meta_authorization_id, a.user_id)
+                    AND s.expires_at>?
               )
-            ORDER BY a.created_at
+            ORDER BY workspace_id
             """,
             (timestamp, timestamp),
         ).fetchall()
-    return [row["user_id"] for row in rows]
+    return [row["workspace_id"] for row in rows]
 
 
 def _oauth_error_redirect(message):
@@ -742,20 +898,30 @@ def _graph_request(path, params, token):
     return payload
 
 
-def _instagram_profile_for_token(token):
+def _instagram_profiles_for_token(token):
+    """Enumerate every professional Instagram account this Meta token reaches.
+
+    Returns (profiles, tokens): profiles is a list of Instagram account nodes
+    (id, username, profile picture, follower and media counts) and tokens maps
+    each Instagram id to the access token that can publish for it (a page
+    access token when available, otherwise the exchanged Meta token).
+    """
     fields = "id,username,name,profile_picture_url,followers_count,media_count"
     try:
-        profile = _graph_request("me", {"fields": fields}, token)
+        direct = _graph_request("me", {"fields": fields}, token)
     except RuntimeError:
-        profile = {}
-    if profile.get("id") and profile.get("username"):
-        return profile
+        direct = {}
+    profiles = []
+    tokens = {}
+    if direct.get("id") and direct.get("username"):
+        profiles.append(direct)
+        tokens[str(direct["id"])] = token
 
     pages = _graph_request(
         "me/accounts",
         {
             "fields": (
-                "id,name,instagram_business_account"
+                "id,name,access_token,instagram_business_account"
                 "{id,username,profile_picture_url,followers_count,media_count}"
             ),
             "limit": 100,
@@ -770,18 +936,44 @@ def _instagram_profile_for_token(token):
         print("META PAGE NAME:", page.get("name"))
         print("META INSTAGRAM ID:", instagram.get("id"))
         print("META INSTAGRAM USERNAME:", instagram.get("username"))
-    profiles = [
-        page.get("instagram_business_account")
-        for page in page_data
-        if page.get("instagram_business_account", {}).get("id")
-        and page.get("instagram_business_account", {}).get("username")
-    ]
-    if len(profiles) != 1:
+        if instagram.get("id") and instagram.get("username"):
+            profiles.append(instagram)
+            tokens[str(instagram["id"])] = str(page.get("access_token") or token)
+
+    unique_profiles = []
+    seen_ids = set()
+    for profile in profiles:
+        profile_id = str(profile.get("id") or "")
+        if not profile_id or profile_id in seen_ids:
+            continue
+        seen_ids.add(profile_id)
+        unique_profiles.append(profile)
+    return unique_profiles, tokens
+
+
+def _instagram_profile_for_token(token):
+    """Return the Instagram account the user signed in with."""
+    profiles, _tokens = _instagram_profiles_for_token(token)
+    if not profiles:
         raise RuntimeError(
             "Meta must return exactly one connected professional Instagram account. "
             "Check the account and Login for Business permissions."
         )
     return profiles[0]
+
+
+def _meta_authorization_for_token(token):
+    """Identify the Meta authorization (Facebook user) behind a token."""
+    try:
+        me = _graph_request("me", {"fields": "id,name"}, token)
+    except RuntimeError:
+        return None
+    if not isinstance(me, dict) or not me.get("id"):
+        return None
+    return {
+        "id": f"meta:{me['id']}",
+        "display_name": str(me.get("name") or "Meta account"),
+    }
 
 
 def _token_expiration(payload):
@@ -972,79 +1164,130 @@ def instagram_oauth_callback(request: Request):
             )
         token = token_payload["access_token"]
         profile = _instagram_profile_for_token(token)
-        encrypted_token = authentication.encrypt_token(token)
+        profiles, profile_tokens = _instagram_profiles_for_token(token)
+        if str(profile.get("id")) not in {
+            str(item.get("id")) for item in profiles
+        }:
+            profiles.insert(0, profile)
+        profile_tokens.setdefault(str(profile.get("id")), token)
+        if not profiles:
+            profiles = [profile]
+        meta_authorization = _meta_authorization_for_token(token) or {
+            "id": f"ig:{profile['id']}",
+            "display_name": str(profile.get("username") or "Instagram account"),
+        }
+        workspace_id = str(meta_authorization["id"])
         token_expires_at = _token_expiration(token_payload)
-        user_id = None
         timestamp = authentication.utc_iso()
+        active_user_id = None
+        account_user_ids = []
         with connect() as c:
-            existing = c.execute(
-                "SELECT user_id FROM instagram_accounts WHERE ig_user_id=?",
-                (str(profile["id"]),),
-            ).fetchone()
-            if existing:
-                user_id = existing["user_id"]
-                c.execute(
-                    """
-                    UPDATE instagram_accounts
-                    SET username=?,profile_picture_url=?,followers_count=?,media_count=?,
-                        access_token_ciphertext=?,token_expires_at=?,updated_at=?
-                    WHERE user_id=?
-                    """,
-                    (
-                        str(profile["username"]),
-                        profile.get("profile_picture_url"),
-                        profile.get("followers_count"),
-                        profile.get("media_count"),
-                        encrypted_token,
-                        token_expires_at,
-                        timestamp,
-                        user_id,
-                    ),
+            c.execute(
+                """
+                INSERT INTO meta_authorizations(
+                    meta_id,meta_user_id,display_name,created_at,updated_at
+                ) VALUES(?,?,?,?,?)
+                ON CONFLICT(meta_id) DO UPDATE SET
+                    display_name=excluded.display_name,
+                    updated_at=excluded.updated_at
+                """,
+                (workspace_id, None, str(meta_authorization["display_name"]), timestamp, timestamp),
+            )
+            # Upsert every Instagram account this Meta authorization reaches.
+            # The UNIQUE(ig_user_id) constraint plus this lookup keep repeated
+            # OAuth callbacks from ever duplicating connected accounts.
+            for account_profile in profiles:
+                account_id = str(account_profile["id"])
+                encrypted_account_token = authentication.encrypt_token(
+                    profile_tokens.get(account_id, token)
                 )
-            else:
-                user_id = uuid.uuid4().hex
-                c.execute(
-                    "INSERT INTO users(id,created_at) VALUES(?,?)",
-                    (user_id, timestamp),
-                )
-                c.execute(
-                    """
-                    INSERT INTO instagram_accounts(
-                        user_id,ig_user_id,username,profile_picture_url,
-                        followers_count,media_count,access_token_ciphertext,
-                        token_expires_at,created_at,updated_at
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?)
-                    """,
-                    (
-                        user_id,
-                        str(profile["id"]),
-                        str(profile["username"]),
-                        profile.get("profile_picture_url"),
-                        profile.get("followers_count"),
-                        profile.get("media_count"),
-                        encrypted_token,
-                        token_expires_at,
-                        timestamp,
-                        timestamp,
-                    ),
-                )
+                existing = c.execute(
+                    "SELECT user_id FROM instagram_accounts WHERE ig_user_id=?",
+                    (account_id,),
+                ).fetchone()
+                if existing:
+                    account_user_id = existing["user_id"]
+                    c.execute(
+                        """
+                        UPDATE instagram_accounts
+                        SET username=?,profile_picture_url=?,followers_count=?,media_count=?,
+                            access_token_ciphertext=?,token_expires_at=?,
+                            meta_authorization_id=?,updated_at=?
+                        WHERE user_id=?
+                        """,
+                        (
+                            str(account_profile["username"]),
+                            account_profile.get("profile_picture_url"),
+                            account_profile.get("followers_count"),
+                            account_profile.get("media_count"),
+                            encrypted_account_token,
+                            token_expires_at,
+                            workspace_id,
+                            timestamp,
+                            account_user_id,
+                        ),
+                    )
+                else:
+                    account_user_id = uuid.uuid4().hex
+                    c.execute(
+                        "INSERT INTO users(id,created_at) VALUES(?,?)",
+                        (account_user_id, timestamp),
+                    )
+                    c.execute(
+                        """
+                        INSERT INTO instagram_accounts(
+                            user_id,ig_user_id,username,profile_picture_url,
+                            followers_count,media_count,access_token_ciphertext,
+                            token_expires_at,meta_authorization_id,
+                            created_at,updated_at
+                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                        """,
+                        (
+                            account_user_id,
+                            account_id,
+                            str(account_profile["username"]),
+                            account_profile.get("profile_picture_url"),
+                            account_profile.get("followers_count"),
+                            account_profile.get("media_count"),
+                            encrypted_account_token,
+                            token_expires_at,
+                            workspace_id,
+                            timestamp,
+                            timestamp,
+                        ),
+                    )
+                account_user_ids.append(account_user_id)
+                if account_id == str(profile.get("id")):
+                    active_user_id = account_user_id
 
+            # Content is owned by the Meta authorization workspace, not by an
+            # individual Instagram account, so generated posts, suggestions,
+            # and Reels stay shared when the active account switches. Legacy
+            # rows owned by a pre-Meta account id migrate to the workspace on
+            # reconnect; rows owned by other authorizations never move.
+            for legacy_account_id in set(account_user_ids):
+                for table in ("posts", "suggested_posts", "reel_suggestions", "activity"):
+                    c.execute(
+                        f"UPDATE {table} SET owner_user_id=? WHERE owner_user_id=?",
+                        (workspace_id, legacy_account_id),
+                    )
             # Legacy single-account rows were stored without an owner. The
-            # account that just authorized adopts those unclaimed rows so its
-            # dashboard, calendar, and publishing history stay complete. Rows
-            # already owned by another account are never reassigned.
+            # authorization that just connected adopts those unclaimed rows so
+            # its dashboard, calendar, and publishing history stay complete.
             c.execute(
                 "UPDATE posts SET owner_user_id=? WHERE owner_user_id IS NULL",
-                (user_id,),
+                (workspace_id,),
             )
             c.execute(
                 "UPDATE activity SET owner_user_id=? WHERE owner_user_id IS NULL",
-                (user_id,),
+                (workspace_id,),
             )
             authentication.revoke_session(
                 c, request.cookies.get(authentication.SESSION_COOKIE)
             )
-            raw_session, _, _ = authentication.create_session(c, user_id)
+            raw_session, _, _ = authentication.create_session(
+                c, workspace_id, active_account_id=active_user_id
+            )
         response = RedirectResponse("/#dashboard", status_code=303)
         response.set_cookie(
             value=raw_session,
@@ -1066,20 +1309,50 @@ def auth_me(request: Request):
         if exc.status_code == 401:
             return {"authenticated": False}
         raise
-    account = account_for_owner(owner_id(user))
+    current_owner = owner_id(user)
+    account = account_for_owner(active_account_id(user))
     if account.get("token_expires_at") and account["token_expires_at"] <= authentication.utc_iso():
         return {
             "authenticated": False,
             "reason": "Instagram authorization expired. Continue with Instagram to reconnect.",
         }
+    workspace_accounts = [
+        _account_public(row) for row in workspace_account_rows(current_owner)
+    ]
+    with connect() as c:
+        meta_rows = c.execute(
+            "SELECT meta_id,display_name FROM meta_authorizations ORDER BY created_at,meta_id"
+        ).fetchall()
+    meta_authorizations = []
+    for meta_row in meta_rows:
+        meta_accounts = [
+            _account_public(row)
+            for row in workspace_account_rows(meta_row["meta_id"])
+        ]
+        meta_authorizations.append({
+            "id": meta_row["meta_id"],
+            "display_name": meta_row["display_name"],
+            "active": str(meta_row["meta_id"]) == str(current_owner),
+            "accounts": meta_accounts,
+            "connected": any(item["connected"] for item in meta_accounts),
+        })
+    active_meta = next(
+        (item for item in meta_authorizations if item["active"]),
+        None,
+    )
     return {
         "authenticated": True,
         "account": {
+            "user_id": account["user_id"],
             "username": account["username"],
             "profile_picture_url": account["profile_picture_url"],
             "followers_count": account["followers_count"],
             "media_count": account["media_count"],
         },
+        "active_account_id": account["user_id"],
+        "accounts": workspace_accounts,
+        "meta": active_meta,
+        "meta_authorizations": meta_authorizations,
         "csrf_token": user["csrf_token"],
     }
 
@@ -1098,6 +1371,206 @@ def auth_logout(request: Request, response: Response, user=Depends(require_user)
         samesite="lax",
     )
     return {"ok": True}
+
+
+def _require_workspace_account(account_id, workspace_id):
+    """Load an Instagram account after proving it belongs to the workspace."""
+    with connect() as c:
+        row = c.execute(
+            "SELECT * FROM instagram_accounts WHERE user_id=?",
+            (str(account_id),),
+        ).fetchone()
+    if not row:
+        raise HTTPException(404, "Instagram account not found for this Meta authorization.")
+    if not _account_belongs_to_workspace(dict(row), workspace_id):
+        raise HTTPException(403, "This Instagram account belongs to a different Meta authorization.")
+    return dict(row)
+
+
+@app.get("/api/auth/accounts")
+def auth_accounts(request: Request, user=Depends(require_user)):
+    """List connected Meta authorizations and their Instagram accounts."""
+    current_owner = owner_id(user)
+    with connect() as c:
+        meta_rows = c.execute(
+            "SELECT meta_id,display_name FROM meta_authorizations ORDER BY created_at,meta_id"
+        ).fetchall()
+    meta_authorizations = []
+    for meta_row in meta_rows:
+        meta_accounts = [
+            _account_public(row) for row in workspace_account_rows(meta_row["meta_id"])
+        ]
+        meta_authorizations.append({
+            "id": meta_row["meta_id"],
+            "display_name": meta_row["display_name"],
+            "active": str(meta_row["meta_id"]) == str(current_owner),
+            "accounts": meta_accounts,
+            "connected": any(item["connected"] for item in meta_accounts),
+        })
+    return {
+        "active_account": _account_public(account_for_owner(active_account_id(user))),
+        "accounts": [_account_public(row) for row in workspace_account_rows(current_owner)],
+        "meta_authorizations": meta_authorizations,
+    }
+
+
+@app.post("/api/auth/accounts/active")
+def set_active_instagram_account(payload: dict, request: Request, user=Depends(require_user)):
+    """Switch the session's active Instagram account within the active Meta authorization."""
+    current_owner = owner_id(user)
+    account_id = str(payload.get("account_id") or "").strip()
+    if not account_id:
+        raise HTTPException(422, "account_id is required.")
+    account = _require_workspace_account(account_id, current_owner)
+    with connect() as c:
+        updated = authentication.update_session(
+            c,
+            request.cookies.get(authentication.SESSION_COOKIE),
+            active_account_id=str(account["user_id"]),
+        )
+    if not updated:
+        raise HTTPException(401, "Please sign in with Instagram.")
+    log(
+        "instagram_account_switched",
+        f"Active Instagram account switched to {account['username']}.",
+        current_owner,
+    )
+    return {"ok": True, "active_account": _account_public(account)}
+
+
+@app.post("/api/auth/meta/active")
+def set_active_meta_authorization(payload: dict, request: Request, user=Depends(require_user)):
+    """Switch the session to a previously saved Meta authorization without reconnecting."""
+    meta_id = str(payload.get("meta_id") or "").strip()
+    if not meta_id:
+        raise HTTPException(422, "meta_id is required.")
+    with connect() as c:
+        meta_row = c.execute(
+            "SELECT meta_id FROM meta_authorizations WHERE meta_id=?",
+            (meta_id,),
+        ).fetchone()
+    if not meta_row:
+        raise HTTPException(404, "Meta authorization not found.")
+    accounts = workspace_account_rows(meta_id)
+    active_account_id = str(accounts[0]["user_id"]) if accounts else None
+    with connect() as c:
+        updated = authentication.update_session(
+            c,
+            request.cookies.get(authentication.SESSION_COOKIE),
+            user_id=meta_id,
+            active_account_id=active_account_id,
+        )
+    if not updated:
+        raise HTTPException(401, "Please sign in with Instagram.")
+    log("meta_authorization_switched", f"Active Meta authorization switched to {meta_id}.", meta_id)
+    return {
+        "ok": True,
+        "meta_id": meta_id,
+        "active_account_id": active_account_id,
+        "accounts": [_account_public(row) for row in accounts],
+    }
+
+
+@app.delete("/api/auth/meta/{meta_id}")
+def disconnect_meta_authorization(meta_id: str, request: Request, user=Depends(require_user)):
+    """Disconnect one Meta authorization without touching any other authorization.
+
+    Shared AI-generated content owned by the workspace is preserved so the
+    records reappear if the same Meta account reconnects later.
+    """
+    meta_id = str(meta_id)
+    with connect() as c:
+        meta_row = c.execute(
+            "SELECT meta_id FROM meta_authorizations WHERE meta_id=?",
+            (meta_id,),
+        ).fetchone()
+        removed = c.execute(
+            """
+            SELECT user_id FROM instagram_accounts
+            WHERE meta_authorization_id=?
+               OR (meta_authorization_id IS NULL AND user_id=?)
+            """,
+            (meta_id, meta_id),
+        ).fetchall()
+        removed_ids = [str(row["user_id"]) for row in removed]
+        placeholders = ",".join("?" for _ in removed_ids) or "NULL"
+        # Drop explicit publishing targets that pointed at the disconnected
+        # accounts; publishing falls back to the active connected account.
+        c.execute(
+            f"UPDATE posts SET target_account_id=NULL WHERE target_account_id IN ({placeholders})",
+            tuple(removed_ids),
+        )
+        c.execute(
+            f"DELETE FROM instagram_accounts WHERE user_id IN ({placeholders})",
+            tuple(removed_ids),
+        )
+        c.execute(
+            "DELETE FROM auth_sessions WHERE user_id=? OR active_account_id IN "
+            f"({placeholders})",
+            (meta_id, *removed_ids),
+        )
+        cache_ids = [meta_id] + removed_ids
+        cache_placeholders = ",".join("?" for _ in cache_ids)
+        for cache_table in (
+            "instagram_insights_cache",
+            "instagram_media_snapshot_cache",
+            "instagram_performance_cache",
+        ):
+            c.execute(
+                f"DELETE FROM {cache_table} WHERE owner_user_id IN ({cache_placeholders})",
+                tuple(cache_ids),
+            )
+        c.execute("DELETE FROM meta_authorizations WHERE meta_id=?", (meta_id,))
+    log("meta_authorization_disconnected", f"Disconnected Meta authorization {meta_id}.", meta_id)
+    return {
+        "ok": True,
+        "meta_id": meta_id,
+        "removed_accounts": removed_ids,
+        "meta_row_existed": bool(meta_row),
+    }
+
+
+@app.delete("/api/auth/accounts/{account_id}")
+def disconnect_instagram_account(account_id: str, request: Request, user=Depends(require_user)):
+    """Disconnect a single Instagram account, keeping every other account connected."""
+    current_owner = owner_id(user)
+    account = _require_workspace_account(account_id, current_owner)
+    with connect() as c:
+        c.execute(
+            "UPDATE posts SET target_account_id=NULL WHERE target_account_id=?",
+            (str(account["user_id"]),),
+        )
+        c.execute(
+            "DELETE FROM instagram_accounts WHERE user_id=?",
+            (str(account["user_id"]),),
+        )
+        remaining = workspace_account_rows(current_owner)
+        fallback = str(remaining[0]["user_id"]) if remaining else None
+        if fallback:
+            authentication.update_session(
+                c,
+                request.cookies.get(authentication.SESSION_COOKIE),
+                active_account_id=fallback,
+            )
+        else:
+            authentication.revoke_session(
+                c, request.cookies.get(authentication.SESSION_COOKIE)
+            )
+        for cache_table in (
+            "instagram_insights_cache",
+            "instagram_media_snapshot_cache",
+            "instagram_performance_cache",
+        ):
+            c.execute(
+                f"DELETE FROM {cache_table} WHERE owner_user_id=?",
+                (str(account["user_id"]),),
+            )
+    log(
+        "instagram_account_disconnected",
+        f"Disconnected Instagram account {account.get('username')}.",
+        current_owner,
+    )
+    return {"ok": True, "active_account_id": fallback, "session_revoked": fallback is None}
 
 
 @app.middleware("http")
@@ -2674,7 +3147,7 @@ def publish_due():
                                              (row["reel_id"], row["owner_user_id"])).fetchone()
                     if not approval or not _reel_provider_is_renderable(approval["provider"]) or approval["status"] != "publishing" or int(approval["linked_post_id"] or 0) != int(row["id"]):
                         raise RuntimeError("Reel approval is no longer active; publishing was stopped.")
-                account = account_for_owner(row["owner_user_id"], with_token=True)
+                account = _publish_account_for_row(row)
                 media_url = (
                     signed_reel_url(row["owner_user_id"], int(row["reel_id"]))
                     if row["post_type"] == "reel" and row["reel_id"]
@@ -4092,10 +4565,12 @@ def schedule_reel_suggestion(reel_id: int, payload: dict, user=Depends(require_u
             raise HTTPException(409, "Reel status changed or it was already scheduled.")
         inserted = c.execute(
             """INSERT INTO posts(topic,caption,hashtags,image_path,scheduled_at,status,created_at,
-               owner_user_id,post_type,reel_id,approved_at,explicitly_scheduled) VALUES(?,?,?,?,?,'scheduled',?,?,'reel',?,?,1)
+               owner_user_id,post_type,reel_id,approved_at,explicitly_scheduled,target_account_id)
+               VALUES(?,?,?,?,?,'scheduled',?,?,'reel',?,?,1,?)
                RETURNING id""",
             (reel["topic"], reel["caption"], reel["hashtags"], reel["final_video_path"],
-             selected.isoformat(), now().isoformat(), current_owner, reel_id, now().isoformat()),
+             selected.isoformat(), now().isoformat(), current_owner, reel_id, now().isoformat(),
+             active_account_id(user)),
         )
         post_id = inserted.fetchone()["id"]
         c.execute("UPDATE reel_suggestions SET linked_post_id=? WHERE id=? AND owner_user_id=?",
@@ -4314,7 +4789,7 @@ def dashboard(user=Depends(require_user)):
     with connect() as c:
         instagram_auth = c.execute(
             "SELECT token_expires_at FROM instagram_accounts WHERE user_id=?",
-            (current_owner,),
+            (active_account_id(user),),
         ).fetchone()
     instagram_status = "disconnected"
     if instagram_auth:
@@ -4741,7 +5216,7 @@ def _local_published_records(user_id):
 def _suggestion_performance(user_id):
     local_records, rows = _local_published_records(user_id)
     try:
-        account = account_for_owner(user_id, with_token=True)
+        account = account_for_workspace(user_id, with_token=True)
         published = [
             _instagram_media(str(row["instagram_id"]), account["access_token"], row)
             for row in rows
@@ -4965,8 +5440,9 @@ def _write_media_snapshot_cache(user_id, posts):
 def instagram_insights(days: int = 30, refresh: bool = False, user=Depends(require_user)):
     current_owner = owner_id(user)
     requested_days = days if days in (7, 30, 90) else 30
-    account = account_for_owner(current_owner, with_token=True)
-    cached, _, cache_is_fresh = _read_insights_cache(current_owner, requested_days)
+    account = account_for_owner(active_account_id(user), with_token=True)
+    account_id = str(account["user_id"])
+    cached, _, cache_is_fresh = _read_insights_cache(account_id, requested_days)
     if cached and cached.get("metric_definition_version") != 3:
         cached = None
         cache_is_fresh = False
@@ -5188,7 +5664,7 @@ def instagram_insights(days: int = 30, refresh: bool = False, user=Depends(requi
         },
     ])
 
-    enriched_posts, media_cache_fresh = _read_media_snapshot_cache(current_owner)
+    enriched_posts, media_cache_fresh = _read_media_snapshot_cache(account_id)
     media_count = account_data.get("media_count")
     if (
         enriched_posts is not None
@@ -5240,7 +5716,7 @@ def instagram_insights(days: int = 30, refresh: bool = False, user=Depends(requi
                     post["image_url"] = child.get("thumbnail_url") or child.get("media_url")
                 if post.get("format") in ("VIDEO", "REELS"):
                     post["image_url"] = post.get("thumbnail_url") or post.get("image_url")
-            _write_media_snapshot_cache(current_owner, enriched_posts)
+            _write_media_snapshot_cache(account_id, enriched_posts)
 
     enriched_posts = _deduplicate_instagram_posts(enriched_posts)
     daily_performance = _daily_post_performance(enriched_posts, start, end)
@@ -5260,7 +5736,7 @@ def instagram_insights(days: int = 30, refresh: bool = False, user=Depends(requi
                 "value": total,
             }]
     _cache_instagram_performance(
-        current_owner,
+        account_id,
         _performance_records(enriched_posts),
     )
 
@@ -5286,14 +5762,14 @@ def instagram_insights(days: int = 30, refresh: bool = False, user=Depends(requi
         ),
         "health": publishing_status(),
     }
-    _write_insights_cache(current_owner, requested_days, payload)
+    _write_insights_cache(account_id, requested_days, payload)
     return payload
 
 
 @app.get("/api/instagram/posts/{post_id}")
 def instagram_post_insights(post_id: int, user=Depends(require_user)):
     current_owner = owner_id(user)
-    account = account_for_owner(current_owner, with_token=True)
+    account = account_for_owner(active_account_id(user), with_token=True)
     with connect() as c:
         row = c.execute(
             """
@@ -5318,7 +5794,7 @@ def delete_instagram_post(post_key: str, user=Depends(require_user)):
     """Delete a successfully published post from Instagram before removing it locally."""
     post_key = str(post_key)
     current_owner = owner_id(user)
-    account = account_for_owner(current_owner, with_token=True)
+    account = account_for_owner(active_account_id(user), with_token=True)
     if not post_key.isdecimal():
         raise HTTPException(404, "Published Instagram post not found.")
 
@@ -6765,6 +7241,7 @@ def regenerate_post(post_id: int, user=Depends(require_user)):
 @app.post("/api/posts/{post_id}/approve")
 def approve_post(post_id: int, user=Depends(require_user)):
     current_owner = owner_id(user)
+    active_target = active_account_id(user)
     def scheduled_result(scheduled_at, basis="existing_schedule"):
         return {
             "ok": True,
@@ -6870,12 +7347,12 @@ def approve_post(post_id: int, user=Depends(require_user)):
             result = c.execute(
                 """
                 UPDATE posts
-                SET status='scheduled',scheduled_at=?,recommended_at=?,approved_at=COALESCE(approved_at,?),rejected_at=NULL,error=NULL
+                SET status='scheduled',scheduled_at=?,recommended_at=?,approved_at=COALESCE(approved_at,?),rejected_at=NULL,error=NULL,target_account_id=?
                 WHERE id=? AND owner_user_id=?
                   AND status IN ('pending_approval','approved')
                   AND scheduled_at IS NULL
                 """,
-                (selected, selected, now().isoformat(), post_id, current_owner),
+                (selected, selected, now().isoformat(), active_target, post_id, current_owner),
             )
             if result.rowcount == 1:
                 break
@@ -6990,11 +7467,12 @@ def reschedule(post_id: int, payload: dict, user=Depends(require_user)):
             UPDATE posts
             SET scheduled_at=?, recommended_at=?,
                 status='scheduled', explicitly_scheduled=1, error=NULL,
-                publish_next_attempt_at=NULL,publishing_started_at=NULL
+                publish_next_attempt_at=NULL,publishing_started_at=NULL,
+                target_account_id=?
             WHERE id=? AND owner_user_id=?
               AND status IN ('approved','scheduled','failed')
             """,
-            (selected.isoformat(), selected.isoformat(), post_id, current_owner),
+            (selected.isoformat(), selected.isoformat(), active_account_id(user), post_id, current_owner),
         )
 
     log("post_scheduled", f"Post #{post_id} scheduled for {selected.isoformat()}", current_owner)
@@ -7013,7 +7491,6 @@ def reschedule(post_id: int, payload: dict, user=Depends(require_user)):
 @app.post("/api/posts/{post_id}/publish-now")
 def publish_now_immediately(post_id: int, user=Depends(require_user)):
     current_owner = owner_id(user)
-    account = account_for_owner(current_owner, with_token=True)
     with connect() as c:
         row = c.execute(
             "SELECT * FROM posts WHERE id=? AND owner_user_id=?",
@@ -7037,17 +7514,20 @@ def publish_now_immediately(post_id: int, user=Depends(require_user)):
             if not approval or not _reel_provider_is_renderable(approval["provider"]) or approval["status"] not in ("scheduled", "failed") or int(approval["linked_post_id"] or 0) != int(post_id):
                 raise HTTPException(409, "This Reel is not approved for publishing.")
 
+        # Resolve the Instagram account to publish to only after validation.
+        account = _publish_account_for_row(row, user=user)
+
         updated = c.execute(
             """
             UPDATE posts
             SET status='publishing',error=NULL,publishing_started_at=?,
-                publish_next_attempt_at=NULL
+                publish_next_attempt_at=NULL,target_account_id=?
             WHERE id=? AND owner_user_id=?
             AND status IN ('approved','scheduled','failed')
             AND approved_at IS NOT NULL AND rejected_at IS NULL
             AND (instagram_id IS NULL OR TRIM(instagram_id)='')
             """,
-            (now().isoformat(), post_id, current_owner)
+            (now().isoformat(), str(account.get("user_id") or current_owner), post_id, current_owner)
         )
 
         if updated.rowcount != 1:
