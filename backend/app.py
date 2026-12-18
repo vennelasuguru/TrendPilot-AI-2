@@ -2940,6 +2940,17 @@ def home():
     return index.read_text(encoding="utf-8")
 
 
+@app.get("/privacy-policy", response_class=HTMLResponse)
+def privacy_policy():
+    """Serve the public privacy policy without requiring an Instagram session."""
+    page = STATIC / "privacy-policy.html"
+
+    if not page.is_file():
+        raise HTTPException(404, "Privacy policy page not found.")
+
+    return page.read_text(encoding="utf-8")
+
+
 def _owner_has_media(user_id, filename):
     with connect() as c:
         return c.execute(

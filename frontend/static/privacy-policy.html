@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Privacy Policy · TrendPilot AI</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/style.css?v=analytics-pink-lavender-20261214">
+  <style>
+    /* Page-scoped additions so the shared dashboard stylesheet stays untouched. */
+    html, body { height: auto; overflow-y: auto; overflow-x: hidden; }
+    body.privacy-page .auth-screen {
+      display: block;
+      padding: 40px 18px 64px;
+    }
+    body.privacy-page .auth-card {
+      width: min(100%, 880px);
+      margin: 0 auto;
+      text-align: left;
+    }
+    .privacy-body h2 {
+      margin: 30px 0 10px;
+      color: var(--ink);
+      font-size: 18px;
+      letter-spacing: -.4px;
+    }
+    .privacy-body h2:first-child { margin-top: 6px; }
+    .privacy-body h3 {
+      margin: 18px 0 6px;
+      color: var(--ink);
+      font-size: 14px;
+    }
+    .privacy-body p,
+    .privacy-body li {
+      color: #4a4c66;
+      font-size: 13px;
+      line-height: 1.75;
+    }
+    .privacy-body p { margin: 0 0 10px; }
+    .privacy-body ul { margin: 0 0 12px; padding-left: 20px; }
+    .privacy-body li { margin: 4px 0; }
+    .privacy-body a { color: #6537dc; font-weight: 600; }
+    .privacy-note {
+      margin: 14px 0;
+      padding: 12px 14px;
+      border: 1px solid #e4dcfb;
+      border-radius: 10px;
+      background: var(--lav);
+      color: #4a3f78;
+      font-size: 12px;
+      line-height: 1.65;
+    }
+    .privacy-back {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 26px;
+      padding: 10px 16px;
+      border: 0;
+      border-radius: 9px;
+      background: linear-gradient(110deg,#7139ee,#5c2fe0);
+      color: #fff;
+      font: 700 13px Inter, Arial, sans-serif;
+      text-decoration: none;
+    }
+    .privacy-updated {
+      display: block;
+      margin-top: 18px;
+      color: #9999ad;
+      font-size: 10px;
+    }
+    @media (max-width: 600px) {
+      body.privacy-page .auth-screen { padding: 24px 12px 48px; }
+      body.privacy-page .auth-card { padding: 24px 18px; border-radius: 16px; }
+      .privacy-body h2 { font-size: 16px; }
+      .privacy-body p, .privacy-body li { font-size: 12.5px; }
+    }
+  </style>
+</head>
+<body class="privacy-page">
+  <section class="auth-screen">
+    <div class="auth-card privacy-body">
+      <a class="auth-brand" href="/" aria-label="TrendPilot AI">
+        <span class="brand-icon">➤</span>
+        <span><b>TrendPilot AI</b><small>Smart Social Media Growth</small></span>
+      </a>
+      <p class="auth-eyebrow">HOW TRENDPILOT HANDLES YOUR DATA</p>
+      <h1>Privacy Policy</h1>
+      <p class="auth-copy">
+        This policy explains what TrendPilot AI 2.0 collects when you connect a professional
+        Instagram account, how generated content and publishing work, and how you can delete your data.
+      </p>
+
+      <h2>1. What TrendPilot AI is</h2>
+      <p>
+        TrendPilot AI 2.0 is a dashboard that discovers trending topics, drafts Instagram posts and
+        vertical Reels (captions, hashtags, images, video, narration, subtitles, and a music bed), and
+        publishes to Instagram only after the connected account owner approves a draft. It runs as a
+        FastAPI backend served through a Vercel-fronted Render deployment with a PostgreSQL database.
+      </p>
+
+      <h2>2. Instagram sign-in (OAuth)</h2>
+      <ul>
+        <li>Sign-in uses Meta's Login for Business OAuth flow. You enter your Instagram credentials only
+          on Meta's own screens; TrendPilot never asks for, receives, or stores your Instagram password.</li>
+        <li>The one-time authorization code is exchanged server-side at
+          <code>graph.facebook.com</code>. The permissions requested are controlled by the Meta Login for
+          Business configuration (reads such as <code>instagram_basic</code>,
+          <code>instagram_manage_insights</code>, and <code>pages_read_engagement</code>; post deletion also
+          requires <code>instagram_manage_contents</code>). The application code does not add permissions on
+          its own.</li>
+        <li>Each authorization must resolve to exactly one connected professional Instagram account; if
+          Meta returns none or several, sign-in fails instead of silently choosing one.</li>
+        <li>The OAuth exchange is protected by a single-use server-stored state value plus a short-lived
+          HttpOnly browser nonce cookie (10 minutes), so a stolen or replayed state value cannot complete
+          sign-in.</li>
+        <li>After sign-in you receive TrendPilot's own session cookie (see section 6).</li>
+      </ul>
+
+      <h2>3. Data we collect and store</h2>
+      <p>Records are stored per connected Instagram account and are not shared between accounts.</p>
+      <h3>From your Instagram connection</h3>
+      <ul>
+        <li>Instagram business account ID, username, profile picture URL, follower count, and media count.</li>
+        <li>The Instagram access token, stored only as ciphertext encrypted with a server-side key
+          (<code>TOKEN_ENCRYPTION_KEY</code>); its expiry timestamp is also stored. Tokens are decrypted only
+          server-side when TrendPilot calls the Instagram Graph API for your account.</li>
+      </ul>
+      <h3>Instagram metrics used for suggestions</h3>
+      <ul>
+        <li>Account insights (for example views, reach, accounts engaged, likes, comments, shares, saves,
+          total interactions, follower count, profile views, website clicks) and published media with media
+          metrics, fetched from the Instagram Graph API for the selected range and cached for up to
+          15 minutes to limit API calls.</li>
+      </ul>
+      <h3>Generated content and activity</h3>
+      <ul>
+        <li>Drafts and Reels: topic, caption, hashtags, generated image files, Reel video/audio/subtitle
+          artifacts, status, approval and rejection timestamps, schedule times, and publishing results such
+          as the Instagram media ID of a published post.</li>
+        <li>Trend topics discovered from public Google Trends and RSS feeds.</li>
+        <li>An activity log of account events (for example approval, rejection, scheduling, publishing,
+          deletion, and error events) with timestamps, scoped to your account.</li>
+        <li>Generated images and Reel files are persisted as binary blobs in the application's PostgreSQL
+          database, with a local cache copy on the hosting service for processing and serving.</li>
+      </ul>
+
+      <h2>4. AI-generated content and what providers receive</h2>
+      <ul>
+        <li>Text (topic angles, captions, hashtags) is generated by the configured OpenAI-compatible AI text
+          provider. It receives the topic context and prompts derived from trends and your Instagram
+          performance themes — not your access token or account credentials.</li>
+        <li>Images are generated only by Cloudflare Workers AI (FLUX Schnell) from text prompts. Reel videos
+          are assembled locally with FFmpeg, including locally generated narration, subtitles, and music;
+          no paid video or voice API is used.</li>
+        <li>Generated drafts are stored in your account and wait for your review. TrendPilot does not claim
+          performance figures it was not given: reach potential is an AI estimate, and unavailable Instagram
+          metrics are shown as unavailable rather than approximated.</li>
+      </ul>
+
+      <h2>5. Human approval before anything is published</h2>
+      <ul>
+        <li>Every generated post or Reel starts as a draft awaiting your approval, with no schedule attached.</li>
+        <li>Nothing is published until you explicitly approve it. Rejected drafts are permanently ineligible
+          for publishing.</li>
+        <li>Approval assigns an available schedule slot; publishing happens only through your connected
+          Instagram account using its own encrypted token. Automatic publishing
+          (<code>AUTO_PUBLISH</code>) is disabled by default, and even when enabled it only publishes drafts
+          you have already approved.</li>
+        <li>The scheduler re-verifies that the approval is still active immediately before publishing, and
+          stops if you rejected or changed the draft in the meantime.</li>
+        <li>To publish, Instagram fetches the generated image over a short-lived signed HTTPS URL
+          (one hour); already-published image URLs use a stable signed link instead.</li>
+      </ul>
+
+      <h2>6. Cookies</h2>
+      <p>
+        TrendPilot sets only its own first-party cookies: a session cookie (HttpOnly, SameSite=Lax, Secure on
+        HTTPS, valid for 14 days) after Instagram sign-in, and the 10-minute OAuth nonce cookie during the
+        sign-in flow. Session identifiers are stored server-side as hashes, and state-changing requests also
+        require a per-session CSRF token. TrendPilot does not set third-party advertising or tracking cookies.
+        The page font (Inter) is loaded from Google Fonts, which results in a request to Google's font
+        servers when you open the app.
+      </p>
+
+      <h2>7. Third parties involved in operating the app</h2>
+      <ul>
+        <li>Meta (Instagram Graph API): OAuth sign-in, publishing, insights, and post deletion for your
+          connected account.</li>
+        <li>Cloudflare Workers AI: image generation from text prompts.</li>
+        <li>The configured OpenAI-compatible AI text provider: caption, hashtag, and topic text generation.</li>
+        <li>Google Trends and public RSS feeds: topic discovery.</li>
+        <li>Hosting and storage: the Render application service, the Neon PostgreSQL database, and the Vercel
+          front-end proxy that forwards requests to the backend.</li>
+        <li>Google Fonts: web font delivery.</li>
+      </ul>
+      <p>
+        Your data is used only to operate the features described in this policy for your connected account.
+        TrendPilot does not sell your data.
+      </p>
+
+      <h2>8. Deleting your data</h2>
+      <h3>What you can do yourself in the app</h3>
+      <ul>
+        <li><b>End a session:</b> choosing <b>Log out</b> revokes that server session immediately; session
+          records expire after 14 days.</li>
+        <li><b>Delete a published Instagram post:</b> use the delete action on a published post. TrendPilot
+          first verifies the media belongs to your connected account and that the required Instagram
+          permissions are granted, deletes the post from Instagram, and only then removes the local record.
+          If Instagram cannot confirm the deletion, the local record is kept so nothing disappears
+          silently.</li>
+        <li><b>Delete a Reel:</b> a Reel that is not scheduled, publishing, or published can be deleted from
+          the Reel suggestions view. This removes the stored Reel media (video, audio, subtitles, and images)
+          from media storage and deletes its records. Scheduled, publishing, or published Reels must first be
+          unlinked or cancelled.</li>
+        <li><b>Reject drafts:</b> rejecting a post, suggested post, or Reel makes it permanently ineligible
+          for publishing.</li>
+        <li><b>Disconnect Instagram authorization:</b> you can revoke TrendPilot's authorization in your
+          Instagram/Meta app settings at any time, which invalidates the access token. Also log out of
+          TrendPilot to end the active session.</li>
+      </ul>
+      <h3>Full deletion of your account records</h3>
+      <p>
+        The app currently has no self-service action that deletes an entire connected account's records in one
+        step. To request removal of your account records (Instagram account details, encrypted token, drafts,
+        generated media, insights caches, and activity entries), open an issue in the project repository at
+        <a href="https://github.com/vennelasuguru/TrendPilot-AI-2" rel="noopener">github.com/vennelasuguru/TrendPilot-AI-2</a>
+        and include the connected Instagram username. No support email address is published for this project,
+        so the repository is the contact channel. Deletion requests are actioned by removing the requesting
+        account's rows and stored media blobs from the application database.
+      </p>
+      <p class="privacy-note">
+        Data already published to Instagram is governed by Instagram and can be managed in the Instagram app.
+        Deleting a post through TrendPilot removes it from Instagram as described above.
+      </p>
+
+      <h2>9. Security measures</h2>
+      <ul>
+        <li>Instagram tokens are encrypted at rest; the encryption key is held only as a server-side secret.</li>
+        <li>Sessions are stored as hashed identifiers, and state-changing requests require a CSRF token.</li>
+        <li>Every post, Reel, suggestion, metric, and media file is scoped to your connected account; requests
+          referencing another account's records are rejected.</li>
+        <li>OAuth callback query strings are stripped from access logs, and tokens are redacted from error
+          messages before they are stored or displayed.</li>
+        <li>Public media URLs are signed and short-lived, and publishing requires an HTTPS public URL.</li>
+      </ul>
+
+      <h2>10. Changes to this policy</h2>
+      <p>
+        This page is served with the application and reflects its current behavior. Material changes are
+        published here with an updated date.
+      </p>
+
+      <a class="privacy-back" href="/">← Back to TrendPilot AI</a>
+      <small class="privacy-updated">Last updated: December 2026</small>
+    </div>
+  </section>
+</body>
+</html>
