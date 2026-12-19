@@ -587,5 +587,400 @@ class MetaAccountVisibilityTests(unittest.TestCase):
         self.assertEqual(app.authenticated_account_user_ids(), ["user-legacy"])
 
 
+class OwnershipMigrationConflictTests(unittest.TestCase):
+    """Regression tests for the production UniqueViolation during OAuth callback.
+
+    The crash happened because UPDATE owner_user_id=workspace on reel_suggestions
+    (and suggested_posts) could move a row that creates a duplicate on the
+    UNIQUE(owner_user_id, topic_key) / UNIQUE(owner_user_id, suggestion_key)
+    constraint when the destination workspace already owns a row with the same key.
+
+    These tests reproduce every conflict scenario and verify that
+    _migrate_ownership handles them without raising.
+    """
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.db_patch = patch.object(app, "DB", Path(self.directory.name) / "migration.db")
+        self.outputs_patch = patch.object(app, "OUTPUTS", Path(self.directory.name) / "outputs")
+        Path(self.directory.name, "outputs").mkdir()
+        self.environment_patch = patch.dict(os.environ, {
+            "TOKEN_ENCRYPTION_KEY": Fernet.generate_key().decode("ascii"),
+            "PUBLIC_BASE_URL": "https://trendpilot.example",
+            "META_API_VERSION": "v26.0",
+            "META_APP_ID": "test-app-id",
+            "META_APP_SECRET": "test-app-secret",
+            "META_LOGIN_CONFIG_ID": "test-config",
+            "INSTAGRAM_REDIRECT_URI": (
+                "https://trendpilot-ai-2-frontend.vercel.app/auth/instagram/callback"
+            ),
+            "SCHEDULER_ENABLED": "false",
+        })
+        self.db_patch.start()
+        self.outputs_patch.start()
+        self.environment_patch.start()
+        self.addCleanup(self.db_patch.stop)
+        self.addCleanup(self.outputs_patch.stop)
+        self.addCleanup(self.environment_patch.stop)
+        app.init_db()
+        self.timestamp = app.now().isoformat()
+        self._seed_users()
+
+    def _seed_users(self):
+        with app.connect() as c:
+            for uid in ("legacy-ig-account", "workspace-id"):
+                c.execute("INSERT INTO users(id,created_at) VALUES(?,?)", (uid, self.timestamp))
+
+    def _insert_ig_account(self, user_id, ig_user_id, username, meta_id=None):
+        with app.connect() as c:
+            c.execute(
+                """INSERT INTO instagram_accounts(
+                    user_id,ig_user_id,username,access_token_ciphertext,
+                    meta_authorization_id,created_at,updated_at
+                ) VALUES(?,?,?,?,?,?,?)""",
+                (user_id, ig_user_id, username,
+                 authentication.encrypt_token(f"tok-{user_id}"),
+                 meta_id, self.timestamp, self.timestamp),
+            )
+
+    def _run_migrate(self, source, dest):
+        with app.connect() as c:
+            app._migrate_ownership(c, source, dest)
+
+    # -------------------------------------------------------------------
+    # Production crash reproducer: reel_suggestions duplicate topic_key
+    # -------------------------------------------------------------------
+    def test_reel_suggestions_duplicate_topic_key_does_not_raise(self):
+        """Exact reproduction of the production UniqueViolation."""
+        with app.connect() as c:
+            for owner, topic_key, topic in (
+                ("legacy-ig-account", "ai-trends-2026", "AI Trends 2026"),
+                ("workspace-id",      "ai-trends-2026", "AI Trends 2026 (workspace copy)"),
+                ("legacy-ig-account", "python-tips",    "Python Tips"),
+            ):
+                c.execute(
+                    """INSERT INTO reel_suggestions(
+                        owner_user_id,topic_key,topic,caption,hashtags,
+                        status,created_at,updated_at
+                    ) VALUES(?,?,?,?,?,?,?,?)""",
+                    (owner, topic_key, topic, "Cap", "[]",
+                     "ready_for_review", self.timestamp, self.timestamp),
+                )
+
+        # Must not raise psycopg.errors.UniqueViolation or sqlite3.IntegrityError
+        self._run_migrate("legacy-ig-account", "workspace-id")
+
+        with app.connect() as c:
+            rows = c.execute(
+                "SELECT topic_key FROM reel_suggestions WHERE owner_user_id=? ORDER BY topic_key",
+                ("workspace-id",),
+            ).fetchall()
+        topic_keys = [r["topic_key"] for r in rows]
+        # Both unique topic keys must exist under workspace-id.
+        self.assertEqual(sorted(topic_keys), ["ai-trends-2026", "python-tips"])
+        # No rows must remain under the legacy id.
+        with app.connect() as c:
+            leftovers = c.execute(
+                "SELECT COUNT(*) AS n FROM reel_suggestions WHERE owner_user_id=?",
+                ("legacy-ig-account",),
+            ).fetchone()
+        self.assertEqual(int(leftovers["n"]), 0)
+
+    def test_suggested_posts_duplicate_suggestion_key_does_not_raise(self):
+        """Same pattern for suggested_posts (owner_user_id, suggestion_key)."""
+        with app.connect() as c:
+            for owner, key, topic in (
+                ("legacy-ig-account", "trend-sug-001", "Trend Suggestion 1"),
+                ("workspace-id",      "trend-sug-001", "Trend Suggestion 1 (dest)"),
+                ("legacy-ig-account", "trend-sug-002", "Trend Suggestion 2"),
+            ):
+                c.execute(
+                    """INSERT INTO suggested_posts(
+                        owner_user_id,suggestion_key,topic,caption,hashtags,image_path,
+                        content_category,visual_style,recommendation_reason,
+                        ai_reach_potential,performance_source,performance_basis,
+                        status,created_at,updated_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (owner, key, topic, "Cap", "[]", "https://cdn.ex/img.png",
+                     "Tech", "Editorial", "Reason", "High",
+                     "trends_only", "trends_only", "suggested",
+                     self.timestamp, self.timestamp),
+                )
+
+        self._run_migrate("legacy-ig-account", "workspace-id")
+
+        with app.connect() as c:
+            rows = c.execute(
+                "SELECT suggestion_key FROM suggested_posts WHERE owner_user_id=? ORDER BY suggestion_key",
+                ("workspace-id",),
+            ).fetchall()
+        self.assertEqual(
+            [r["suggestion_key"] for r in rows],
+            ["trend-sug-001", "trend-sug-002"],
+        )
+
+    def test_trend_post_generation_duplicate_trend_id_does_not_raise(self):
+        with app.connect() as c:
+            for owner, trend_id, status in (
+                ("legacy-ig-account", 10, "complete"),
+                ("workspace-id",      10, "processing"),
+                ("legacy-ig-account", 20, "complete"),
+            ):
+                c.execute(
+                    """INSERT INTO trend_post_generation(
+                        owner_user_id,trend_id,status,updated_at
+                    ) VALUES(?,?,?,?)""",
+                    (owner, trend_id, status, self.timestamp),
+                )
+
+        self._run_migrate("legacy-ig-account", "workspace-id")
+
+        with app.connect() as c:
+            rows = c.execute(
+                "SELECT trend_id FROM trend_post_generation WHERE owner_user_id=? ORDER BY trend_id",
+                ("workspace-id",),
+            ).fetchall()
+        self.assertEqual([r["trend_id"] for r in rows], [10, 20])
+
+    def test_daily_image_generation_usage_duplicate_run_date_does_not_raise(self):
+        with app.connect() as c:
+            for owner, run_date in (
+                ("legacy-ig-account", "2026-12-18"),
+                ("workspace-id",      "2026-12-18"),
+                ("legacy-ig-account", "2026-12-19"),
+            ):
+                c.execute(
+                    """INSERT INTO daily_image_generation_usage(
+                        owner_user_id,run_date,generated_count,reserved_count,updated_at
+                    ) VALUES(?,?,0,0,?)""",
+                    (owner, run_date, self.timestamp),
+                )
+
+        self._run_migrate("legacy-ig-account", "workspace-id")
+
+        with app.connect() as c:
+            rows = c.execute(
+                "SELECT run_date FROM daily_image_generation_usage WHERE owner_user_id=? ORDER BY run_date",
+                ("workspace-id",),
+            ).fetchall()
+        self.assertEqual([r["run_date"] for r in rows], ["2026-12-18", "2026-12-19"])
+
+    def test_suggestion_generation_runs_duplicate_run_date_does_not_raise(self):
+        with app.connect() as c:
+            for owner, run_date in (
+                ("legacy-ig-account", "2026-12-18"),
+                ("workspace-id",      "2026-12-18"),
+                ("legacy-ig-account", "2026-12-19"),
+            ):
+                c.execute(
+                    """INSERT INTO suggestion_generation_runs(
+                        owner_user_id,run_date,status,started_at,updated_at
+                    ) VALUES(?,?,?,?,?)""",
+                    (owner, run_date, "complete", self.timestamp, self.timestamp),
+                )
+
+        self._run_migrate("legacy-ig-account", "workspace-id")
+
+        with app.connect() as c:
+            rows = c.execute(
+                "SELECT run_date FROM suggestion_generation_runs WHERE owner_user_id=? ORDER BY run_date",
+                ("workspace-id",),
+            ).fetchall()
+        self.assertEqual([r["run_date"] for r in rows], ["2026-12-18", "2026-12-19"])
+
+    def test_cache_tables_with_duplicate_owner_do_not_raise(self):
+        with app.connect() as c:
+            for cache_table, extra_col, extra_val in (
+                ("instagram_performance_cache", "posts_json", "[]"),
+                ("instagram_media_snapshot_cache", "posts_json", "[]"),
+            ):
+                for owner in ("legacy-ig-account", "workspace-id"):
+                    c.execute(
+                        f"INSERT INTO {cache_table}(owner_user_id,refreshed_at,posts_json) VALUES(?,?,?)",
+                        (owner, self.timestamp, "[]"),
+                    )
+            for owner in ("legacy-ig-account", "workspace-id"):
+                for days in (7, 30):
+                    c.execute(
+                        "INSERT INTO instagram_insights_cache(owner_user_id,days,refreshed_at,response_json) VALUES(?,?,?,?)",
+                        (owner, days, self.timestamp, "{}"),
+                    )
+
+        self._run_migrate("legacy-ig-account", "workspace-id")
+
+        with app.connect() as c:
+            for cache_table in (
+                "instagram_performance_cache",
+                "instagram_media_snapshot_cache",
+            ):
+                count = c.execute(
+                    f"SELECT COUNT(*) AS n FROM {cache_table} WHERE owner_user_id=?",
+                    ("workspace-id",),
+                ).fetchone()["n"]
+                self.assertEqual(int(count), 1, f"{cache_table} should have exactly one row")
+            insight_days = {
+                row["days"]
+                for row in c.execute(
+                    "SELECT days FROM instagram_insights_cache WHERE owner_user_id=?",
+                    ("workspace-id",),
+                ).fetchall()
+            }
+        self.assertEqual(insight_days, {7, 30})
+
+    def test_migration_idempotent_no_conflict_on_second_run(self):
+        """Running _migrate_ownership twice must not raise or corrupt data."""
+        with app.connect() as c:
+            for owner, topic_key in (
+                ("legacy-ig-account", "topic-a"),
+                ("legacy-ig-account", "topic-b"),
+                ("workspace-id",      "topic-c"),
+            ):
+                c.execute(
+                    """INSERT INTO reel_suggestions(
+                        owner_user_id,topic_key,topic,caption,hashtags,
+                        status,created_at,updated_at
+                    ) VALUES(?,?,?,?,?,?,?,?)""",
+                    (owner, topic_key, f"Topic {topic_key}", "Cap", "[]",
+                     "ready_for_review", self.timestamp, self.timestamp),
+                )
+
+        # First run
+        self._run_migrate("legacy-ig-account", "workspace-id")
+        # Second run must be a no-op (source is already empty)
+        self._run_migrate("legacy-ig-account", "workspace-id")
+
+        with app.connect() as c:
+            rows = c.execute(
+                "SELECT topic_key FROM reel_suggestions ORDER BY topic_key"
+            ).fetchall()
+        topic_keys = sorted(r["topic_key"] for r in rows)
+        self.assertEqual(topic_keys, ["topic-a", "topic-b", "topic-c"])
+        with app.connect() as c:
+            all_own_ws = all(
+                row["owner_user_id"] == "workspace-id"
+                for row in c.execute("SELECT owner_user_id FROM reel_suggestions").fetchall()
+            )
+        self.assertTrue(all_own_ws)
+
+    def test_migration_same_id_is_noop(self):
+        """source_id == dest_id must touch nothing."""
+        with app.connect() as c:
+            c.execute(
+                """INSERT INTO reel_suggestions(
+                    owner_user_id,topic_key,topic,caption,hashtags,
+                    status,created_at,updated_at
+                ) VALUES(?,?,?,?,?,?,?,?)""",
+                ("workspace-id", "topic-x", "Topic X", "Cap", "[]",
+                 "ready_for_review", self.timestamp, self.timestamp),
+            )
+        self._run_migrate("workspace-id", "workspace-id")
+        with app.connect() as c:
+            count = c.execute(
+                "SELECT COUNT(*) AS n FROM reel_suggestions WHERE owner_user_id='workspace-id'"
+            ).fetchone()["n"]
+        self.assertEqual(int(count), 1)
+
+    def test_full_oauth_callback_with_duplicate_reel_does_not_raise(self):
+        """End-to-end reproduction: OAuth callback with pre-existing workspace
+        reel/suggestion rows having the same keys as legacy account rows."""
+        from urllib.parse import urlencode
+        # Seed the DB as it would look just before reconnect:
+        # a workspace row for 'meta:clash-test' already has reels and suggestions,
+        # and the legacy per-IG-account rows have the same topic/suggestion keys.
+        workspace = "meta:clash-test"
+        legacy_uid = "legacy-clash-ig"
+        ig_id = "ig-clash-123"
+        with app.connect() as c:
+            c.execute("INSERT INTO users(id,created_at) VALUES(?,?)", (workspace, self.timestamp))
+            c.execute("INSERT INTO users(id,created_at) VALUES(?,?)", (legacy_uid, self.timestamp))
+            c.execute(
+                """INSERT INTO meta_authorizations(meta_id,meta_user_id,display_name,created_at,updated_at)
+                   VALUES(?,?,?,?,?)""",
+                (workspace, None, "Clash Test Meta", self.timestamp, self.timestamp),
+            )
+            c.execute(
+                """INSERT INTO instagram_accounts(
+                    user_id,ig_user_id,username,access_token_ciphertext,
+                    meta_authorization_id,created_at,updated_at
+                ) VALUES(?,?,?,?,?,?,?)""",
+                (legacy_uid, ig_id, "clash_user",
+                 authentication.encrypt_token("old-token"),
+                 workspace, self.timestamp, self.timestamp),
+            )
+            # Pre-existing workspace reel (same topic_key as legacy account)
+            c.execute(
+                """INSERT INTO reel_suggestions(
+                    owner_user_id,topic_key,topic,caption,hashtags,
+                    status,created_at,updated_at
+                ) VALUES(?,?,?,?,?,?,?,?)""",
+                (workspace, "clash-topic", "Workspace Reel", "Cap", "[]",
+                 "ready_for_review", self.timestamp, self.timestamp),
+            )
+            # Legacy account reel with the same topic_key — this is what causes
+            # the production UniqueViolation
+            c.execute(
+                """INSERT INTO reel_suggestions(
+                    owner_user_id,topic_key,topic,caption,hashtags,
+                    status,created_at,updated_at
+                ) VALUES(?,?,?,?,?,?,?,?)""",
+                (legacy_uid, "clash-topic", "Legacy Reel", "Cap", "[]",
+                 "trend_discovered", self.timestamp, self.timestamp),
+            )
+            # Different topic_key on legacy account — must survive migration
+            c.execute(
+                """INSERT INTO reel_suggestions(
+                    owner_user_id,topic_key,topic,caption,hashtags,
+                    status,created_at,updated_at
+                ) VALUES(?,?,?,?,?,?,?,?)""",
+                (legacy_uid, "unique-topic", "Unique Legacy Reel", "Cap", "[]",
+                 "trend_discovered", self.timestamp, self.timestamp),
+            )
+            state, nonce = authentication.new_oauth_state(c)
+
+        response_payload = MagicMock(ok=True)
+        response_payload.json.return_value = {
+            "access_token": "clash-token",
+            "expires_in": 3600,
+        }
+        profile = {
+            "id": ig_id,
+            "username": "clash_user",
+            "profile_picture_url": None,
+            "followers_count": 5,
+            "media_count": 1,
+        }
+        from starlette.requests import Request as StarletteRequest
+        request = make_request(
+            path="/auth/instagram/callback",
+            query=urlencode({"state": state, "code": "clash-code"}),
+            cookies={authentication.OAUTH_NONCE_COOKIE: nonce},
+        )
+        with patch.object(app.requests, "get", return_value=response_payload):
+            with patch.object(app, "_instagram_profile_for_token", return_value=profile):
+                with patch.object(
+                    app, "_instagram_profiles_for_token",
+                    return_value=([profile], {ig_id: "clash-token"}),
+                ):
+                    with patch.object(
+                        app, "_meta_authorization_for_token",
+                        return_value={"id": workspace, "display_name": "Clash Test Meta"},
+                    ):
+                        # Must not raise
+                        response = app.instagram_oauth_callback(request)
+
+        self.assertEqual(response.status_code, 303)
+        with app.connect() as c:
+            reels = c.execute(
+                "SELECT topic_key,owner_user_id FROM reel_suggestions ORDER BY topic_key"
+            ).fetchall()
+        topic_map = {r["topic_key"]: r["owner_user_id"] for r in reels}
+        # Both keys must exist under workspace
+        self.assertEqual(topic_map.get("clash-topic"), workspace)
+        self.assertEqual(topic_map.get("unique-topic"), workspace)
+        # No reels left under legacy uid
+        self.assertNotIn(legacy_uid, topic_map.values())
+
+
 if __name__ == "__main__":
     unittest.main()

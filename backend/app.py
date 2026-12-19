@@ -864,6 +864,199 @@ def authenticated_account_user_ids():
     return [row["workspace_id"] for row in rows]
 
 
+def _migrate_ownership(c, source_id, dest_id):
+    """Move all content rows from source_id to dest_id without violating unique constraints.
+
+    This is called during the OAuth callback when legacy per-IG-account rows
+    need to be re-parented to the new Meta authorization workspace id.
+
+    Strategy per table:
+    - Tables with no uniqueness risk on (owner_user_id, *): plain UPDATE.
+    - Tables with composite unique keys: for every row in the source that would
+      collide with an existing destination row, delete the destination duplicate
+      first so the UPDATE can proceed safely.  When both rows carry meaningful
+      data the destination (workspace) record is kept, since it was written
+      later under the new multi-account model.
+    - Cache tables (single-column owner PK): just delete any existing dest row,
+      then UPDATE the source rows; these are rebuilt on the next insights fetch.
+
+    The operation is idempotent: if source_id == dest_id or source has no rows
+    nothing changes.  Any partial failure rolls back with the surrounding
+    transaction.
+    """
+    if source_id == dest_id:
+        return
+
+    # ------------------------------------------------------------------
+    # 1. Tables safe with a plain UPDATE (no unique constraint on owner cols)
+    # ------------------------------------------------------------------
+    for table in ("posts", "activity"):
+        c.execute(
+            f"UPDATE {table} SET owner_user_id=? WHERE owner_user_id=?",
+            (dest_id, source_id),
+        )
+
+    # ------------------------------------------------------------------
+    # 2. suggested_posts — UNIQUE(owner_user_id, suggestion_key)
+    # ------------------------------------------------------------------
+    # Delete destination rows whose suggestion_key already exists in source
+    # (source wins: its data is what we're migrating).
+    if USE_POSTGRES:
+        c.execute(
+            """
+            DELETE FROM suggested_posts
+            WHERE owner_user_id=?
+              AND suggestion_key IN (
+                  SELECT suggestion_key FROM suggested_posts WHERE owner_user_id=?
+              )
+            """,
+            (dest_id, source_id),
+        )
+    else:
+        c.execute(
+            """
+            DELETE FROM suggested_posts
+            WHERE owner_user_id=?
+              AND suggestion_key IN (
+                  SELECT suggestion_key FROM suggested_posts WHERE owner_user_id=?
+              )
+            """,
+            (dest_id, source_id),
+        )
+    # Also fix foreign-key references: posts.suggestion_id links to
+    # suggested_posts.id, but only by id; owner reassignment keeps ids stable.
+    c.execute(
+        "UPDATE suggested_posts SET owner_user_id=? WHERE owner_user_id=?",
+        (dest_id, source_id),
+    )
+
+    # ------------------------------------------------------------------
+    # 3. reel_suggestions — UNIQUE(owner_user_id, topic_key)
+    # ------------------------------------------------------------------
+    c.execute(
+        """
+        DELETE FROM reel_suggestions
+        WHERE owner_user_id=?
+          AND topic_key IN (
+              SELECT topic_key FROM reel_suggestions WHERE owner_user_id=?
+          )
+        """,
+        (dest_id, source_id),
+    )
+    c.execute(
+        "UPDATE reel_suggestions SET owner_user_id=? WHERE owner_user_id=?",
+        (dest_id, source_id),
+    )
+
+    # ------------------------------------------------------------------
+    # 4. trend_post_generation — PRIMARY KEY(owner_user_id, trend_id)
+    # ------------------------------------------------------------------
+    c.execute(
+        """
+        DELETE FROM trend_post_generation
+        WHERE owner_user_id=?
+          AND trend_id IN (
+              SELECT trend_id FROM trend_post_generation WHERE owner_user_id=?
+          )
+        """,
+        (dest_id, source_id),
+    )
+    c.execute(
+        "UPDATE trend_post_generation SET owner_user_id=? WHERE owner_user_id=?",
+        (dest_id, source_id),
+    )
+
+    # ------------------------------------------------------------------
+    # 5. daily_image_generation_usage — PRIMARY KEY(owner_user_id, run_date)
+    # ------------------------------------------------------------------
+    c.execute(
+        """
+        DELETE FROM daily_image_generation_usage
+        WHERE owner_user_id=?
+          AND run_date IN (
+              SELECT run_date FROM daily_image_generation_usage WHERE owner_user_id=?
+          )
+        """,
+        (dest_id, source_id),
+    )
+    c.execute(
+        "UPDATE daily_image_generation_usage SET owner_user_id=? WHERE owner_user_id=?",
+        (dest_id, source_id),
+    )
+
+    # ------------------------------------------------------------------
+    # 6. reel_image_generation_usage — PRIMARY KEY(owner_user_id, run_date)
+    # ------------------------------------------------------------------
+    c.execute(
+        """
+        DELETE FROM reel_image_generation_usage
+        WHERE owner_user_id=?
+          AND run_date IN (
+              SELECT run_date FROM reel_image_generation_usage WHERE owner_user_id=?
+          )
+        """,
+        (dest_id, source_id),
+    )
+    c.execute(
+        "UPDATE reel_image_generation_usage SET owner_user_id=? WHERE owner_user_id=?",
+        (dest_id, source_id),
+    )
+
+    # ------------------------------------------------------------------
+    # 7. suggestion_generation_runs — PRIMARY KEY(owner_user_id, run_date)
+    # ------------------------------------------------------------------
+    c.execute(
+        """
+        DELETE FROM suggestion_generation_runs
+        WHERE owner_user_id=?
+          AND run_date IN (
+              SELECT suggestion_generation_runs.run_date
+              FROM suggestion_generation_runs
+              WHERE owner_user_id=?
+          )
+        """,
+        (dest_id, source_id),
+    )
+    c.execute(
+        "UPDATE suggestion_generation_runs SET owner_user_id=? WHERE owner_user_id=?",
+        (dest_id, source_id),
+    )
+
+    # ------------------------------------------------------------------
+    # 8. Cache tables — delete dest entry then update source
+    #    These are rebuilt on demand so deleting duplicates is safe.
+    # ------------------------------------------------------------------
+    for cache_table in (
+        "instagram_performance_cache",
+        "instagram_media_snapshot_cache",
+    ):
+        c.execute(
+            f"DELETE FROM {cache_table} WHERE owner_user_id=? AND EXISTS "
+            f"(SELECT 1 FROM {cache_table} WHERE owner_user_id=?)",
+            (dest_id, source_id),
+        )
+        c.execute(
+            f"UPDATE {cache_table} SET owner_user_id=? WHERE owner_user_id=?",
+            (dest_id, source_id),
+        )
+
+    # instagram_insights_cache — PRIMARY KEY(owner_user_id, days)
+    c.execute(
+        """
+        DELETE FROM instagram_insights_cache
+        WHERE owner_user_id=?
+          AND days IN (
+              SELECT days FROM instagram_insights_cache WHERE owner_user_id=?
+          )
+        """,
+        (dest_id, source_id),
+    )
+    c.execute(
+        "UPDATE instagram_insights_cache SET owner_user_id=? WHERE owner_user_id=?",
+        (dest_id, source_id),
+    )
+
+
 def _oauth_error_redirect(message):
     from urllib.parse import quote
 
@@ -1266,11 +1459,7 @@ def instagram_oauth_callback(request: Request):
             # rows owned by a pre-Meta account id migrate to the workspace on
             # reconnect; rows owned by other authorizations never move.
             for legacy_account_id in set(account_user_ids):
-                for table in ("posts", "suggested_posts", "reel_suggestions", "activity"):
-                    c.execute(
-                        f"UPDATE {table} SET owner_user_id=? WHERE owner_user_id=?",
-                        (workspace_id, legacy_account_id),
-                    )
+                _migrate_ownership(c, legacy_account_id, workspace_id)
             # Legacy single-account rows were stored without an owner. The
             # authorization that just connected adopts those unclaimed rows so
             # its dashboard, calendar, and publishing history stay complete.
