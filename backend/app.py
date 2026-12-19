@@ -4886,30 +4886,68 @@ def _dashboard_trends():
         _dashboard_trends_cache["expires_at"] = time.monotonic() + 60
         return [dict(item) for item in _dashboard_trends_cache["trends"]]
 
+def _account_post_filter(current_owner: str, active_id: str) -> tuple:
+    """Return (WHERE-clause-fragment, params-tuple) that scopes posts to the
+    active Instagram account within a workspace.
+
+    When a workspace has multiple Instagram accounts the posts table stores
+    each post's target via target_account_id.  We show a post on the active
+    account when:
+      • target_account_id matches the active account, OR
+      • target_account_id is NULL (legacy / pre-multi-account rows) AND the
+        active account is the workspace's first (primary) account — so legacy
+        posts appear on exactly one account rather than leaking to all.
+
+    When the workspace has only one account the filter reduces to
+    owner_user_id = ? (unchanged behaviour).
+    """
+    all_ids = workspace_account_ids(current_owner)
+    primary_id = all_ids[0] if all_ids else current_owner
+    is_primary = (str(active_id) == str(primary_id))
+
+    if len(all_ids) <= 1:
+        # Single-account workspace — keep original behaviour.
+        return "owner_user_id=?", (current_owner,)
+
+    if is_primary:
+        # Primary account: own posts + unclaimed legacy posts (NULL target).
+        clause = (
+            "owner_user_id=? AND "
+            "(target_account_id=? OR target_account_id IS NULL)"
+        )
+        return clause, (current_owner, active_id)
+    else:
+        # Secondary account: only posts explicitly assigned to it.
+        clause = "owner_user_id=? AND target_account_id=?"
+        return clause, (current_owner, active_id)
+
+
 @app.get("/api/dashboard")
 def dashboard(user=Depends(require_user)):
     current_owner = owner_id(user)
+    cur_active_id = active_account_id(user)
+    post_filter, post_params = _account_post_filter(current_owner, cur_active_id)
     with connect() as c:
         posts = c.execute(
-            """
+            f"""
             SELECT *
             FROM posts
-            WHERE owner_user_id=?
+            WHERE {post_filter}
             ORDER BY created_at DESC
             LIMIT 100
             """,
-            (current_owner,),
+            post_params,
         ).fetchall()
         post_count_rows = c.execute(
-            """
+            f"""
             SELECT status,COUNT(*) AS count,
                    SUM(CASE WHEN status IN ('approved','scheduled') AND scheduled_at IS NOT NULL
                             THEN 1 ELSE 0 END) AS scheduled_count
             FROM posts
-            WHERE owner_user_id=?
+            WHERE {post_filter}
             GROUP BY status
             """,
-            (current_owner,),
+            post_params,
         ).fetchall()
 
         activity = c.execute(
@@ -4924,15 +4962,15 @@ def dashboard(user=Depends(require_user)):
         ).fetchall()
 
         daily_rows = c.execute(
-            """
+            f"""
             SELECT image_path
             FROM posts
             WHERE substr(created_at,1,10)=?
-              AND owner_user_id=?
+              AND {post_filter}
               AND caption IS NOT NULL
               AND TRIM(caption)!=''
             """,
-            (now().date().isoformat(), current_owner)
+            (now().date().isoformat(), *post_params)
         ).fetchall()
 
         trend_refresh = c.execute(
@@ -5050,6 +5088,8 @@ def dashboard(user=Depends(require_user)):
 @app.get("/api/calendar/posts")
 def calendar_posts(start: str, end: str, user=Depends(require_user)):
     current_owner = owner_id(user)
+    cur_active_id = active_account_id(user)
+    post_filter, post_params = _account_post_filter(current_owner, cur_active_id)
     try:
         start_date = datetime.strptime(start, "%Y-%m-%d").date()
         end_date = datetime.strptime(end, "%Y-%m-%d").date()
@@ -5062,15 +5102,15 @@ def calendar_posts(start: str, end: str, user=Depends(require_user)):
 
     with connect() as c:
         rows = c.execute(
-            """
+            f"""
             SELECT *
             FROM posts
             WHERE scheduled_at IS NOT NULL
               AND status IN ('approved','scheduled')
-              AND owner_user_id=?
+              AND {post_filter}
             ORDER BY scheduled_at ASC, id ASC
             """,
-            (current_owner,),
+            post_params,
         ).fetchall()
 
     posts = []

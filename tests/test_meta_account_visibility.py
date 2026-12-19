@@ -405,7 +405,8 @@ class MetaAccountVisibilityTests(unittest.TestCase):
         self.assertEqual(grouped[META_ONE], ["behappy", "trend_postal"])
         self.assertEqual(grouped[META_TWO], ["tech_updates"])
 
-    # Scenario 6: shared AI content stays available across Meta switches.
+    # Scenario 6: shared AI content stays in the DB across Meta switches;
+    # the dashboard scopes posts to the active Instagram account.
     def test_shared_ai_content_survives_meta_account_switches(self):
         def content_counts():
             with app.connect() as connection:
@@ -425,24 +426,39 @@ class MetaAccountVisibilityTests(unittest.TestCase):
             )
 
         before = content_counts()
-        user_one = self._user(META_ONE, "user-a1")
-        dashboard_one = app.dashboard(user_one)
+
+        # user-a2 (behappy) is the primary account for META_ONE (sorted first
+        # by username).  It sees posts assigned to it (Post 1, target=user-a2)
+        # and unclaimed legacy posts (Post 2, target=None).
+        dashboard_behappy = app.dashboard(self._user(META_ONE, "user-a2"))
         self.assertEqual(
-            sorted(post["topic"] for post in dashboard_one["posts"]),
+            sorted(post["topic"] for post in dashboard_behappy["posts"]),
             ["Shared AI draft one", "Shared AI draft two"],
         )
 
+        # user-a1 (trend_postal) is a secondary account; only posts explicitly
+        # assigned to it appear in its dashboard.  None are in the seed, so
+        # the list is empty — but the DB records are untouched.
+        dashboard_trendpostal = app.dashboard(self._user(META_ONE, "user-a1"))
+        self.assertEqual(
+            [post["topic"] for post in dashboard_trendpostal["posts"]],
+            [],
+        )
+
+        # META_TWO's dashboard is completely isolated.
         dashboard_two = app.dashboard(self._user(META_TWO, "user-b1"))
         self.assertEqual(
             [post["topic"] for post in dashboard_two["posts"]],
             ["Meta two draft"],
         )
 
-        dashboard_back = app.dashboard(user_one)
+        # Switching back to behappy still shows its posts.
+        dashboard_back = app.dashboard(self._user(META_ONE, "user-a2"))
         self.assertEqual(
             sorted(post["topic"] for post in dashboard_back["posts"]),
             ["Shared AI draft one", "Shared AI draft two"],
         )
+        # DB content is never mutated by dashboard reads.
         self.assertEqual(content_counts(), before)
 
     # Scenario 7: publishing always targets the assigned Instagram account.
@@ -560,6 +576,57 @@ class MetaAccountVisibilityTests(unittest.TestCase):
         me = app.auth_me(self._auth_request(META_ONE, "user-a1"))
         self.assertTrue(me["authenticated"])
         self.assertEqual(me["account"]["username"], "trend_postal")
+
+    # Scenario 9a: per-account post isolation within the same Meta workspace.
+    def test_dashboard_isolates_posts_by_active_instagram_account(self):
+        """@trend_postal and @behappy must each see only their own posts.
+
+        Seed (from setUp):
+          Post 1: owner=META_ONE, target=user-a2 (behappy)
+          Post 2: owner=META_ONE, target=None (legacy/unclaimed → primary account)
+
+        workspace_account_rows(META_ONE) orders by (created_at, username), so:
+          primary (index 0) = user-a2 "behappy"   (b < t alphabetically)
+          secondary (index 1) = user-a1 "trend_postal"
+
+        behappy (primary): sees target=user-a2 AND target=NULL → both posts.
+        trend_postal (secondary): sees only target=user-a1 → no posts.
+        """
+        # behappy is the primary account: owns target=user-a2 and target=NULL.
+        dashboard_behappy = app.dashboard(self._user(META_ONE, "user-a2"))
+        topics_behappy = sorted(p["topic"] for p in dashboard_behappy["posts"])
+        self.assertEqual(topics_behappy, ["Shared AI draft one", "Shared AI draft two"])
+
+        # trend_postal is secondary: no posts are explicitly targeted to it.
+        dashboard_trendpostal = app.dashboard(self._user(META_ONE, "user-a1"))
+        self.assertEqual([p["topic"] for p in dashboard_trendpostal["posts"]], [])
+
+        # Switching the active session from user-a1 to user-a2 and querying
+        # the dashboard returns behappy's posts without touching the DB.
+        with app.connect() as connection:
+            before = connection.execute(
+                "SELECT id,target_account_id FROM posts ORDER BY id"
+            ).fetchall()
+        dashboard_switched = app.dashboard(self._user(META_ONE, "user-a2"))
+        with app.connect() as connection:
+            after = connection.execute(
+                "SELECT id,target_account_id FROM posts ORDER BY id"
+            ).fetchall()
+        self.assertEqual(
+            [(r["id"], r["target_account_id"]) for r in before],
+            [(r["id"], r["target_account_id"]) for r in after],
+        )
+        self.assertEqual(
+            sorted(p["topic"] for p in dashboard_switched["posts"]),
+            ["Shared AI draft one", "Shared AI draft two"],
+        )
+
+        # META_TWO's account still sees only its own post, fully isolated.
+        dashboard_meta2 = app.dashboard(self._user(META_TWO, "user-b1"))
+        self.assertEqual(
+            [p["topic"] for p in dashboard_meta2["posts"]],
+            ["Meta two draft"],
+        )
 
     # Scenario 9 guards: workspace automation follows authenticated Meta
     # authorizations, and legacy single-account workspaces still work.
