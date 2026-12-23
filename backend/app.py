@@ -1,4 +1,4 @@
-
+﻿
 from __future__ import annotations
 
 import os
@@ -692,6 +692,44 @@ def init_db():
 
 
 def require_user(request: Request):
+    # ----------------------------------------------------------------
+    # LOCAL DEV AUTO-LOGIN
+    # Activated only when ALL of these are true:
+    #   1. LOCAL_DEV_AUTOLOGIN=true is set in the environment
+    #   2. The app is using SQLite (USE_POSTGRES is False)
+    #      — this means Render/Neon can never trigger this path,
+    #        even if the env var were accidentally set there.
+    # When active, the first Instagram account in the local SQLite DB
+    # is used directly.  No session cookie, no OAuth, no Meta contact.
+    # Live behaviour is completely unchanged.
+    # ----------------------------------------------------------------
+    if (
+        not USE_POSTGRES
+        and os.getenv("LOCAL_DEV_AUTOLOGIN", "").strip().lower() == "true"
+    ):
+        with connect() as c:
+            account = c.execute(
+                "SELECT * FROM instagram_accounts ORDER BY created_at LIMIT 1"
+            ).fetchone()
+        if account:
+            account = dict(account)
+            user_id = account["user_id"]
+            # Stable CSRF token: HMAC of user_id with the encryption key.
+            # Constant per-account so the JS can store and replay it.
+            import hmac as _hmac, hashlib as _hashlib
+            _key = os.getenv("TOKEN_ENCRYPTION_KEY", "local-dev-key").encode()
+            csrf = _hmac.new(_key, user_id.encode(), _hashlib.sha256).hexdigest()
+            return {
+                "user_id": user_id,
+                "csrf_token": csrf,
+                "expires_at": "2099-01-01T00:00:00+00:00",
+                "active_account_id": user_id,
+                "ig_user_id": account.get("ig_user_id"),
+                "username": account.get("username"),
+                "profile_picture_url": account.get("profile_picture_url"),
+                "followers_count": account.get("followers_count"),
+                "media_count": account.get("media_count"),
+            }
     raw_session = request.cookies.get(authentication.SESSION_COOKIE)
     with connect() as c:
         user = authentication.find_session(c, raw_session)

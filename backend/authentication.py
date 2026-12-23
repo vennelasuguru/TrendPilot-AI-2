@@ -192,10 +192,22 @@ def oauth_redirect_uri():
         parsed_uri = urlsplit(redirect_uri)
     except ValueError as exc:
         raise RuntimeError(
-            "INSTAGRAM_REDIRECT_URI must be a valid HTTPS callback URL."
+            "INSTAGRAM_REDIRECT_URI must be a valid callback URL."
         ) from exc
+
+    hostname = (parsed_uri.hostname or "").lower()
+    is_localhost = hostname in ("localhost", "127.0.0.1", "::1")
+
+    # Allow http://localhost and http://127.0.0.1 for local development.
+    # Meta permits plain-HTTP localhost redirect URIs in developer mode.
+    # All non-localhost URIs must use HTTPS.
+    if is_localhost:
+        allowed_schemes = ("http", "https")
+    else:
+        allowed_schemes = ("https",)
+
     if (
-        parsed_uri.scheme != "https"
+        parsed_uri.scheme not in allowed_schemes
         or not parsed_uri.hostname
         or parsed_uri.username
         or parsed_uri.password
@@ -203,6 +215,11 @@ def oauth_redirect_uri():
         or parsed_uri.query
         or parsed_uri.fragment
     ):
+        if is_localhost:
+            raise RuntimeError(
+                "INSTAGRAM_REDIRECT_URI for localhost must be "
+                "http://localhost:<port>/auth/instagram/callback"
+            )
         raise RuntimeError(
             "INSTAGRAM_REDIRECT_URI must be an HTTPS URL ending in "
             "/auth/instagram/callback."

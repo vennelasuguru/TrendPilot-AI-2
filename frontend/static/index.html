@@ -122,7 +122,7 @@
     <header class="topbar">
       <label class="search"><span>⌕</span><input id="global-search" placeholder="Search posts, topics..." oninput="searchEverything(this.value)"></label>
       <div class="top-actions">
-        <div class="account-controls">
+        <div class="account-controls" aria-hidden="true" style="display:none">
           <label class="account-control"><small>Meta account</small>
             <select id="meta-account-select" class="account-select" aria-label="Active Meta account" onchange="switchMetaAccount(this.value)"></select>
           </label>
@@ -133,7 +133,7 @@
           <button id="disconnect-meta-button" class="account-action disconnect" type="button" onclick="disconnectActiveMeta()">Disconnect</button>
         </div>
         <span class="connection"><i></i><b id="connection-label">Checking Instagram</b></span>
-        <button style="background-color: red; color: white;" id="logout-button" class="logout-button" type="button">Log out</button>
+        <button id="logout-button" class="logout-button" type="button">Logout</button>
         
       </div>
     </header>
