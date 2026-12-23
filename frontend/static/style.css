@@ -290,17 +290,18 @@ body.auth-anonymous .main {
   overflow-wrap: anywhere;
 }
 .logout-button {
-  border: 1px solid #e8e5f1;
+  border: none;
   border-radius: 8px;
-  padding: 8px 11px;
-  background: #fff;
-  color: #6254a0;
-  font: 600 11px Inter, Arial, sans-serif;
+  padding: 10px 18px;
+  background: #d9242a;
+  color: #fff;
+  font: 700 13px/1 Inter, Arial, sans-serif;
   cursor: pointer;
+  white-space: nowrap;
+  transition: background .15s ease;
 }
 .logout-button:hover {
-  border-color: #c9b9f4;
-  background: #f8f5ff;
+  background: #ae1a1f;
 }
 .avatar-photo {
   width: 42px;
@@ -3607,3 +3608,439 @@ button:focus-visible, a:focus-visible { outline-color: #a66dce; }
 .account-action.disconnect{background:#fdecec;color:#c0392b}
 .account-action:disabled{opacity:.5;cursor:default}
 body.auth-anonymous .account-controls,body.auth-pending .account-controls{display:none}
+/* =====================================================
+   ICON VISIBILITY FIX & LOGOUT BUTTON STYLES
+   Applied last to override all cascading theme rules
+   ===================================================== */
+/* Final sidebar theme fix */
+.sidebar {
+  background: linear-gradient(155deg, #7656c7 0%, #a66dce 52%, #e879b9 100%) !important;
+  border-color: #ffffff35 !important;
+  backdrop-filter: none !important;
+}
+.sidebar nav a,
+.sidebar nav a span {
+  color: #fff !important;
+  background: transparent !important;
+  opacity: 1 !important;
+}
+.sidebar nav a.active,
+.sidebar nav a:hover {
+  background: #ffffff25 !important;
+  color: #fff !important;
+  box-shadow: inset 3px 0 #fff !important;
+}
+.sidebar nav a.active span,
+.sidebar nav a:hover span {
+  color: #fff !important;
+}
+.sidebar .brand,
+.sidebar .brand b,
+.sidebar .brand small,
+.sidebar .brand-icon,
+.sidebar .profile,
+.sidebar .profile b,
+.sidebar .profile small {
+  color: #fff !important;
+}
+.sidebar .upgrade {
+  background: #ffffff20 !important;
+  color: #fff !important;
+  border-color: #ffffff50 !important;
+}
+.sidebar .upgrade p { color: #fff !important; }
+
+/* Logout button - red */
+.sidebar .logout,
+.sidebar a.logout,
+.sidebar button.logout,
+.sidebar .logout-btn {
+  background: #dc2626 !important;
+  color: #fff !important;
+  border: 1px solid #ef4444 !important;
+}
+.sidebar .logout:hover,
+.sidebar a.logout:hover,
+.sidebar button.logout:hover,
+.sidebar .logout-btn:hover {
+  background: #b91c1c !important;
+  color: #fff !important;
+}
+/* Logout button - red */
+#logout-button,
+.logout-button {
+  background: #dc2626 !important;
+  color: #ffffff !important;
+  border: 1px solid #dc2626 !important;
+}
+#logout-button:hover,
+.logout-button:hover {
+  background: #b91c1c !important;
+  color: #ffffff !important;
+  border-color: #b91c1c !important;
+}
+/* Dashboard metric icons - visible without hover */
+.summary-grid > .summary-card .summary-icon {
+  color: var(--metric-accent, #7656c7) !important;
+  background: linear-gradient(145deg, #eee7f8, #fff0f7) !important;
+  opacity: 1 !important;
+  visibility: visible !important;
+}
+.summary-grid > .summary-card .summary-icon svg,
+.summary-grid > .summary-card .summary-icon i {
+  color: var(--metric-accent, #7656c7) !important;
+  stroke: var(--metric-accent, #7656c7) !important;
+  opacity: 1 !important;
+  visibility: visible !important;
+}
+/* Analytics cards - Match Dashboard theme */
+.insights-cards > .insight-card {
+    background: linear-gradient(135deg, #f5f0fb 0%, #fbf6fc 54%, #fff1f7 100%) !important;
+    border: 1px solid #e5d5ed !important;
+    border-radius: 16px !important;
+    box-shadow: 0 4px 14px rgba(118, 86, 199, 0.08) !important;
+}
+.insights-cards > .insight-card:hover {
+    box-shadow: 0 7px 20px rgba(118, 86, 199, 0.14) !important;
+    transform: translateY(-2px);
+    transition: all 0.2s ease;
+}/* Analytics and Instagram Insights - match Dashboard metric backgrounds */
+/* Backgrounds only; do not change card dimensions or layout */
+.insights-cards > .insight-card:nth-child(8n + 1),
+.instagram-stat-grid > *:nth-child(8n + 1),
+.instagram-stat:nth-child(8n + 1) {
+    background: linear-gradient(120deg, #7136D9, #A855F7) !important;
+}
+.insights-cards > .insight-card:nth-child(8n + 2),
+.instagram-stat-grid > *:nth-child(8n + 2),
+.instagram-stat:nth-child(8n + 2) {
+    background: linear-gradient(120deg, #07865F, #10B981) !important;
+}
+.insights-cards > .insight-card:nth-child(8n + 3),
+.instagram-stat-grid > *:nth-child(8n + 3),
+.instagram-stat:nth-child(8n + 3) {
+    background: linear-gradient(120deg, #2458C5, #4285F4) !important;
+}
+.insights-cards > .insight-card:nth-child(8n + 4),
+.instagram-stat-grid > *:nth-child(8n + 4),
+.instagram-stat:nth-child(8n + 4) {
+    background: linear-gradient(120deg, #087EAA, #16B8D4) !important;
+}
+.insights-cards > .insight-card:nth-child(8n + 5),
+.instagram-stat-grid > *:nth-child(8n + 5),
+.instagram-stat:nth-child(8n + 5) {
+    background: linear-gradient(120deg, #C27813, #F0A52D) !important;
+}
+.insights-cards > .insight-card:nth-child(8n + 6),
+.instagram-stat-grid > *:nth-child(8n + 6),
+.instagram-stat:nth-child(8n + 6) {
+    background: linear-gradient(120deg, #C52D65, #F0528C) !important;
+}
+.insights-cards > .insight-card:nth-child(8n + 7),
+.instagram-stat-grid > *:nth-child(8n + 7),
+.instagram-stat:nth-child(8n + 7) {
+    background: linear-gradient(120deg, #3347A9, #6878E8) !important;
+}
+.insights-cards > .insight-card:nth-child(8n + 8),
+.instagram-stat-grid > *:nth-child(8n + 8),
+.instagram-stat:nth-child(8n + 8) {
+    background: linear-gradient(120deg, #8737A9, #C052CE) !important;
+}
+/* Keep metric text readable on coloured backgrounds */
+.insights-cards > .insight-card b,
+.insights-cards > .insight-card small,
+.insights-cards > .insight-card .summary-trend,
+.instagram-stat-grid > * b,
+.instagram-stat-grid > * small,
+.instagram-stat strong,
+.instagram-stat small {
+    color: #FFFFFF !important;
+}
+.insights-cards > .insight-card .insight-icon,
+.instagram-stat-grid > * .insight-icon,
+.instagram-stat .insight-icon {
+    background: rgba(255,255,255,0.18) !important;
+    color: #FFFFFF !important;
+}
+/* Performance Mix proportional donut fix */
+.donut-segment {
+    stroke-linecap: butt !important;
+}
+.donut-track {
+    fill: none;
+    stroke: #eee8f4;
+    stroke-width: 15;
+}
+/* =====================================
+   ENGAGEMENT CARDS - PURPLE PINK THEME
+   ===================================== */
+.engagement-card .engagement-metrics > div {
+    background: linear-gradient(
+        135deg,
+        #F3E8FF 0%,
+        #FCE7F3 100%
+    ) !important;
+    color: #54246F !important;
+    border: 1px solid #E9C8F5 !important;
+    border-radius: 14px !important;
+    opacity: 1 !important;
+    box-shadow: 0 3px 12px rgba(150, 80, 180, 0.08) !important;
+}
+/* All text and numbers */
+.engagement-card .engagement-metrics > div * {
+    color: #54246F !important;
+    opacity: 1 !important;
+}
+/* Symbols and SVG icons */
+.engagement-card .engagement-metrics svg {
+    stroke: #A13C9B !important;
+    fill: none !important;
+    opacity: 1 !important;
+}
+/* Icon visibility */
+.engagement-card .engagement-metrics .icon {
+    color: #A13C9B !important;
+    opacity: 1 !important;
+}
+/* Engagement cards - Match Instagram Insights Views color */
+.insights-grid > .engagement-card .engagement-metrics > div {
+    background: linear-gradient(120deg, #7136D9, #A855F7) !important;
+    border: 1px solid #A855F7 !important;
+    border-radius: 14px !important;
+    color: #FFFFFF !important;
+    box-shadow: 0 4px 14px rgba(113, 54, 217, 0.16) !important;
+}
+/* Text and numbers */
+.insights-grid > .engagement-card .engagement-metrics > div,
+.insights-grid > .engagement-card .engagement-metrics > div * {
+    color: #FFFFFF !important;
+    opacity: 1 !important;
+}
+/* Symbols and icons */
+.insights-grid > .engagement-card .engagement-metrics svg {
+    color: #FFFFFF !important;
+    stroke: #FFFFFF !important;
+    fill: none !important;
+    opacity: 1 !important;
+}
+/* Icon backgrounds */
+.insights-grid > .engagement-card .engagement-metrics .icon {
+    color: #FFFFFF !important;
+    background: rgba(255,255,255,0.18) !important;
+}
+/* Engagement cards - Match Sidebar Purple Theme */
+.insights-grid > .engagement-card .engagement-metrics > div {
+    background: linear-gradient(
+        160deg,
+        #7136D9 0%,
+        #873FE0 55%,
+        #A855F7 100%
+    ) !important;
+    border: 1px solid #A855F7 !important;
+    border-radius: 14px !important;
+    color: #FFFFFF !important;
+    box-shadow: 0 4px 14px rgba(113,54,217,0.18) !important;
+}
+/* Text and numbers */
+.insights-grid > .engagement-card .engagement-metrics > div * {
+    color: #FFFFFF !important;
+    opacity: 1 !important;
+}
+/* Icons and symbols */
+.insights-grid > .engagement-card .engagement-metrics svg {
+    color: #FFFFFF !important;
+    stroke: #FFFFFF !important;
+    fill: none !important;
+}
+/* Icon backgrounds */
+.insights-grid > .engagement-card .engagement-metrics .icon {
+    background: rgba(255,255,255,0.18) !important;
+    color: #FFFFFF !important;
+}
+/* Engagement Cards - Rose Pink + Light Purple */
+.summary-grid .summary-card:nth-child(1) { background: #F4E5FA !important; border-color: #E8B4D8 !important; }
+.summary-grid .summary-card:nth-child(2) { background: #FCE8F3 !important; border-color: #E8B4D8 !important; }
+.summary-grid .summary-card:nth-child(3) { background: #EDE5FA !important; border-color: #DDB5E8 !important; }
+.summary-grid .summary-card:nth-child(4) { background: #F3E8FA !important; border-color: #D8B8EA !important; }
+.summary-grid .summary-card:nth-child(5) { background: #FCE7F3 !important; border-color: #E8B4D8 !important; }
+.summary-grid .summary-card:nth-child(6) { background: #EEE5FA !important; border-color: #D9B8F5 !important; }
+.summary-grid .summary-card:nth-child(7) { background: #F5E5F5 !important; border-color: #E5B5E8 !important; }
+/* Engagement Cards - Soft Lavender */
+.summary-grid .summary-card {
+    background: #D8B4FE !important;
+    border: 1px solid #C4A1F5 !important;
+}
+.summary-grid .summary-card .summary-icon {
+    background: #C4A1F5 !important;
+    color: #5B21B6 !important;
+}
+.summary-grid .summary-card b,
+.summary-grid .summary-card strong {
+    color: #3B2363 !important;
+}
+/* ==================================================
+   TRENDPILOT - UNIFIED METRIC CARD BACKGROUND THEME
+   Soft Lavender: #D8B4FE
+   Background only - preserve text, numbers and icons
+   ================================================== */
+:is(
+    .summary-card,
+    .metric-card,
+    .stat-card,
+    .kpi-card,
+    .insight-card,
+    .insight-metric-card,
+    .engagement-card,
+    .metric-tile,
+    .analytics-card
+) {
+    background: #D8B4FE !important;
+    background-color: #D8B4FE !important;
+}
+/* RESTORE OLD DASHBOARD METRIC COLORS ONLY */
+.summary-grid .summary-card:nth-child(1) { background: #F4E5FA !important; border-color: #E8B4D8 !important; }
+.summary-grid .summary-card:nth-child(2) { background: #FCE8F3 !important; border-color: #E8B4D8 !important; }
+.summary-grid .summary-card:nth-child(3) { background: #EDE5FA !important; border-color: #DDB5E8 !important; }
+.summary-grid .summary-card:nth-child(4) { background: #F3E8FA !important; border-color: #D8B8EA !important; }
+.summary-grid .summary-card:nth-child(5) { background: #FCE7F3 !important; border-color: #E8B4D8 !important; }
+.summary-grid .summary-card:nth-child(6) { background: #EEE5FA !important; border-color: #D9B8F5 !important; }
+.summary-grid .summary-card:nth-child(7) { background: #F5E5F5 !important; border-color: #E5B5E8 !important; }
+/* RESTORE ORIGINAL DASHBOARD METRIC COLOR VARIANTS */
+.summary-grid > .summary-card.purple {
+    background: #F3E8FF !important;
+    border-color: #D8B4FE !important;
+}
+.summary-grid > .summary-card.green {
+    background: #DCFCE7 !important;
+    border-color: #86EFAC !important;
+}
+.summary-grid > .summary-card.blue {
+    background: #DBEAFE !important;
+    border-color: #93C5FD !important;
+}
+.summary-grid > .summary-card.engagement {
+    background: #FCE7F3 !important;
+    border-color: #F9A8D4 !important;
+}
+.summary-grid > .summary-card.Red,
+.summary-grid > .summary-card.red {
+    background: #FEE2E2 !important;
+    border-color: #FCA5A5 !important;
+}
+.summary-grid > .summary-card.pink {
+    background: #FCE7F3 !important;
+    border-color: #F9A8D4 !important;
+}
+/* FINAL DASHBOARD COLOR ORDER FIX */
+.summary-grid > .summary-card.purple { background: #F3E8FF !important; }
+.summary-grid > .summary-card.green { background: #DCFCE7 !important; }
+.summary-grid > .summary-card.blue { background: #DBEAFE !important; }
+.summary-grid > .summary-card.engagement { background: #FCE7F3 !important; }
+.summary-grid > .summary-card.Red,
+.summary-grid > .summary-card.red { background: #FEE2E2 !important; }
+.summary-grid > .summary-card {
+    background-image: none !important;
+}
+/* DASHBOARD - CORRECT DARK/LIGHT COLOR ORDER */
+.summary-grid > .summary-card.purple {
+    background: linear-gradient(145deg,#8B5CF6,#6D28D9) !important;
+}
+.summary-grid > .summary-card.green {
+    background: linear-gradient(145deg,#22C55E,#15803D) !important;
+}
+.summary-grid > .summary-card.blue {
+    background: linear-gradient(145deg,#3B82F6,#1D4ED8) !important;
+}
+.summary-grid > .summary-card.engagement {
+    background: linear-gradient(145deg,#EC4899,#BE185D) !important;
+}
+.summary-grid > .summary-card.Red,
+.summary-grid > .summary-card.red {
+    background: linear-gradient(145deg,#EF4444,#B91C1C) !important;
+}
+/* DASHBOARD METRICS - WHITE TEXT AND ICONS */
+.summary-grid > .summary-card,
+.summary-grid > .summary-card *,
+.summary-grid > .summary-card .summary-icon,
+.summary-grid > .summary-card .summary-icon svg {
+    color: #FFFFFF !important;
+    fill: #FFFFFF !important;
+    stroke: #FFFFFF !important;
+    opacity: 1 !important;
+}
+.summary-grid > .summary-card b,
+.summary-grid > .summary-card small,
+.summary-grid > .summary-card .summary-trend {
+    color: #FFFFFF !important;
+}
+/* PREMIUM CLASSY DASHBOARD METRICS */
+.summary-grid > .summary-card {
+    border: 1px solid rgba(255,255,255,0.22) !important;
+    border-radius: 18px !important;
+    box-shadow: 0 7px 20px rgba(40,20,70,0.13) !important;
+    transition: transform .2s ease, box-shadow .2s ease !important;
+    color: #FFFFFF !important;
+}
+.summary-grid > .summary-card.purple {
+    background: linear-gradient(135deg,#7041C6,#925FE0) !important;
+}
+.summary-grid > .summary-card.green {
+    background: linear-gradient(135deg,#087F65,#16A085) !important;
+}
+.summary-grid > .summary-card.Red,
+.summary-grid > .summary-card.red {
+    background: linear-gradient(135deg,#B83245,#E05263) !important;
+}
+.summary-grid > .summary-card.blue {
+    background: linear-gradient(135deg,#2456A6,#397FE0) !important;
+}
+.summary-grid > .summary-card.engagement {
+    background: linear-gradient(135deg,#B52D72,#DE5594) !important;
+}
+.summary-grid > .summary-card b,
+.summary-grid > .summary-card small,
+.summary-grid > .summary-card .summary-trend {
+    color: #FFFFFF !important;
+}
+.summary-grid > .summary-card .summary-icon {
+    background: rgba(255,255,255,0.20) !important;
+    border: 1px solid rgba(255,255,255,0.35) !important;
+    border-radius: 13px !important;
+    color: #FFFFFF !important;
+}
+.summary-grid > .summary-card .summary-icon * {
+    color: #FFFFFF !important;
+    stroke: #FFFFFF !important;
+}
+.summary-grid > .summary-card:hover {
+    transform: translateY(-3px) !important;
+    box-shadow: 0 11px 25px rgba(40,20,70,0.19) !important;
+}
+/* TRENDPILOT - PREMIUM ROYAL PURPLE DASHBOARD */
+.summary-grid > .summary-card {
+    background: linear-gradient(135deg, #7041C6 0%, #925FE0 100%) !important;
+    background-image: linear-gradient(135deg, #7041C6 0%, #925FE0 100%) !important;
+    border: 1px solid rgba(255,255,255,0.25) !important;
+    border-radius: 16px !important;
+    box-shadow: 0 6px 18px rgba(112,65,198,0.20) !important;
+    color: #FFFFFF !important;
+}
+.summary-grid > .summary-card *,
+.summary-grid > .summary-card b,
+.summary-grid > .summary-card small,
+.summary-grid > .summary-card .summary-trend {
+    color: #FFFFFF !important;
+    opacity: 1 !important;
+}
+.summary-grid > .summary-card .summary-icon {
+    background: rgba(255,255,255,0.20) !important;
+    border: 1px solid rgba(255,255,255,0.30) !important;
+    color: #FFFFFF !important;
+}
+.summary-grid > .summary-card .summary-icon svg {
+    stroke: #FFFFFF !important;
+    fill: none !important;
+}
+.summary-grid > .summary-card:hover {
+    box-shadow: 0 9px 24px rgba(112,65,198,0.28) !important;
+}
