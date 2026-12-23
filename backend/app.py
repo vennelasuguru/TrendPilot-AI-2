@@ -147,6 +147,7 @@ MEDIA_MIGRATION_TOKEN = os.getenv("MEDIA_MIGRATION_TOKEN", "")
 
 DAILY_IMAGE_LIMIT = 15
 REEL_IMAGE_COUNT = 4
+REEL_MIN_IMAGE_COUNT = 3
 REEL_DAILY_TARGET = max(0, min(3, int(os.getenv("REEL_DAILY_TARGET", "3"))))
 TREND_DISCOVERY_INTERVAL_MINUTES = max(1, int(os.getenv("TREND_DISCOVERY_INTERVAL_MINUTES", "10")))
 SUGGESTED_POST_TARGET = max(
@@ -4246,7 +4247,7 @@ def _reel_generation_status() -> tuple[bool, str]:
         return False, "Install FFmpeg and FFprobe or configure FFMPEG_PATH to generate Reel videos."
     if not reel_tools.offline_voiceover_available():
         return False, "Install local Windows speech support or an FFmpeg build with the Flite voice filter."
-    return True, "Local Reel rendering is ready. It animates four FLUX images with FFmpeg and adds offline narration, subtitles, and audio; it does not generate AI video frames."
+    return True, "Local Reel rendering is ready. It animates three or four FLUX images with FFmpeg and adds offline narration, subtitles, and audio; it does not generate AI video frames."
 
 
 def _reel_provider_is_renderable(provider: str | None) -> bool:
@@ -4294,8 +4295,8 @@ def _generate_reel_artifacts(user_id: str, reel_id: int, topic: str, source_cont
     assets = reel_tools.generate_reel_assets(topic, source_context)
     scenes = list(assets.get("scenes") or [])
     generated_images = 0
-    if len(scenes) != REEL_IMAGE_COUNT:
-        raise RuntimeError("A Reel must have exactly four unique image scenes.")
+    if not REEL_MIN_IMAGE_COUNT <= len(scenes) <= REEL_IMAGE_COUNT:
+        raise RuntimeError("A Reel needs three or four complete image scenes; generation will retry.")
     scenes = scenes[:REEL_IMAGE_COUNT]
     # A retry reuses each successfully persisted FLUX image. This keeps one
     # failed render from paying for images that were already generated.
@@ -4316,8 +4317,7 @@ def _generate_reel_artifacts(user_id: str, reel_id: int, topic: str, source_cont
                     pass
             if prior_path.is_file() and prior_path.stat().st_size >= 128:
                 scene["image_path"] = str(prior_path)
-    missing_images = sum(not Path(scene.get("image_path") or "").is_file()
-                         or Path(scene.get("image_path") or "").stat().st_size < 128 for scene in scenes)
+    missing_images = sum(not _post_image_is_valid(scene.get("image_path")) for scene in scenes)
     reel_date = now().astimezone(ZoneInfo("UTC")).date().isoformat()
     reel_usage_owner = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip() or "shared-cloudflare-account"
     with connect() as c:
@@ -4356,31 +4356,42 @@ def _generate_reel_artifacts(user_id: str, reel_id: int, topic: str, source_cont
             for index, scene in enumerate(scenes):
                 existing_image = Path(scene.get("image_path") or "")
                 if existing_image.is_file() and existing_image.stat().st_size >= 128:
+                    scene_signatures.add(hashlib.sha256(existing_image.read_bytes()).hexdigest())
                     continue
                 prompt = str(scene.get("image_prompt") or scene.get("description") or topic)
                 with connect() as c:
                     c.execute("UPDATE reel_suggestions SET updated_at=? WHERE id=? AND owner_user_id=? AND status='processing'",
                               (now().isoformat(), reel_id, user_id))
-                try:
-                    image_path = Path(create_reel_image(prompt, topic))
-                    if not _post_image_is_valid(image_path):
-                        raise RuntimeError("FLUX returned an invalid Reel image.")
-                    signature = hashlib.sha256(image_path.read_bytes()).hexdigest()
-                    if signature in scene_signatures:
-                        raise RuntimeError("Cloudflare returned a duplicate Reel scene image.")
-                    scene_signatures.add(signature)
-                    saved_image = folder / f"scene-{index + 1}{image_path.suffix or '.jpg'}"
-                    shutil.copy2(image_path, saved_image)
-                    media_storage.store_file(saved_image, OUTPUTS)
-                    scene["image_path"] = str(saved_image.resolve())
-                    generated_images += 1
-                    with connect() as c:
-                        c.execute("UPDATE reel_suggestions SET scenes_json=?,generated_images=?,updated_at=? WHERE id=? AND owner_user_id=? AND status='processing'",
-                                  (json.dumps(scenes), generated_images, now().isoformat(), reel_id, user_id))
-                except Exception:
-                    raise
-            if generated_images != REEL_IMAGE_COUNT:
-                raise RuntimeError("Exactly four topic-specific FLUX images are required for a Reel.")
+                image_path = None
+                last_image_error = None
+                for image_attempt in range(3):
+                    try:
+                        image_path = Path(create_reel_image(prompt, topic))
+                        if not _post_image_is_valid(image_path):
+                            raise RuntimeError("FLUX returned an invalid Reel image.")
+                        signature = hashlib.sha256(image_path.read_bytes()).hexdigest()
+                        if signature in scene_signatures:
+                            raise RuntimeError("Cloudflare returned a duplicate Reel scene image.")
+                        scene_signatures.add(signature)
+                        break
+                    except Exception as exc:
+                        last_image_error = exc
+                        if getattr(exc, "permanent", False) or image_attempt == 2:
+                            raise
+                        time.sleep(2 ** image_attempt)
+                if image_path is None:
+                    raise RuntimeError(f"FLUX could not generate scene {index + 1}: {last_image_error}")
+                saved_image = folder / f"scene-{index + 1}{image_path.suffix or '.jpg'}"
+                shutil.copy2(image_path, saved_image)
+                media_storage.store_file(saved_image, OUTPUTS)
+                scene["image_path"] = str(saved_image.resolve())
+                generated_images += 1
+                with connect() as c:
+                    c.execute("UPDATE reel_suggestions SET scenes_json=?,generated_images=?,updated_at=? WHERE id=? AND owner_user_id=? AND status='processing'",
+                              (json.dumps(scenes), generated_images, now().isoformat(), reel_id, user_id))
+            ready_images = sum(_post_image_is_valid(scene.get("image_path")) for scene in scenes)
+            if ready_images < REEL_MIN_IMAGE_COUNT or ready_images != len(scenes):
+                raise RuntimeError(f"Only {ready_images} of {len(scenes)} Reel images are valid; at least three are required. Generation will retry.")
             with connect() as c:
                 c.execute("UPDATE reel_suggestions SET scenes_json=?,updated_at=? WHERE id=? AND owner_user_id=?",
                           (json.dumps(scenes), now().isoformat(), reel_id, user_id))
@@ -4450,19 +4461,25 @@ def _start_reel_worker(user_id: str, trend: dict, reel_id: int):
             trend = {**trend, "summary": context_row["source_context"] or ""}
     job = (str(user_id), topic_key(trend.get("topic", "")))
     with _reel_job_lock:
-        # Four sequential FLUX calls plus FFmpeg are safe on the supported 8 GB laptop.
+        # Up to four sequential FLUX calls plus FFmpeg are safe on the supported 8 GB laptop.
         if job in _reel_jobs or _reel_jobs:
             return False
         _reel_jobs.add(job)
 
-    with connect() as c:
-        claimed = c.execute(
-            "UPDATE reel_suggestions SET status='processing',error=NULL,next_retry_at=NULL,"
-            "generation_attempts=generation_attempts+1,updated_at=? "
-            "WHERE id=? AND owner_user_id=? AND status IN ('trend_discovered','failed','rejected','awaiting_video') "
-            "AND generation_attempts<?",
-            (now().isoformat(), reel_id, user_id, REEL_MAX_GENERATION_ATTEMPTS),
-        )
+    try:
+        with connect() as c:
+            claimed = c.execute(
+                "UPDATE reel_suggestions SET status='processing',error=NULL,next_retry_at=NULL,"
+                "generation_attempts=generation_attempts+1,updated_at=? "
+                "WHERE id=? AND owner_user_id=? AND status IN ('trend_discovered','failed','rejected','awaiting_video') "
+                "AND generation_attempts<?",
+                (now().isoformat(), reel_id, user_id, REEL_MAX_GENERATION_ATTEMPTS),
+            )
+    except Exception:
+        with _reel_job_lock:
+            _reel_jobs.discard(job)
+        logger.exception("Reel worker database claim failed for Reel %s", reel_id)
+        return False
     if claimed.rowcount != 1:
         with _reel_job_lock:
             _reel_jobs.discard(job)
@@ -4479,17 +4496,22 @@ def _start_reel_worker(user_id: str, trend: dict, reel_id: int):
                 raise RuntimeError("Reel rendering did not pass final MP4 validation.")
         except Exception as exc:
             permanent_provider_error = bool(getattr(exc, "permanent", False))
-            quota_exhausted = str(getattr(exc, "provider_code", "")) == "3036"
+            quota_exhausted = str(getattr(exc, "provider_code", "")) in ("3036", "4006")
             with connect() as c:
                 row = c.execute("SELECT generation_attempts FROM reel_suggestions WHERE id=? AND owner_user_id=?",
                                 (reel_id, user_id)).fetchone()
                 attempts = int(row["generation_attempts"] or 1) if row else REEL_MAX_GENERATION_ATTEMPTS
                 retry_at = None
-                if attempts < REEL_MAX_GENERATION_ATTEMPTS and not permanent_provider_error:
+                if quota_exhausted:
+                    retry_at = (now() + timedelta(hours=24)).isoformat()
+                    c.execute("UPDATE reel_suggestions SET status='failed',error=?,next_retry_at=?,generation_attempts=0,updated_at=? WHERE id=? AND owner_user_id=? AND status!='ready_for_review'",
+                              (str(exc), retry_at, now().isoformat(), reel_id, user_id))
+                elif attempts < REEL_MAX_GENERATION_ATTEMPTS and not permanent_provider_error:
                     delay = min(60 * (2 ** max(0, attempts - 1)), 15 * 60)
                     retry_at = (now() + timedelta(seconds=delay)).isoformat()
-                c.execute("UPDATE reel_suggestions SET status='failed',error=?,next_retry_at=?,updated_at=? WHERE id=? AND owner_user_id=? AND status!='ready_for_review'",
-                          (str(exc), retry_at, now().isoformat(), reel_id, user_id))
+                if not quota_exhausted:
+                    c.execute("UPDATE reel_suggestions SET status='failed',error=?,next_retry_at=?,updated_at=? WHERE id=? AND owner_user_id=? AND status!='ready_for_review'",
+                              (str(exc), retry_at, now().isoformat(), reel_id, user_id))
             log("reel_generation_error", f"Reel #{reel_id}: {exc}", user_id)
         finally:
             with _reel_job_lock:
@@ -4498,7 +4520,23 @@ def _start_reel_worker(user_id: str, trend: dict, reel_id: int):
                 threading.Thread(target=generate_daily_reel_suggestions,
                                  name="reel-generation-continuation", daemon=True).start()
 
-    threading.Thread(target=worker, name=f"reel-generation-{reel_id}", daemon=True).start()
+    try:
+        threading.Thread(target=worker, name=f"reel-generation-{reel_id}", daemon=True).start()
+    except Exception as exc:
+        with _reel_job_lock:
+            _reel_jobs.discard(job)
+        retry_at = (now() + timedelta(seconds=60)).isoformat()
+        try:
+            with connect() as c:
+                c.execute(
+                    "UPDATE reel_suggestions SET status='failed',error=?,next_retry_at=?,updated_at=? "
+                    "WHERE id=? AND owner_user_id=? AND status='processing'",
+                    (f"Reel worker could not start: {exc}", retry_at, now().isoformat(), reel_id, user_id),
+                )
+        except Exception:
+            logger.exception("Could not persist failed Reel worker startup for Reel %s", reel_id)
+        logger.exception("Reel worker thread failed to start for Reel %s", reel_id)
+        return False
     return True
 
 

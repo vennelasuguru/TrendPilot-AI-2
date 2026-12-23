@@ -112,12 +112,22 @@ def generate_reel_assets(topic: str, source: str = "") -> dict:
 Topic/headline: {topic}
 Article summary or source context: {source or 'No article summary supplied. Explain only established background and do not invent announcement details.'}
 Return JSON only with keys narration, scenes, caption, hashtags. narration must be 110-170 spoken words, structured as a direct explanatory introduction, specific details and practical example, and meaningful conclusion. Explain what the topic is, how it works or what changed, who it affects, and a concrete real-world implication. Use only facts supported by the supplied context or well-established background. Distinguish unknown details; never invent figures, dates, product capabilities, or outcomes. Do not repeat the headline as the script. Never ask questions or use rhetorical hooks, including questions ending in '?'. Use direct explanatory statements only.
-scenes must be an array of exactly four objects with keys description, image_prompt, on_screen_text. Each scene should illustrate a different part of the complete narration in sequence, with specific relevant visual subjects; no generic laptop filler, text, logos, or unrelated imagery. on_screen_text is a concise factual subtitle-like phrase, not a question. caption must summarize this story accurately and hashtags must be an array of 4-8 relevant strings without #. Return valid JSON only."""
+scenes must be an array of three or four objects with keys description, image_prompt, on_screen_text. Each scene should illustrate a different part of the complete narration in sequence, with specific relevant visual subjects; no generic laptop filler, text, logos, or unrelated imagery. Use four scenes when the story supports four distinct visuals, otherwise use three. on_screen_text is a concise factual subtitle-like phrase, not a question. caption must summarize this story accurately and hashtags must be an array of 4-8 relevant strings without #. Return valid JSON only."""
     try:
-        response = requests.post(endpoint, headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                                 json={"model": model, "temperature": 0.35, "response_format": {"type": "json_object"},
-                                       "messages": [{"role": "system", "content": "You are a careful technology explainer. Follow the supplied evidence and never fabricate facts."},
-                                                    {"role": "user", "content": prompt}]}, timeout=90)
+        request_data = {"model": model, "temperature": 0.35, "response_format": {"type": "json_object"},
+                        "messages": [{"role": "system", "content": "You are a careful technology explainer. Follow the supplied evidence and never fabricate facts."},
+                                     {"role": "user", "content": prompt}]}
+        for attempt in range(3):
+            response = requests.post(endpoint, headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                                     json=request_data, timeout=90)
+            if response.status_code not in (429, 500, 502, 503, 504) or attempt == 2:
+                break
+            retry_after = response.headers.get("Retry-After", "")
+            try:
+                delay = min(8.0, max(0.0, float(retry_after)))
+            except (TypeError, ValueError):
+                delay = float(2 ** attempt)
+            time.sleep(delay)
         response.raise_for_status()
         data = json.loads(response.json()["choices"][0]["message"]["content"])
     except (requests.RequestException, ValueError, KeyError, TypeError, IndexError) as exc:
@@ -126,8 +136,8 @@ scenes must be an array of exactly four objects with keys description, image_pro
     if "?" in narration or len(re.findall(r"\b[\w'-]+\b", narration)) < 80:
         raise RuntimeError("AI returned narration that is too short or contains a question; Reel generation was stopped.")
     scenes = data.get("scenes")
-    if not isinstance(scenes, list) or len(scenes) != 4 or any(not isinstance(scene, dict) or not scene.get("image_prompt") or not scene.get("description") for scene in scenes):
-        raise RuntimeError("AI returned an incomplete four-scene plan; Reel generation was stopped.")
+    if not isinstance(scenes, list) or not 3 <= len(scenes) <= 4 or any(not isinstance(scene, dict) or not scene.get("image_prompt") or not scene.get("description") for scene in scenes):
+        raise RuntimeError("AI returned fewer than three or more than four complete Reel scenes; generation will retry.")
     if re.search(r"\?", " ".join(str(scene.get("on_screen_text", "")) for scene in scenes)):
         raise RuntimeError("AI returned a question in scene text; Reel generation was stopped.")
     words = re.findall(r"[\w]+", topic, flags=re.UNICODE)
@@ -147,7 +157,7 @@ scenes must be an array of exactly four objects with keys description, image_pro
         "hook": topic[:70],
         "narration": narration,
         "scenes": scenes,
-        "video_prompt": f"Four original FLUX editorial images and local animated composition about: {topic}",
+        "video_prompt": f"{len(scenes)} original FLUX editorial images and local animated composition about: {topic}",
         "caption": str(data.get("caption") or topic).strip(),
         "hashtags": [str(tag).lstrip("#").strip() for tag in data.get("hashtags", hashtags) if str(tag).strip()],
     }
@@ -434,10 +444,10 @@ def render_scene_card(topic: str, scene: dict, index: int, output_path: str | Pa
 
 def create_motion_video(topic: str, scenes: list[dict], output_path: str | Path,
                         duration: float = DEFAULT_REEL_SECONDS) -> Path:
-    """Animate four FLUX images across the requested Reel duration."""
+    """Animate three or four FLUX images across the requested Reel duration."""
     ffmpeg, _ = ffmpeg_tools()
-    if len(scenes) != 4:
-        raise ValueError("A Reel must contain exactly four topic-specific image scenes.")
+    if not 3 <= len(scenes) <= 4:
+        raise ValueError("A Reel needs three or four topic-specific image scenes.")
     duration = max(0.1, float(duration))
     images = [Path(scene.get("image_path") or "") for scene in scenes]
     invalid = [str(path) for path in images if not path.is_file() or path.stat().st_size < 128]

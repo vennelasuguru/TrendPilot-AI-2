@@ -1095,32 +1095,24 @@ function renderPosts() {
   const statusFilters = window.TrendPilotPostStatus;
   if (!statusFilters.filters.includes(state.postsFilter)) state.postsFilter = "all";
   const selected = statusFilters.filter(posts, state.postsFilter);
-  const filtered = selected.filter(p=>!state.search || `${p.topic||""} ${p.caption||""}`.toLowerCase().includes(state.search));
-  $("app-content").innerHTML = `${pageHeader("Posts","Manage generated and published Instagram posts")}<section class="posts-page-toolbar"><div>${statusFilters.filters.map(s=>`<button class="${state.postsFilter===s?"active":""}" onclick="setPostsFilter('${s}')">${statusFilters.labels[s]}</button>`).join("")}</div><div><button onclick="document.getElementById('generated-image-zip').click()">Import image ZIP</button><input id="generated-image-zip" type="file" accept=".zip,application/zip" hidden onchange="importGeneratedImageZip(this)"><input id="posts-search" type="search" placeholder="Search posts..." value="${esc(state.search)}" oninput="updatePostsSearch(this.value,this.selectionStart)"></div></section><section class="posts-management-grid">${filtered.length?filtered.map(p=>{
-    let actions = "";
+  const filtered = selected.filter(p=>!state.search || `${p.topic||""} ${p.caption||""} ${(p.hashtags||[]).join(" ")}`.toLowerCase().includes(state.search));
+  const counts = Object.fromEntries(statusFilters.filters.map(filter => [
+    filter,
+    filter === "all" ? statusFilters.filter(posts, "all").length : statusFilters.filter(posts, filter).length,
+  ]));
+  $("app-content").innerHTML = `${pageHeader("Posts","Manage your generated and published Instagram posts")}<section class="posts-page-toolbar posts-page-toolbar-reference"><div class="posts-status-tabs">${statusFilters.filters.map(s=>`<button class="${state.postsFilter===s?"active":""}" aria-pressed="${state.postsFilter===s}" onclick="setPostsFilter('${s}')">${statusFilters.labels[s]} <span>${counts[s]}</span></button>`).join("")}</div><div class="posts-tools"><input id="posts-search" type="search" placeholder="Search posts..." value="${esc(state.search)}" oninput="updatePostsSearch(this.value,this.selectionStart)"><button class="posts-import-action" onclick="document.getElementById('generated-image-zip').click()">Import</button><input id="generated-image-zip" type="file" accept=".zip,application/zip" hidden onchange="importGeneratedImageZip(this)"></div></section><section class="posts-management-grid posts-image-grid">${filtered.length?filtered.map(p=>{
+    let actions = `<button class="post-preview-action" data-post-id="${esc(String(p.id))}" onclick="previewPost(this.dataset.postId)">Preview</button>`;
     const busy = state.postsBusy.has(p.id);
-    if (p.status==="pending_approval") actions=`<button class="secondary" onclick="previewGeneratedPost(${p.id})">Preview</button><button class="secondary" onclick="editGeneratedPost(${p.id})">Edit</button><button class="secondary" ${busy?"disabled":""} onclick="regenerateDraft(${p.id})">${busy?"Regenerating…":"Regenerate image and caption"}</button><button class="approve-action" onclick="approveDraft(${p.id})">Approve &amp; Schedule</button><button class="reject-action" onclick="rejectPost(${p.id})">Reject</button>`;
-    else if (p.status==="scheduled" || p.status==="approved") actions=`<button class="approve-action" ${busy?"disabled":""} onclick="publishLocalPost(${p.id})">Post Now</button><button class="reject-action" ${busy?"disabled":""} onclick="rejectPost(${p.id})">Reject</button>`;
-    else if (p.status==="published" && !String(p.id).startsWith("instagram-")) actions=`<button class="delete-instagram-action" ${busy?"disabled":""} onclick="deleteInstagramPost('${esc(String(p.id))}')">Delete</button>`;
+    if (p.status==="pending_approval") actions+=`<button class="edit-action" onclick="editGeneratedPost(${Number(p.id)})">Edit</button><button class="approve-action" ${busy?"disabled":""} onclick="approveDraft(${Number(p.id)})">Approve</button><button class="reject-action" ${busy?"disabled":""} onclick="rejectPost(${Number(p.id)})">Reject</button>`;
+    else if (p.status==="scheduled" || p.status==="approved") actions+=`<button class="publish-action" ${busy?"disabled":""} onclick="publishLocalPost(${Number(p.id)})">Post Now</button><button class="reject-action" ${busy?"disabled":""} onclick="rejectPost(${Number(p.id)})">Reject</button>`;
+    else if (p.status==="published" && !String(p.id).startsWith("instagram-")) actions+=`<button class="delete-instagram-action" ${busy?"disabled":""} onclick="deleteInstagramPost('${esc(String(p.id))}')">Delete</button>`;
     const image = p.image_url
       ? `<img class="w-full h-full object-cover object-center" src="${esc(p.image_url)}" alt="${esc(p.topic||"Instagram post")}" loading="lazy" decoding="async" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><div class="image-fallback" hidden>Image unavailable</div>`
       : `<div class="image-fallback">Image unavailable</div>`;
-    const scheduledDate = p.scheduled_at
-      ? `<small>Scheduled: ${scheduledDateLabel(p.scheduled_at)} ${scheduledTimeLabel(p.scheduled_at)}</small>`
-      : "";
-    if (p.instagram_permalink) actions += `<a class="secondary" href="${esc(p.instagram_permalink)}" target="_blank" rel="noopener noreferrer">View on Instagram</a>`;
     const status = String(p.status || "unknown");
-    const showStatusBadge = !busy;
     const visibleStatus = busy ? (state.postActionLabels.get(p.id) || "Processing") : status;
     const statusBadge = `<span class="post-status ${esc(visibleStatus.toLowerCase().replace(/[^a-z0-9_-]/g, "-"))}" ${busy ? 'role="status" aria-live="polite"' : ""}>${busy ? '<i class="post-status-spinner" aria-hidden="true"></i>' : ""}${esc(visibleStatus.replaceAll("_"," ").replace(/\b\w/g, letter => letter.toUpperCase()))}</span>`;
-    const activityDates = [
-      p.generation_started_at && `Generation started ${dateLabel(p.generation_started_at)}`,
-      p.approved_at && `Approved ${dateLabel(p.approved_at)}`,
-      p.rejected_at && `Rejected ${dateLabel(p.rejected_at)}`,
-      p.published_at && `Published ${dateLabel(p.published_at)}`,
-      p.error && `Issue: ${p.error}`,
-    ].filter(Boolean).map(text => `<small>${esc(text)}</small>`).join("");
-    return `<article class="post-management-card">${image}<div class="post-management-body">${statusBadge}<b>${esc(p.topic||"Untitled Post")}</b><small>${esc(postCaption(p))}</small><small>${esc(p.format || "Instagram media")}</small><small>Created ${dateLabel(p.created_at)}</small>${activityDates}${scheduledDate}<div class="post-actions">${actions}</div></div></article>`;
+    return `<article class="post-management-card post-image-card"><div class="post-image-wrap">${image}${busy?statusBadge:""}</div><div class="post-actions">${actions}</div></article>`;
   }).join(""):'<div class="empty-block">No posts found.</div>'}</section>`;
 }
 
@@ -1154,21 +1146,34 @@ async function importGeneratedImageZip(input) {
   finally { input.value = ""; }
 }
 
-function previewGeneratedPost(postId) {
-  const post = (state.dashboard?.posts || []).find(item => item.id === postId);
+function previewPost(postId) {
+  const post = postsWithInstagramMedia().find(item => String(item.id) === String(postId));
   if (!post) return;
+  const details = [
+    ["Status", String(post.status || "Unknown").replaceAll("_", " ")],
+    ["Format", post.format || "Instagram media"],
+    ["Created", post.created_at ? `${dateLabel(post.created_at)} ${timeLabel(post.created_at)}` : "Unavailable"],
+    post.approved_at && ["Approved", `${dateLabel(post.approved_at)} ${timeLabel(post.approved_at)}`],
+    post.scheduled_at && ["Scheduled", `${scheduledDateLabel(post.scheduled_at)} ${scheduledTimeLabel(post.scheduled_at)}`],
+    post.published_at && ["Published", `${dateLabel(post.published_at)} ${timeLabel(post.published_at)}`],
+    post.instagram_id && ["Instagram media ID", post.instagram_id],
+  ].filter(Boolean);
+  const hashtags = (post.hashtags || []).map(tag => `#${String(tag).replace(/^#+/, "")}`).filter(tag => tag !== "#");
+  const detailRows = details.map(([label, value]) => `<div class="post-preview-detail"><small>${esc(label)}</small><span>${esc(value)}</span></div>`).join("");
   const modal = document.createElement("div");
-  modal.className = "detail-modal";
-  modal.innerHTML = `<div class="detail-backdrop" onclick="this.parentElement.remove()"></div><article class="detail-dialog"><button class="detail-close" onclick="this.closest('.detail-modal').remove()">×</button><div class="detail-dialog-grid">${post.image_url ? `<img src="${esc(post.image_url)}" alt="${esc(post.topic || "Instagram draft")}">` : `<div class="image-fallback">Image unavailable</div>`}<div><small class="dialog-label">Pending human review</small><h2>${esc(post.topic || "Instagram draft")}</h2><p>${esc(post.caption || "Caption unavailable")}</p><p>${esc((post.hashtags || []).map(tag => `#${tag}`).join(" "))}</p><button class="approve-action" onclick="this.closest('.detail-modal').remove();approveDraft(${post.id})">Approve &amp; Schedule</button></div></div></article>`;
+  modal.className = "detail-modal post-preview-modal";
+  modal.innerHTML = `<div class="detail-backdrop" onclick="this.parentElement.remove()"></div><article class="detail-dialog post-preview-dialog"><button class="detail-close" aria-label="Close preview" onclick="this.closest('.detail-modal').remove()">×</button><div class="post-preview-grid">${post.image_url ? `<img src="${esc(post.image_url)}" alt="${esc(post.topic || "Instagram post")}" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><div class="image-fallback" hidden>Image unavailable</div>` : `<div class="image-fallback">Image unavailable</div>`}<div class="post-preview-copy"><small class="dialog-label">${esc(String(post.status || "Post").replaceAll("_", " "))} post details</small><h2>${esc(post.topic || "Instagram post")}</h2><h3>Caption</h3><p class="post-preview-caption">${esc(post.caption || "Caption unavailable")}</p><h3>Hashtags</h3><p class="post-preview-hashtags">${hashtags.length ? hashtags.map(tag => esc(tag)).join(" ") : "No hashtags"}</p><div class="post-preview-details">${detailRows}</div>${post.instagram_permalink ? `<a class="dialog-link" href="${esc(post.instagram_permalink)}" target="_blank" rel="noopener noreferrer">View on Instagram</a>` : ""}</div></div></article>`;
   document.body.appendChild(modal);
 }
+
+function previewGeneratedPost(postId) { previewPost(postId); }
 
 function editGeneratedPost(postId) {
   const post = (state.dashboard?.posts || []).find(item => item.id === postId);
   if (!post || post.status !== "pending_approval") return;
   const modal = document.createElement("div");
   modal.className = "detail-modal";
-  modal.innerHTML = `<div class="detail-backdrop" onclick="this.parentElement.remove()"></div><article class="detail-dialog image-edit-dialog"><button class="detail-close" onclick="this.closest('.detail-modal').remove()">×</button><h2>Edit draft</h2><label>Topic<input id="edit-image-topic" value="${esc(post.topic || "")}"></label><label>Caption<textarea id="edit-image-caption">${esc(post.caption || "")}</textarea></label><label>Hashtags (comma separated)<input id="edit-image-hashtags" value="${esc((post.hashtags || []).join(", "))}"></label><button class="approve-action" onclick="saveGeneratedPostEdit(${post.id},this)">Save changes</button></article>`;
+  modal.innerHTML = `<div class="detail-backdrop" onclick="this.parentElement.remove()"></div><article class="detail-dialog image-edit-dialog"><button class="detail-close" onclick="this.closest('.detail-modal').remove()">×</button><h2>Edit draft</h2><label>Topic<input id="edit-image-topic" value="${esc(post.topic || "")}"></label><label>Caption<textarea id="edit-image-caption">${esc(post.caption || "")}</textarea></label><label>Hashtags (comma separated)<input id="edit-image-hashtags" value="${esc((post.hashtags || []).join(", "))}"></label><div class="post-edit-actions"><button class="approve-action" onclick="saveGeneratedPostEdit(${post.id},this)">Save changes</button><button class="regenerate-action" onclick="this.closest('.detail-modal').remove();regenerateDraft(${post.id})">Regenerate image and caption</button></div></article>`;
   document.body.appendChild(modal);
 }
 
@@ -1318,7 +1323,7 @@ function renderReelSuggestions() {
     .slice(0, 24);
   const labels = {
     trend_discovered:"Queued", prompt_ready:"Queued", awaiting_video:"Processing",
-    processing:"Processing", ready_for_review:"Awaiting approval", approved:"Approved",
+    processing:"Processing", ready_for_review:"Pending Approval", approved:"Approved",
     rejected:"Rejected", scheduled:"Scheduled", publishing:"Publishing", published:"Published", failed:"Failed"
   };
   const cards = (state.reelSuggestions || []).map(reel => {
@@ -1394,7 +1399,7 @@ function renderReelSuggestions() {
       : "";
     return `<article class="reel-card panel"><div class="reel-card-media">${preview}</div><div class="reel-card-content"><h2>${esc(reel.caption || "Instagram Reel")}</h2><small>${esc(dateLabel(reel.published_at))}</small><div class="reel-actions">${sourceLink}</div></div></article>`;
   }).join("");
-  $("app-content").innerHTML = `${pageHeader("Suggested Reels",`${dailyReelMessage} Local video output animates four generated FLUX images with FFmpeg, narration, subtitles, and audio; it is not AI-generated video.`)}${!provider.video_generation_available?`<div class="reel-provider-note"><b>Automatic Reel generation unavailable:</b> ${esc(empty)}</div>`:""}<section class="panel"><div class="section-head"><div><h2>Published Instagram Reels</h2><small>Reels and video media accessible to the connected account</small></div></div><section class="reel-suggestions-grid">${instagramReelCards || `<div class="reel-empty">${state.insightsLoading ? "Loading Instagram Reels…" : "No accessible Instagram Reels found."}</div>`}</section></section><div class="reel-status-filters" role="group" aria-label="Filter generated Reels by status">${filterButtons}</div><section class="reel-suggestions-grid">${filteredCards || `<div class="reel-empty panel">${cards.length ? `No Reels in ${selectedSection.title}.` : esc(empty)}</div>`}</section>`;
+  $("app-content").innerHTML = `${pageHeader("Suggested Reels",`${dailyReelMessage} Local video output animates three or four generated FLUX images with FFmpeg, narration, subtitles, and audio; it is not AI-generated video.`)}${!provider.video_generation_available?`<div class="reel-provider-note"><b>Automatic Reel generation unavailable:</b> ${esc(empty)}</div>`:""}<section class="panel"><div class="section-head"><div><h2>Published Instagram Reels</h2><small>Reels and video media accessible to the connected account</small></div></div><section class="reel-suggestions-grid">${instagramReelCards || `<div class="reel-empty">${state.insightsLoading ? "Loading Instagram Reels…" : "No accessible Instagram Reels found."}</div>`}</section></section><div class="reel-status-filters" role="group" aria-label="Filter generated Reels by status">${filterButtons}</div><section class="reel-suggestions-grid">${filteredCards || `<div class="reel-empty panel">${cards.length ? `No Reels in ${selectedSection.title}.` : esc(empty)}</div>`}</section>`;
 }
 
 function setReelStatusFilter(filter) {

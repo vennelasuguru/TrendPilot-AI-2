@@ -113,7 +113,7 @@ def cloudflare_flux_image(prompt, topic="", image_format="portrait"):
         f"{account_id}/ai/run/{CF_MODEL}"
     )
     response = None
-    for attempt in range(2):
+    for attempt in range(3):
         response = requests.post(
             endpoint,
             headers={"Authorization": f"Bearer {api_token}", "Content-Type": "application/json"},
@@ -123,18 +123,16 @@ def cloudflare_flux_image(prompt, topic="", image_format="portrait"):
             },
             timeout=(15, 120),
         )
-        if response.status_code != 429:
+        if response.status_code != 429 and response.status_code < 500:
             break
         code, message = _cloudflare_error(response, api_token)
-        # Classify quota only by the provider code. Error text can be stale or
-        # misleading (notably when account usage disagrees with the message).
-        if str(code) == "3036":
+        if str(code) in ("3036", "4006"):
             raise CloudflareImageGenerationError(
                 f"Cloudflare Workers AI rejected the request (HTTP {response.status_code}, provider code {code}): {message}",
-                status_code=429, permanent=True, provider_code=code,
+                status_code=response.status_code, permanent=True, provider_code=code,
             )
-        transient_capacity = str(code) == "3040" or "capacity" in message.casefold()
-        if attempt == 0 and transient_capacity:
+        transient_capacity = response.status_code == 429 or response.status_code >= 500 or str(code) == "3040" or "capacity" in message.casefold()
+        if attempt < 2 and transient_capacity:
             retry_after = response.headers.get("Retry-After", "1") if hasattr(response, "headers") else "1"
             try:
                 delay = min(30.0, max(0.0, float(retry_after)))
@@ -147,15 +145,15 @@ def cloudflare_flux_image(prompt, topic="", image_format="portrait"):
             time.sleep(delay)
             continue
         raise CloudflareImageGenerationError(
-            f"Cloudflare Workers AI request failed (HTTP 429, provider code {code}): {message}",
-            status_code=429, permanent=False, provider_code=code,
+            f"Cloudflare Workers AI request failed (HTTP {response.status_code}, provider code {code}): {message}",
+            status_code=response.status_code, permanent=False, provider_code=code,
         )
     if not response.ok:
         # Avoid response headers and request details: these can contain credentials.
         code, detail = _cloudflare_error(response, api_token)
         if response.status_code in (401, 403):
             detail = f"Cloudflare rejected the configured API token or account access; provider_response={detail}"
-        if response.status_code in (402, 403) or str(code) == "3036":
+        if response.status_code in (402, 403) or str(code) in ("3036", "4006"):
             raise CloudflareImageGenerationError(
                 f"Cloudflare image generation unavailable (HTTP {response.status_code}, provider code {code}): {detail}",
                 status_code=response.status_code,
