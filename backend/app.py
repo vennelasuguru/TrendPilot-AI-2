@@ -2939,15 +2939,24 @@ def next_schedule_slots(count, user_id, post=None):
 
     slots = []
     day_offset = 0
+    calendar_post_times = (7 * 60, 8 * 60, 9 * 60, 10 * 60 + 30,
+                           12 * 60, 13 * 60 + 30, 15 * 60, 17 * 60,
+                           19 * 60, 21 * 60)
+    use_calendar_post_times = not post or post.get("post_type") != "reel"
     horizon = max(365, max_existing_offset + count * 2 + 30)
     chooser = random.SystemRandom()
     while len(slots) < count and day_offset < horizon:
         day = (current + timedelta(days=day_offset)).date()
-        daily_target = 4 if day_offset == 0 else 3
+        daily_target = 10 if use_calendar_post_times else (4 if day_offset == 0 else 3)
         occupancy = daily_counts.get(day, 0)
         while len(slots) < count and occupancy < daily_target:
             candidates = []
-            for minute_of_day in _candidate_slot_times(day, performance):
+            candidate_times = (
+                calendar_post_times
+                if use_calendar_post_times
+                else _candidate_slot_times(day, performance)
+            )
+            for minute_of_day in candidate_times:
                 slot = datetime(
                     day.year,
                     day.month,
