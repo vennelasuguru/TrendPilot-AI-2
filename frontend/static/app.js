@@ -499,6 +499,7 @@ async function loadInsights(forceRefresh = false) {
       const insights = await api(`/api/instagram/insights?days=${state.insightsDays}&refresh=${forceRefresh}`);
       if (!state.authenticated) return;
       state.insights = insights;
+      _saveInsightsSessionCache(insights);
       setConnection(state.insights);
     } catch (error) {
       if (!state.authenticated) return;
@@ -526,6 +527,7 @@ async function loadDashboard() {
       const dashboard = await api("/api/dashboard");
       if (!state.authenticated) return;
       state.dashboard = dashboard;
+      _saveDashboardSessionCache(dashboard);
       if (previous) {
         const knownIds = new Set(previous.posts.map(post => post.id));
         const newDrafts = state.dashboard.posts.filter(
@@ -1826,6 +1828,52 @@ async function renderRoute() {
   window.scrollTo({top:0,behavior:"smooth"});
 }
 
+// --------------------------------------------------
+// SESSION-STORAGE STALE-WHILE-REVALIDATE CACHE
+// Persists the last dashboard and insights responses across navigations so
+// the page can render immediately on reload before the network responds.
+// --------------------------------------------------
+
+const DASHBOARD_CACHE_KEY = "tp_dashboard_v1";
+const INSIGHTS_CACHE_KEY_PREFIX = "tp_insights_v1_";
+const SESSION_CACHE_MAX_AGE_MS = 5 * 60 * 1000; // 5 minutes
+
+function _saveDashboardSessionCache(data) {
+  try {
+    sessionStorage.setItem(DASHBOARD_CACHE_KEY, JSON.stringify({ ts: Date.now(), data }));
+  } catch {}
+}
+
+function _restoreDashboardSessionCache() {
+  try {
+    const raw = sessionStorage.getItem(DASHBOARD_CACHE_KEY);
+    if (!raw) return;
+    const { ts, data } = JSON.parse(raw);
+    if (!data || Date.now() - ts > SESSION_CACHE_MAX_AGE_MS) return;
+    state.dashboard = data;
+  } catch {}
+}
+
+function _saveInsightsSessionCache(data) {
+  try {
+    sessionStorage.setItem(
+      INSIGHTS_CACHE_KEY_PREFIX + state.insightsDays,
+      JSON.stringify({ ts: Date.now(), data })
+    );
+  } catch {}
+}
+
+function _restoreInsightsSessionCache() {
+  try {
+    const raw = sessionStorage.getItem(INSIGHTS_CACHE_KEY_PREFIX + state.insightsDays);
+    if (!raw) return;
+    const { ts, data } = JSON.parse(raw);
+    if (!data || Date.now() - ts > SESSION_CACHE_MAX_AGE_MS) return;
+    state.insights = data;
+    setConnection(state.insights);
+  } catch {}
+}
+
 window.addEventListener("hashchange", renderRoute);
 window.addEventListener("load", async () => {
   $("instagram-login-button").addEventListener("click", async () => {
@@ -1843,12 +1891,27 @@ window.addEventListener("load", async () => {
   $("logout-button").addEventListener("click", logout);
   if (!await initializeAuth()) return;
   if (!location.hash) location.hash = "#dashboard";
-  try {
-    await loadDashboard();
-  } catch (error) {
-    if (state.authenticated) console.error(error);
-  }
+
+  // Restore any previously cached dashboard data immediately so the page
+  // renders without waiting for the network round-trip.
+  _restoreDashboardSessionCache();
+  _restoreInsightsSessionCache();
+
+  // Show the route immediately with whatever data is already in state.
   await renderRoute();
+
+  // Fetch dashboard and insights in parallel — do not block one on the other.
+  const [dashError] = await Promise.allSettled([
+    loadDashboard().catch(err => { if (state.authenticated) console.error(err); }),
+    loadInsights(),
+  ]);
+
+  // Re-render after both complete (insights may still be loading; renderDashboard
+  // handles the loading state gracefully).
+  if (state.authenticated) {
+    if (state.route === "dashboard") renderDashboard();
+    if (state.route === "insights") renderInsights();
+  }
 });
 
 setInterval(async () => {

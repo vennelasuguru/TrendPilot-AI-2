@@ -1,4 +1,4 @@
-﻿
+
 from __future__ import annotations
 
 import os
@@ -630,6 +630,40 @@ def init_db():
         ensure_column("reel_suggestions", "reservation_date", "TEXT")
         ensure_column("reel_suggestions", "reserved_images", "INTEGER NOT NULL DEFAULT 0")
         ensure_column("reel_suggestions", "generated_images", "INTEGER NOT NULL DEFAULT 0")
+
+        # Persistent per-post publishing audit log (survives dyno restarts).
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS publish_logs(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                post_id INTEGER NOT NULL,
+                owner_user_id TEXT NOT NULL,
+                event TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
+                attempt INTEGER NOT NULL DEFAULT 0,
+                ig_user_id TEXT,
+                instagram_id TEXT,
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_publish_logs_post "
+            "ON publish_logs(post_id, owner_user_id, created_at)"
+        )
+
+        # Backfill: posts approved via the approve button before this fix were
+        # stored with explicitly_scheduled=0, which blocked the scheduler.
+        # Set it to 1 for all previously approved/scheduled/published posts.
+        c.execute(
+            """
+            UPDATE posts
+            SET explicitly_scheduled=1
+            WHERE explicitly_scheduled=0
+              AND status IN ('approved','scheduled','publishing','published')
+              AND approved_at IS NOT NULL
+              AND rejected_at IS NULL
+            """
+        )
+
         # Preserve the approval invariant for legacy queued posts during migration.
         c.execute("UPDATE posts SET approved_at=COALESCE(approved_at,created_at) WHERE status IN ('approved','scheduled','publishing','published') AND rejected_at IS NULL")
         c.execute("UPDATE posts SET rejected_at=COALESCE(rejected_at,created_at) WHERE status='rejected'")
@@ -1733,8 +1767,18 @@ def disconnect_instagram_account(account_id: str, request: Request, user=Depends
             "DELETE FROM instagram_accounts WHERE user_id=?",
             (str(account["user_id"]),),
         )
-        remaining = workspace_account_rows(current_owner)
-        fallback = str(remaining[0]["user_id"]) if remaining else None
+        # Query remaining accounts within the same transaction so the DELETE
+        # above is visible and the fallback reflects the post-disconnect state.
+        remaining_rows = c.execute(
+            """
+            SELECT user_id FROM instagram_accounts
+            WHERE meta_authorization_id=?
+               OR (meta_authorization_id IS NULL AND user_id=?)
+            ORDER BY created_at, username
+            """,
+            (current_owner, current_owner),
+        ).fetchall()
+        fallback = str(remaining_rows[0]["user_id"]) if remaining_rows else None
         if fallback:
             authentication.update_session(
                 c,
@@ -1789,6 +1833,32 @@ def _log_publishing_event(event, detail, user_id):
         log(event, detail, user_id)
     except Exception:
         logger.exception("Non-fatal publishing activity log failure.")
+
+
+def _write_publish_log(post_id, owner_user_id, event, detail="", attempt=0,
+                       ig_user_id=None, instagram_id=None):
+    """Write a durable per-post publishing audit record to publish_logs."""
+    try:
+        with connect() as c:
+            c.execute(
+                """
+                INSERT INTO publish_logs(post_id, owner_user_id, event, detail,
+                                         attempt, ig_user_id, instagram_id, created_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(post_id),
+                    str(owner_user_id),
+                    str(event)[:100],
+                    str(detail)[:2000],
+                    int(attempt),
+                    str(ig_user_id) if ig_user_id else None,
+                    str(instagram_id) if instagram_id else None,
+                    now().isoformat(),
+                ),
+            )
+    except Exception:
+        logger.exception("Non-fatal publish_logs write failure for post #%s.", post_id)
 
 
 def acquire_process_lock():
@@ -2906,7 +2976,7 @@ def schedule_approved_pending():
                 if overlap:
                     continue
                 changed = c.execute(
-                    "UPDATE posts SET status='scheduled',scheduled_at=?,recommended_at=?,error=NULL "
+                    "UPDATE posts SET status='scheduled',scheduled_at=?,recommended_at=?,error=NULL,explicitly_scheduled=1 "
                     "WHERE id=? AND owner_user_id=? AND status='approved' AND scheduled_at IS NULL "
                     "AND approved_at IS NOT NULL AND rejected_at IS NULL",
                     (selected, selected, item["id"], item["owner_user_id"]),
@@ -3220,12 +3290,54 @@ def _autopilot_for_user(user_id):
 
 
 # --------------------------------------------------
+# RENDER FREE-TIER KEEP-ALIVE PING
+# --------------------------------------------------
+
+HEALTH_PING_ENABLED = os.getenv(
+    "HEALTH_PING_ENABLED", "true"
+).lower() in ("1", "true", "yes", "on")
+
+
+def keep_alive_ping():
+    """
+    Ping this service's own /api/health endpoint every 10 minutes to prevent
+    Render Free-tier dynos from sleeping between requests.  When the dyno
+    sleeps, APScheduler stops and scheduled Instagram posts are missed.
+
+    The URL is derived from PUBLIC_BASE_URL so no extra env var is needed.
+    If PUBLIC_BASE_URL is not set the job exits silently — it is never safe
+    to skip this guard on a production deployment.
+    """
+    if not HEALTH_PING_ENABLED:
+        return
+
+    base = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if not base.startswith("https://"):
+        logger.debug("keep_alive_ping: PUBLIC_BASE_URL not configured, skipping.")
+        return
+
+    url = f"{base}/api/health"
+    try:
+        resp = requests.get(url, timeout=15)
+        if resp.ok:
+            logger.debug("keep_alive_ping: %s responded %s.", url, resp.status_code)
+        else:
+            logger.warning(
+                "keep_alive_ping: %s returned unexpected status %s.", url, resp.status_code
+            )
+    except requests.RequestException as exc:
+        logger.warning("keep_alive_ping: request to %s failed: %s", url, exc)
+
+
+# --------------------------------------------------
 # APPROVED POSTS SCHEDULED PUBLISHING
 # --------------------------------------------------
 
 def publish_due():
     current = now()
-    stale_before = (current - timedelta(minutes=5)).isoformat()
+    # 15-minute stale-lock window: Render Free restarts can take 2–4 min,
+    # and we need enough headroom to avoid flipping a post to 'failed' mid-publish.
+    stale_before = (current - timedelta(minutes=15)).isoformat()
 
     with connect() as c:
         c.execute(
@@ -3261,12 +3373,12 @@ def publish_due():
               AND scheduled_at IS NOT NULL
               AND (publish_next_attempt_at IS NULL OR publish_next_attempt_at<=?)
               AND approved_at IS NOT NULL AND rejected_at IS NULL
-              AND (explicitly_scheduled=1 OR ?=1)
+              AND explicitly_scheduled=1
               AND owner_user_id IS NOT NULL
               AND (instagram_id IS NULL OR TRIM(instagram_id)='')
             ORDER BY scheduled_at ASC
             """,
-            (current.isoformat(), int(AUTO_PUBLISH)),
+            (current.isoformat(),),
         ).fetchall()
 
     for row in rows:
@@ -3281,8 +3393,22 @@ def publish_due():
             if scheduled > current:
                 continue
 
-            # Atomic claim prevents duplicate publishing
-            # across multiple processes.
+            # Log missed schedules (downtime recovery).
+            delay_seconds = (current - scheduled).total_seconds()
+            if delay_seconds > 90:
+                _log_publishing_event(
+                    "scheduled_post_late",
+                    f"Post #{row['id']} was due at {scheduled.isoformat()} "
+                    f"({int(delay_seconds // 60)} min late); publishing now.",
+                    row["owner_user_id"],
+                )
+                _write_publish_log(
+                    row["id"], row["owner_user_id"], "recovery",
+                    f"Due at {scheduled.isoformat()}, delayed {int(delay_seconds // 60)} min",
+                    attempt=int(row["publish_attempts"] or 0),
+                )
+
+            # Atomic claim prevents duplicate publishing across processes.
             with connect() as c:
                 updated = c.execute(
                     """
@@ -3292,7 +3418,7 @@ def publish_due():
                     WHERE id=? AND owner_user_id=?
                       AND status IN ('approved','scheduled')
                       AND approved_at IS NOT NULL AND rejected_at IS NULL
-                      AND (explicitly_scheduled=1 OR ?=1)
+                      AND explicitly_scheduled=1
                       AND (publish_next_attempt_at IS NULL OR publish_next_attempt_at<=?)
                       AND (instagram_id IS NULL OR TRIM(instagram_id)='')
                     """,
@@ -3300,7 +3426,6 @@ def publish_due():
                         current.isoformat(),
                         row["id"],
                         row["owner_user_id"],
-                        int(AUTO_PUBLISH),
                         current.isoformat(),
                     )
                 )
@@ -3337,6 +3462,12 @@ def publish_due():
                     if not approval or not _reel_provider_is_renderable(approval["provider"]) or approval["status"] != "publishing" or int(approval["linked_post_id"] or 0) != int(row["id"]):
                         raise RuntimeError("Reel approval is no longer active; publishing was stopped.")
                 account = _publish_account_for_row(row)
+                _write_publish_log(
+                    row["id"], row["owner_user_id"], "attempt_started",
+                    f"Scheduled for {row['scheduled_at']}; ig_user={account.get('ig_user_id')}",
+                    attempt=int(row["publish_attempts"] or 0) + 1,
+                    ig_user_id=account.get("ig_user_id"),
+                )
                 media_url = (
                     signed_reel_url(row["owner_user_id"], int(row["reel_id"]))
                     if row["post_type"] == "reel" and row["reel_id"]
@@ -3383,6 +3514,13 @@ def publish_due():
                     f"Instagram post #{row['id']}",
                     row["owner_user_id"],
                 )
+                _write_publish_log(
+                    row["id"], row["owner_user_id"], "published",
+                    f"instagram_id={instagram_id}",
+                    attempt=int(row["publish_attempts"] or 0) + 1,
+                    ig_user_id=account.get("ig_user_id"),
+                    instagram_id=instagram_id,
+                )
 
             except Exception as exc:
                 error_text = str(exc)[:1000]
@@ -3427,6 +3565,12 @@ def publish_due():
                     "publish_error",
                     f"Post #{row['id']}: {exc}",
                     row["owner_user_id"],
+                )
+                _write_publish_log(
+                    row["id"], row["owner_user_id"],
+                    "retry_scheduled" if retry_at else "failed",
+                    f"attempt={attempts}, retry_at={retry_at or 'none'}: {error_text}",
+                    attempt=attempts,
                 )
 
         except Exception as exc:
@@ -3558,6 +3702,7 @@ def startup():
             replace_existing=True,
             max_instances=1,
             coalesce=True,
+            misfire_grace_time=300,
             next_run_time=now(),
         )
 
@@ -3569,6 +3714,18 @@ def startup():
             replace_existing=True,
             max_instances=1,
             coalesce=True,
+            misfire_grace_time=300,
+            next_run_time=now(),
+        )
+
+        scheduler.add_job(
+            keep_alive_ping,
+            "interval",
+            minutes=10,
+            id="keep_alive_ping",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
             next_run_time=now(),
         )
 
@@ -3577,10 +3734,18 @@ def startup():
     if SCHEDULER_ENABLED:
         log(
             "scheduler_started",
-            f"Daily draft generation configured for {DAILY_GENERATION_TIME} {TZ}; target={DAILY_TARGET}."
+            f"Daily draft generation configured for {DAILY_GENERATION_TIME} {TZ}; target={DAILY_TARGET}. "
+            f"Keep-alive ping {'enabled' if HEALTH_PING_ENABLED else 'disabled'} "
+            f"(PUBLIC_BASE_URL={os.getenv('PUBLIC_BASE_URL', 'not set')})."
         )
     else:
         log("scheduler_disabled", "Background jobs are disabled by SCHEDULER_ENABLED.")
+
+    # Run publish_due() immediately on startup to recover any posts that were
+    # due while the dyno was sleeping.  This runs in a daemon thread so it
+    # does not block the HTTP server from accepting the first request.
+    if SCHEDULER_ENABLED:
+        threading.Thread(target=publish_due, daemon=True, name="startup_publish_recovery").start()
 
     run_date = now().date().isoformat()
     scheduled_time = now().replace(
@@ -4857,12 +5022,150 @@ def health():
     }
 
 
+@app.get("/api/scheduler/status")
+def scheduler_status(user=Depends(require_user)):
+    """Diagnostic endpoint: shows scheduler state, next publish run, and stuck posts."""
+    current = now()
+    jobs = []
+    if scheduler.running:
+        for job in scheduler.get_jobs():
+            jobs.append({
+                "id": job.id,
+                "next_run_time": job.next_run_time.isoformat() if job.next_run_time else None,
+                "trigger": str(job.trigger),
+            })
+
+    with connect() as c:
+        due_count = c.execute(
+            """
+            SELECT COUNT(*) AS n FROM posts
+            WHERE status IN ('approved','scheduled')
+              AND scheduled_at IS NOT NULL
+              AND scheduled_at <= ?
+              AND approved_at IS NOT NULL AND rejected_at IS NULL
+              AND explicitly_scheduled=1
+              AND (instagram_id IS NULL OR TRIM(instagram_id)='')
+            """,
+            (current.isoformat(),),
+        ).fetchone()["n"]
+
+        stuck_count = c.execute(
+            """
+            SELECT COUNT(*) AS n FROM posts
+            WHERE status='publishing'
+              AND (instagram_id IS NULL OR TRIM(instagram_id)='')
+              AND publishing_started_at <= ?
+            """,
+            ((current - timedelta(minutes=5)).isoformat(),),
+        ).fetchone()["n"]
+
+        upcoming = c.execute(
+            """
+            SELECT id, topic, scheduled_at, status, explicitly_scheduled, publish_attempts
+            FROM posts
+            WHERE status IN ('approved','scheduled')
+              AND scheduled_at IS NOT NULL
+              AND scheduled_at > ?
+              AND approved_at IS NOT NULL AND rejected_at IS NULL
+              AND explicitly_scheduled=1
+              AND (instagram_id IS NULL OR TRIM(instagram_id)='')
+            ORDER BY scheduled_at ASC
+            LIMIT 10
+            """,
+            (current.isoformat(),),
+        ).fetchall()
+
+        recent_logs = c.execute(
+            """
+            SELECT post_id, event, detail, attempt, ig_user_id, instagram_id, created_at
+            FROM publish_logs
+            ORDER BY id DESC
+            LIMIT 20
+            """,
+        ).fetchall()
+
+    return {
+        "ok": True,
+        "scheduler_running": scheduler.running,
+        "scheduler_enabled": SCHEDULER_ENABLED,
+        "health_ping_enabled": HEALTH_PING_ENABLED,
+        "time": current.isoformat(),
+        "timezone": str(TZ),
+        "posts_due_now": due_count,
+        "posts_stuck_in_publishing": stuck_count,
+        "jobs": jobs,
+        "upcoming_posts": [dict(r) for r in upcoming],
+        "recent_publish_logs": [dict(r) for r in recent_logs],
+    }
+
+
+@app.get("/api/posts/{post_id}/publish-logs")
+def get_post_publish_logs(post_id: int, user=Depends(require_user)):
+    """Return the durable publishing audit trail for a single post."""
+    current_owner = owner_id(user)
+    with connect() as c:
+        exists = c.execute(
+            "SELECT id FROM posts WHERE id=? AND owner_user_id=?",
+            (post_id, current_owner),
+        ).fetchone()
+        if not exists:
+            raise HTTPException(404, "Post not found.")
+        rows = c.execute(
+            """
+            SELECT id, event, detail, attempt, ig_user_id, instagram_id, created_at
+            FROM publish_logs
+            WHERE post_id=? AND owner_user_id=?
+            ORDER BY id ASC
+            """,
+            (post_id, current_owner),
+        ).fetchall()
+    return {"ok": True, "post_id": post_id, "logs": [dict(r) for r in rows]}
+
+
 # --------------------------------------------------
 # DASHBOARD API
 # --------------------------------------------------
 
 _dashboard_trends_cache_lock = threading.Lock()
 _dashboard_trends_cache = {"expires_at": 0.0, "database_key": None, "trends": []}
+
+# --------------------------------------------------
+# DASHBOARD MEMORY CACHE
+# Short-lived in-process cache so repeated dashboard opens within a session
+# window are served from RAM and avoid a full DB round-trip.
+# --------------------------------------------------
+
+DASHBOARD_MEMORY_CACHE_TTL = 30  # seconds
+
+_dashboard_memory_cache: dict = {}
+_dashboard_memory_cache_lock = threading.Lock()
+
+
+def _get_dashboard_cache(user_id: str):
+    """Return the cached payload for user_id, or None if absent/expired."""
+    with _dashboard_memory_cache_lock:
+        entry = _dashboard_memory_cache.get(user_id)
+        if entry is None:
+            return None
+        if time.monotonic() >= entry["expires_at"]:
+            del _dashboard_memory_cache[user_id]
+            return None
+        return entry["payload"]
+
+
+def _write_dashboard_cache(user_id: str, payload: dict) -> None:
+    """Store payload in the memory cache for DASHBOARD_MEMORY_CACHE_TTL seconds."""
+    with _dashboard_memory_cache_lock:
+        _dashboard_memory_cache[user_id] = {
+            "expires_at": time.monotonic() + DASHBOARD_MEMORY_CACHE_TTL,
+            "payload": payload,
+        }
+
+
+def _invalidate_dashboard_cache(user_id: str) -> None:
+    """Remove a user's cached dashboard so the next request reads fresh data."""
+    with _dashboard_memory_cache_lock:
+        _dashboard_memory_cache.pop(user_id, None)
 
 
 def _invalidate_dashboard_trends_cache():
@@ -4926,6 +5229,16 @@ def _account_post_filter(current_owner: str, active_id: str) -> tuple:
 def dashboard(user=Depends(require_user)):
     current_owner = owner_id(user)
     cur_active_id = active_account_id(user)
+
+    # Serve from in-process memory cache when fresh to avoid a full DB
+    # round-trip on every navigation back to the dashboard.
+    dashboard_cache_key = f"{current_owner}:{cur_active_id}"
+    cached_payload = _get_dashboard_cache(dashboard_cache_key)
+    if cached_payload is not None:
+        cached_payload = dict(cached_payload)
+        cached_payload["cached"] = True
+        return cached_payload
+
     post_filter, post_params = _account_post_filter(current_owner, cur_active_id)
     with connect() as c:
         posts = c.execute(
@@ -4995,6 +5308,13 @@ def dashboard(user=Depends(require_user)):
             (f"{now().date().isoformat()}:{current_owner}",),
         ).fetchone()
 
+        # Merged from the second connect() block — avoids an extra DB
+        # connection open/close per dashboard request.
+        instagram_auth = c.execute(
+            "SELECT token_expires_at FROM instagram_accounts WHERE user_id=?",
+            (cur_active_id,),
+        ).fetchone()
+
     trends = _dashboard_trends()
 
     status_counts = {}
@@ -5013,11 +5333,6 @@ def dashboard(user=Depends(require_user)):
         1 for row in daily_rows if _post_image_is_valid(row["image_path"])
     )
     image_usage = daily_image_generation_status(current_owner)
-    with connect() as c:
-        instagram_auth = c.execute(
-            "SELECT token_expires_at FROM instagram_accounts WHERE user_id=?",
-            (active_account_id(user),),
-        ).fetchone()
     instagram_status = "disconnected"
     if instagram_auth:
         expires_at = instagram_auth["token_expires_at"]
@@ -5027,7 +5342,7 @@ def dashboard(user=Depends(require_user)):
             else "connected"
         )
 
-    return {
+    payload = {
         # Keep posts visible even if their image blob is unavailable.
         # The UI can display its image fallback, while status and post actions
         # remain accessible for recovery.
@@ -5082,7 +5397,10 @@ def dashboard(user=Depends(require_user)):
             "updated_at": trend_state.get("trend_discovery_status", {}).get("updated_at"),
             "error": trend_state.get("trend_discovery_error", {}).get("value"),
         },
+        "cached": False,
     }
+    _write_dashboard_cache(dashboard_cache_key, payload)
+    return payload
 
 
 @app.get("/api/calendar/posts")
@@ -7502,7 +7820,7 @@ def approve_post(post_id: int, user=Depends(require_user)):
             if row and row["scheduled_at"] and row["status"] in ("approved", "scheduled"):
                 c.execute(
                     """
-                    UPDATE posts SET status='scheduled',approved_at=COALESCE(approved_at,?),error=NULL
+                    UPDATE posts SET status='scheduled',approved_at=COALESCE(approved_at,?),error=NULL,explicitly_scheduled=1
                     WHERE id=? AND owner_user_id=?
                       AND status='approved' AND scheduled_at=?
                     """,
@@ -7545,7 +7863,7 @@ def approve_post(post_id: int, user=Depends(require_user)):
             with connect() as c:
                 c.execute(
                     """
-                    UPDATE posts SET status='scheduled',approved_at=COALESCE(approved_at,?),error=NULL
+                    UPDATE posts SET status='scheduled',approved_at=COALESCE(approved_at,?),error=NULL,explicitly_scheduled=1
                     WHERE id=? AND owner_user_id=?
                       AND status='approved' AND scheduled_at=?
                     """,
@@ -7576,7 +7894,7 @@ def approve_post(post_id: int, user=Depends(require_user)):
             result = c.execute(
                 """
                 UPDATE posts
-                SET status='scheduled',scheduled_at=?,recommended_at=?,approved_at=COALESCE(approved_at,?),rejected_at=NULL,error=NULL,target_account_id=?
+                SET status='scheduled',scheduled_at=?,recommended_at=?,approved_at=COALESCE(approved_at,?),rejected_at=NULL,error=NULL,target_account_id=?,explicitly_scheduled=1
                 WHERE id=? AND owner_user_id=?
                   AND status IN ('pending_approval','approved')
                   AND scheduled_at IS NULL
@@ -7597,6 +7915,7 @@ def approve_post(post_id: int, user=Depends(require_user)):
         if _schedule_uses_historical_performance(current_owner)
         else "estimated_fallback"
     )
+    _invalidate_dashboard_cache(current_owner)
     return scheduled_result(selected, basis)
 
 
@@ -7633,7 +7952,7 @@ def reject_post(post_id: int, user=Depends(require_user)):
             )
 
     log("post_rejected", f"Post #{post_id}", current_owner)
-
+    _invalidate_dashboard_cache(current_owner)
     return {
         "ok": True,
         "status": "rejected"
@@ -7872,7 +8191,7 @@ def publish_now_immediately(post_id: int, user=Depends(require_user)):
             f"Instagram post #{post_id}",
             current_owner,
     )
-
+    _invalidate_dashboard_cache(current_owner)
     return {
         "ok": True,
         "status": "published",

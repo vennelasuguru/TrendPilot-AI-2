@@ -40,3 +40,5 @@ services:
         value: "true"
       - key: TIMEZONE
         value: Asia/Kolkata
+      - key: HEALTH_PING_ENABLED
+        value: "true"
