@@ -11,7 +11,8 @@ const state = {
   authenticated: false, csrfToken: "", account: null,
   activeAccountId: null, activeMetaId: null, accounts: [], metaAuthorizations: [],
   insightsLoading: false,
-  insightsRequest: null, dashboardRequest: null
+  insightsRequest: null, dashboardRequest: null,
+  dashboardUpdatedAt: 0, suggestionsUpdatedAt: 0, reelsUpdatedAt: 0
 };
 const $ = (id) => document.getElementById(id);
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
@@ -132,6 +133,7 @@ function renderAccountSelectors() {
 }
 
 async function refreshAuthState() {
+  const previousAccountId = state.activeAccountId;
   const response = await fetch("/api/auth/me", {
     headers: {"Accept":"application/json"},
     credentials: "same-origin"
@@ -145,6 +147,16 @@ async function refreshAuthState() {
   state.account = auth.account;
   state.csrfToken = auth.csrf_token;
   state.activeAccountId = auth.active_account_id || null;
+  if (String(previousAccountId || "") !== String(state.activeAccountId || "")) {
+    state.dashboard = null;
+    state.dashboardUpdatedAt = 0;
+    state.suggestedPosts = [];
+    state.suggestionsGeneration = null;
+    state.suggestionsUpdatedAt = 0;
+    state.reelSuggestions = [];
+    state.reelProvider = null;
+    state.reelsUpdatedAt = 0;
+  }
   state.accounts = auth.accounts || [];
   state.metaAuthorizations = auth.meta_authorizations || [];
   state.activeMetaId = auth.meta?.id || null;
@@ -527,6 +539,7 @@ async function loadDashboard() {
       const dashboard = await api("/api/dashboard");
       if (!state.authenticated) return;
       state.dashboard = dashboard;
+      state.dashboardUpdatedAt = Date.now();
       _saveDashboardSessionCache(dashboard);
       if (previous) {
         const knownIds = new Set(previous.posts.map(post => post.id));
@@ -1072,7 +1085,7 @@ function postsWithInstagramMedia() {
       source: "instagram",
       instagram_id: instagramId,
       status: local?.status || "published",
-      topic: media.topic || media.caption || "Instagram post",
+      topic: media.topic || local?.topic || media.caption || "Instagram post",
       caption: media.caption || local?.caption || "",
       image_url: media.image_url || media.thumbnail_url || local?.image_url || null,
       published_at: media.published_at || local?.published_at || null,
@@ -1158,11 +1171,22 @@ function previewPost(postId) {
     post.published_at && ["Published", `${dateLabel(post.published_at)} ${timeLabel(post.published_at)}`],
     post.instagram_id && ["Instagram media ID", post.instagram_id],
   ].filter(Boolean);
-  const hashtags = (post.hashtags || []).map(tag => `#${String(tag).replace(/^#+/, "")}`).filter(tag => tag !== "#");
+  let suppliedHashtags = post.hashtags || [];
+  if (typeof suppliedHashtags === "string") {
+    try {
+      const parsed = JSON.parse(suppliedHashtags);
+      suppliedHashtags = Array.isArray(parsed) ? parsed : suppliedHashtags.split(/[\s,]+/);
+    } catch { suppliedHashtags = suppliedHashtags.split(/[\s,]+/); }
+  }
+  if (!Array.isArray(suppliedHashtags)) suppliedHashtags = [];
+  const captionHashtags = String(post.caption || "").match(/#[\p{L}\p{N}_]+/gu) || [];
+  const hashtags = [...suppliedHashtags, ...captionHashtags]
+    .map(tag => `#${String(tag).trim().replace(/^#+/, "")}`)
+    .filter((tag, index, tags) => tag !== "#" && tags.findIndex(item => item.toLowerCase() === tag.toLowerCase()) === index);
   const detailRows = details.map(([label, value]) => `<div class="post-preview-detail"><small>${esc(label)}</small><span>${esc(value)}</span></div>`).join("");
   const modal = document.createElement("div");
   modal.className = "detail-modal post-preview-modal";
-  modal.innerHTML = `<div class="detail-backdrop" onclick="this.parentElement.remove()"></div><article class="detail-dialog post-preview-dialog"><button class="detail-close" aria-label="Close preview" onclick="this.closest('.detail-modal').remove()">×</button><div class="post-preview-grid">${post.image_url ? `<img src="${esc(post.image_url)}" alt="${esc(post.topic || "Instagram post")}" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><div class="image-fallback" hidden>Image unavailable</div>` : `<div class="image-fallback">Image unavailable</div>`}<div class="post-preview-copy"><small class="dialog-label">${esc(String(post.status || "Post").replaceAll("_", " "))} post details</small><h2>${esc(post.topic || "Instagram post")}</h2><h3>Caption</h3><p class="post-preview-caption">${esc(post.caption || "Caption unavailable")}</p><h3>Hashtags</h3><p class="post-preview-hashtags">${hashtags.length ? hashtags.map(tag => esc(tag)).join(" ") : "No hashtags"}</p><div class="post-preview-details">${detailRows}</div>${post.instagram_permalink ? `<a class="dialog-link" href="${esc(post.instagram_permalink)}" target="_blank" rel="noopener noreferrer">View on Instagram</a>` : ""}</div></div></article>`;
+  modal.innerHTML = `<div class="detail-backdrop" onclick="this.parentElement.remove()"></div><article class="detail-dialog post-preview-dialog"><button class="detail-close" aria-label="Close preview" onclick="this.closest('.detail-modal').remove()">×</button><div class="post-preview-grid">${post.image_url ? `<img src="${esc(post.image_url)}" alt="${esc(post.topic || "Instagram post")}" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><div class="image-fallback" hidden>Image unavailable</div>` : `<div class="image-fallback">Image unavailable</div>`}<div class="post-preview-copy"><small class="dialog-label">${esc(String(post.status || "Post").replaceAll("_", " "))} post details</small><h2>${esc(post.topic || "Instagram post")}</h2><h3>Description</h3><p class="post-preview-caption">${esc(post.caption || "Description unavailable")}</p><h3>Hashtags</h3><p class="post-preview-hashtags">${hashtags.length ? hashtags.map(tag => esc(tag)).join(" ") : "No hashtags"}</p><div class="post-preview-details">${detailRows}</div>${post.instagram_permalink ? `<a class="dialog-link" href="${esc(post.instagram_permalink)}" target="_blank" rel="noopener noreferrer">View on Instagram</a>` : ""}</div></div></article>`;
   document.body.appendChild(modal);
 }
 
@@ -1204,6 +1228,8 @@ async function loadSuggestedPosts(silent = false) {
     state.suggestedPosts = result.suggestions || [];
     state.suggestionsGeneration = result.generation || null;
     state.suggestionsError = "";
+    state.suggestionsUpdatedAt = Date.now();
+    _saveAccountSessionCache("suggested", result);
   } catch (error) {
     if (!state.authenticated) return;
     state.suggestionsError = error.message;
@@ -1307,6 +1333,8 @@ async function loadReelSuggestions() {
     const result = await api("/api/reel-suggestions");
     state.reelSuggestions = result.reels || [];
     state.reelProvider = result;
+    state.reelsUpdatedAt = Date.now();
+    _saveAccountSessionCache("reels", result);
   } catch (error) {
     alert(error.message);
   } finally {
@@ -1822,13 +1850,23 @@ async function renderRoute() {
   if (state.route === "trends") renderTrends();
   if (state.route === "analytics") renderAnalytics();
   if (state.route === "posts") renderPosts();
+  if (["dashboard", "trends", "posts"].includes(state.route) &&
+      Date.now() - state.dashboardUpdatedAt > CACHE_BACKGROUND_REFRESH_AFTER_MS) {
+    void loadDashboard().catch(error => console.error("Background dashboard refresh failed:", error));
+  }
   if (state.route === "suggested") {
+    const hasCachedSuggestions = _restoreAccountSessionCache("suggested");
     renderSuggestedPosts();
-    loadSuggestedPosts();
+    if (!state.suggestionsUpdatedAt || Date.now() - state.suggestionsUpdatedAt > CACHE_BACKGROUND_REFRESH_AFTER_MS) {
+      loadSuggestedPosts(hasCachedSuggestions || !!state.suggestionsUpdatedAt);
+    }
   }
   if (state.route === "reels") {
+    _restoreAccountSessionCache("reels");
     renderReelSuggestions();
-    loadReelSuggestions();
+    if (!state.reelsUpdatedAt || Date.now() - state.reelsUpdatedAt > CACHE_BACKGROUND_REFRESH_AFTER_MS) {
+      loadReelSuggestions();
+    }
   }
   window.scrollTo({top:0,behavior:"smooth"});
 }
@@ -1839,23 +1877,53 @@ async function renderRoute() {
 // the page can render immediately on reload before the network responds.
 // --------------------------------------------------
 
-const DASHBOARD_CACHE_KEY = "tp_dashboard_v1";
 const INSIGHTS_CACHE_KEY_PREFIX = "tp_insights_v1_";
+const ACCOUNT_CACHE_KEY_PREFIX = "tp_account_data_v1_";
 const SESSION_CACHE_MAX_AGE_MS = 5 * 60 * 1000; // 5 minutes
+const CACHE_BACKGROUND_REFRESH_AFTER_MS = 60 * 1000;
+
+function _accountSessionCacheKey(kind) {
+  return ACCOUNT_CACHE_KEY_PREFIX + String(state.activeAccountId || "default") + "_" + kind;
+}
+
+function _saveAccountSessionCache(kind, data) {
+  try { sessionStorage.setItem(_accountSessionCacheKey(kind), JSON.stringify({ts:Date.now(),data})); } catch {}
+}
+
+function _restoreAccountSessionCache(kind) {
+  try {
+    const raw = sessionStorage.getItem(_accountSessionCacheKey(kind));
+    if (!raw) return false;
+    const {ts,data} = JSON.parse(raw);
+    if (!data || Date.now() - ts > SESSION_CACHE_MAX_AGE_MS) return false;
+    if (kind === "suggested") {
+      state.suggestedPosts = data.suggestions || [];
+      state.suggestionsGeneration = data.generation || null;
+      state.suggestionsError = "";
+      state.suggestionsUpdatedAt = ts;
+    } else if (kind === "reels") {
+      state.reelSuggestions = data.reels || [];
+      state.reelProvider = data;
+      state.reelsUpdatedAt = ts;
+    }
+    return true;
+  } catch { return false; }
+}
 
 function _saveDashboardSessionCache(data) {
   try {
-    sessionStorage.setItem(DASHBOARD_CACHE_KEY, JSON.stringify({ ts: Date.now(), data }));
+    sessionStorage.setItem(_accountSessionCacheKey("dashboard"), JSON.stringify({ ts: Date.now(), data }));
   } catch {}
 }
 
 function _restoreDashboardSessionCache() {
   try {
-    const raw = sessionStorage.getItem(DASHBOARD_CACHE_KEY);
+    const raw = sessionStorage.getItem(_accountSessionCacheKey("dashboard"));
     if (!raw) return;
     const { ts, data } = JSON.parse(raw);
     if (!data || Date.now() - ts > SESSION_CACHE_MAX_AGE_MS) return;
     state.dashboard = data;
+    state.dashboardUpdatedAt = ts;
   } catch {}
 }
 
