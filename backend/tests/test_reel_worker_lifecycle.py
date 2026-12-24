@@ -1,6 +1,7 @@
 import os
 import sys
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -45,6 +46,27 @@ class ReelWorkerLifecycleTests(unittest.TestCase):
 
     def tearDown(self):
         app._reel_jobs.clear()
+
+    def test_artifact_generation_rejects_three_scene_contract(self):
+        with patch.object(app, "_reel_generation_status", return_value=(True, "ready")), \
+             patch.object(app.reel_tools, "generate_reel_assets", return_value={"scenes": [{}, {}, {}]}):
+            with self.assertRaisesRegex(RuntimeError, "exactly four"):
+                app._generate_reel_artifacts("owner-1", 42, "Topic")
+
+    def test_recovery_marks_stopped_worker_retryable_and_releases_reservation(self):
+        stale = {"id": 49, "owner_user_id": "owner-1", "updated_at": "2020-01-01T00:00:00+00:00",
+                 "reservation_owner": "shared-cloudflare-account", "reservation_date": "2020-01-01",
+                 "reserved_images": 4, "generated_images": 2}
+        connection = FakeConnection(lambda sql, params: FakeCursor(rows=[stale])
+                                    if "SELECT id,owner_user_id,updated_at,reservation_owner" in sql
+                                    else FakeCursor(rowcount=1))
+        with patch.object(app, "connect", return_value=connection), patch.object(app, "log"):
+            self.assertEqual(app.recover_interrupted_reel_jobs(), 1)
+        recovery_update = next(call for call in connection.calls
+                               if "status='failed',error=?,next_retry_at=?" in call[0])
+        self.assertIn("worker stopped", recovery_update[1][0].lower())
+        self.assertIsNotNone(recovery_update[1][1])
+        self.assertIn("reserved_images=0", recovery_update[0])
 
     def test_automatic_queue_starts_worker_for_authenticated_account(self):
         def handler(sql, params):
@@ -126,6 +148,46 @@ class ReelWorkerLifecycleTests(unittest.TestCase):
         self.assertEqual(len(failure_update), 1)
         self.assertIsNotNone(failure_update[0][1][1])
         self.assertFalse(app._reel_jobs)
+
+    def test_quota_failure_is_deferred_for_a_day_without_burning_attempts(self):
+        class QuotaError(RuntimeError):
+            quota_exhausted = True
+            provider_code = 9999
+
+        connections = []
+
+        def handler(sql, params):
+            if "generation_attempts=generation_attempts+1" in sql:
+                return FakeCursor(rowcount=1)
+            if "SELECT generation_attempts" in sql:
+                return FakeCursor(row={"generation_attempts": 1})
+            return FakeCursor(rowcount=1)
+
+        class InlineThread:
+            def __init__(self, target, **kwargs):
+                self.target = target
+
+            def start(self):
+                self.target()
+
+        with patch.object(app, "connect", side_effect=lambda: self._record_connection(connections, handler)), \
+             patch.object(app, "_generate_reel_artifacts", side_effect=QuotaError("quota exhausted")), \
+             patch.object(app, "_reel_auto_enabled", return_value=False), \
+             patch.object(app, "log"), \
+             patch.object(app.threading, "Thread", InlineThread):
+            self.assertTrue(app._start_reel_worker("owner-1", {"topic": "Topic"}, 48))
+        quota_updates = [call for connection in connections for call in connection.calls
+                         if "generation_attempts=0" in call[0] and "next_retry_at" in call[0]]
+        self.assertEqual(len(quota_updates), 1)
+        retry_at = datetime.fromisoformat(quota_updates[0][1][1])
+        self.assertGreaterEqual(retry_at, app.now() + timedelta(hours=23, minutes=59))
+        self.assertFalse(app._reel_jobs)
+
+    @staticmethod
+    def _record_connection(connections, handler):
+        connection = FakeConnection(handler)
+        connections.append(connection)
+        return connection
 
     def test_database_claim_failure_releases_worker_lock(self):
         connection_calls = 0

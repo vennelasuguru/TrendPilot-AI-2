@@ -23,11 +23,13 @@ CF_MODEL = "@cf/black-forest-labs/flux-1-schnell"
 class CloudflareImageGenerationError(RuntimeError):
     """A safe, classified Cloudflare image error for bounded caller retries."""
 
-    def __init__(self, message, *, status_code=None, permanent=False, provider_code=None):
+    def __init__(self, message, *, status_code=None, permanent=False, provider_code=None,
+                 quota_exhausted=False):
         super().__init__(message)
         self.status_code = status_code
         self.permanent = permanent
         self.provider_code = provider_code
+        self.quota_exhausted = quota_exhausted
 
 
 def _cloudflare_error(response, api_token):
@@ -48,7 +50,14 @@ def _cloudflare_error(response, api_token):
         except Exception:
             pass
     message = message.replace(api_token, "[redacted]")
-    return code, message
+    normalized = message.casefold()
+    quota_exhausted = getattr(response, "status_code", None) == 402 or str(code) in ("3036", "4006") or (
+        "quota" in normalized and any(word in normalized for word in ("exceed", "exhaust", "limit", "reached"))
+    ) or any(marker in normalized for marker in (
+        "usage limit exceeded", "daily limit reached", "monthly limit reached",
+        "billing limit", "insufficient credits", "credit limit reached",
+    ))
+    return code, message, quota_exhausted
 
 
 def stable_diffusion_dimensions(image_format="portrait"):
@@ -125,11 +134,12 @@ def cloudflare_flux_image(prompt, topic="", image_format="portrait"):
         )
         if response.status_code != 429 and response.status_code < 500:
             break
-        code, message = _cloudflare_error(response, api_token)
-        if str(code) in ("3036", "4006"):
+        code, message, quota_exhausted = _cloudflare_error(response, api_token)
+        if quota_exhausted:
             raise CloudflareImageGenerationError(
                 f"Cloudflare Workers AI rejected the request (HTTP {response.status_code}, provider code {code}): {message}",
                 status_code=response.status_code, permanent=True, provider_code=code,
+                quota_exhausted=True,
             )
         transient_capacity = response.status_code == 429 or response.status_code >= 500 or str(code) == "3040" or "capacity" in message.casefold()
         if attempt < 2 and transient_capacity:
@@ -150,15 +160,16 @@ def cloudflare_flux_image(prompt, topic="", image_format="portrait"):
         )
     if not response.ok:
         # Avoid response headers and request details: these can contain credentials.
-        code, detail = _cloudflare_error(response, api_token)
+        code, detail, quota_exhausted = _cloudflare_error(response, api_token)
         if response.status_code in (401, 403):
             detail = f"Cloudflare rejected the configured API token or account access; provider_response={detail}"
-        if response.status_code in (402, 403) or str(code) in ("3036", "4006"):
+        if response.status_code in (402, 403) or quota_exhausted:
             raise CloudflareImageGenerationError(
                 f"Cloudflare image generation unavailable (HTTP {response.status_code}, provider code {code}): {detail}",
                 status_code=response.status_code,
                 permanent=response.status_code != 429,
                 provider_code=code,
+                quota_exhausted=quota_exhausted,
             )
         raise CloudflareImageGenerationError(
                 f"Cloudflare image generation failed (HTTP {response.status_code}, provider code {code}): {detail}",
@@ -171,12 +182,13 @@ def cloudflare_flux_image(prompt, topic="", image_format="portrait"):
         encoded = (payload.get("result") or {}).get("image")
         if not payload.get("success", True) or not encoded:
             if payload.get("errors"):
-                code, detail = _cloudflare_error(response, api_token)
+                code, detail, quota_exhausted = _cloudflare_error(response, api_token)
                 raise CloudflareImageGenerationError(
                     f"Cloudflare image generation failed (HTTP {response.status_code}, provider code {code}): {detail}",
                     status_code=response.status_code,
                     permanent=False,
                     provider_code=code,
+                    quota_exhausted=quota_exhausted,
                 )
             raise ValueError("missing image data")
         image_bytes = base64.b64decode(encoded, validate=True)

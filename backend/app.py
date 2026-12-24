@@ -147,7 +147,6 @@ MEDIA_MIGRATION_TOKEN = os.getenv("MEDIA_MIGRATION_TOKEN", "")
 
 DAILY_IMAGE_LIMIT = 15
 REEL_IMAGE_COUNT = 4
-REEL_MIN_IMAGE_COUNT = 3
 REEL_DAILY_TARGET = max(0, min(3, int(os.getenv("REEL_DAILY_TARGET", "3"))))
 TREND_DISCOVERY_INTERVAL_MINUTES = max(1, int(os.getenv("TREND_DISCOVERY_INTERVAL_MINUTES", "10")))
 SUGGESTED_POST_TARGET = max(
@@ -4271,7 +4270,7 @@ def _reel_generation_status() -> tuple[bool, str]:
         return False, "Install FFmpeg and FFprobe or configure FFMPEG_PATH to generate Reel videos."
     if not reel_tools.offline_voiceover_available():
         return False, "Install local Windows speech support or an FFmpeg build with the Flite voice filter."
-    return True, "Local Reel rendering is ready. It animates three or four FLUX images with FFmpeg and adds offline narration, subtitles, and audio; it does not generate AI video frames."
+    return True, "Local Reel rendering is ready. It animates exactly four FLUX images with FFmpeg and adds offline narration, subtitles, and audio; it does not generate AI video frames."
 
 
 def _reel_provider_is_renderable(provider: str | None) -> bool:
@@ -4322,9 +4321,8 @@ def _generate_reel_artifacts(user_id: str, reel_id: int, topic: str, source_cont
     assets = reel_tools.generate_reel_assets(topic, source_context)
     scenes = list(assets.get("scenes") or [])
     generated_images = 0
-    if not REEL_MIN_IMAGE_COUNT <= len(scenes) <= REEL_IMAGE_COUNT:
-        raise RuntimeError("A Reel needs three or four complete image scenes; generation will retry.")
-    scenes = scenes[:REEL_IMAGE_COUNT]
+    if len(scenes) != REEL_IMAGE_COUNT:
+        raise RuntimeError("A Reel needs exactly four complete image scenes; generation will retry.")
     # A retry reuses each successfully persisted FLUX image. This keeps one
     # failed render from paying for images that were already generated.
     with connect() as c:
@@ -4417,8 +4415,8 @@ def _generate_reel_artifacts(user_id: str, reel_id: int, topic: str, source_cont
                     c.execute("UPDATE reel_suggestions SET scenes_json=?,generated_images=?,updated_at=? WHERE id=? AND owner_user_id=? AND status='processing'",
                               (json.dumps(scenes), generated_images, now().isoformat(), reel_id, user_id))
             ready_images = sum(_post_image_is_valid(scene.get("image_path")) for scene in scenes)
-            if ready_images < REEL_MIN_IMAGE_COUNT or ready_images != len(scenes):
-                raise RuntimeError(f"Only {ready_images} of {len(scenes)} Reel images are valid; at least three are required. Generation will retry.")
+            if ready_images != REEL_IMAGE_COUNT or ready_images != len(scenes):
+                raise RuntimeError(f"Only {ready_images} of {REEL_IMAGE_COUNT} required FLUX Reel images are valid. Generation will retry.")
             with connect() as c:
                 c.execute("UPDATE reel_suggestions SET scenes_json=?,updated_at=? WHERE id=? AND owner_user_id=?",
                           (json.dumps(scenes), now().isoformat(), reel_id, user_id))
@@ -4523,7 +4521,9 @@ def _start_reel_worker(user_id: str, trend: dict, reel_id: int):
                 raise RuntimeError("Reel rendering did not pass final MP4 validation.")
         except Exception as exc:
             permanent_provider_error = bool(getattr(exc, "permanent", False))
-            quota_exhausted = str(getattr(exc, "provider_code", "")) in ("3036", "4006")
+            quota_exhausted = bool(getattr(exc, "quota_exhausted", False)) or str(
+                getattr(exc, "provider_code", "")
+            ) in ("3036", "4006")
             with connect() as c:
                 row = c.execute("SELECT generation_attempts FROM reel_suggestions WHERE id=? AND owner_user_id=?",
                                 (reel_id, user_id)).fetchone()

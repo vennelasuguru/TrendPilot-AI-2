@@ -1,4 +1,5 @@
 import feedparser
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 import re
 import html
@@ -221,11 +222,11 @@ def diversify_topics(items, limit=150):
 
 def make_session():
     retry = Retry(
-        total=4,
-        connect=4,
-        read=4,
-        status=4,
-        backoff_factor=1.5,
+        total=2,
+        connect=2,
+        read=2,
+        status=2,
+        backoff_factor=0.5,
         status_forcelist=[429, 500, 502, 503, 504],
         allowed_methods=["GET"],
         respect_retry_after_header=True,
@@ -266,51 +267,56 @@ def valid_article_url(value):
 
 
 def fetch_feed(session, url):
-    response = session.get(url, timeout=(10, 30))
+    response = session.get(url, timeout=(5, 10))
     response.raise_for_status()
     return feedparser.parse(response.content)
 def discover_trends():
     items = []
     successful_feeds = 0
     failed_feeds = 0
-    session = make_session()
-    feeds = [
-        (GOOGLE_TRENDS, "Google Trends India"),
-        *NEWS_FEEDS,
-    ]
-    for url, source in feeds:
-        try:
-            parsed = fetch_feed(session, url)
-            if parsed.bozo and not parsed.entries:
-                raise RuntimeError(str(parsed.bozo_exception))
-            successful_feeds += 1
-            for entry in parsed.entries[:50]:
-                title = clean(entry.get("title", ""))
-                category = topic_category(title)
-                article_url = str(entry.get("link") or "").strip()
-                if not category or not valid_article_url(article_url):
-                    continue
-                popularity = _popularity_value(entry) if source == "Google Trends India" else None
-                items.append({
-                    "topic": title,
-                    "summary": clean(entry.get("summary") or entry.get("description") or "")[:4000],
-                    "display_title": display_title(title),
-                    "source": source,
-                    "url": article_url,
-                    "score": popularity,
-                    "popularity": popularity,
-                    "popularity_source": "Google Trends reported approximate traffic" if popularity is not None else None,
-                    "category": category,
-                    "hashtags": [
-                        re.sub(r"[^A-Za-z0-9]", "", word)
-                        for word in title.split()[:6]
-                        if re.sub(r"[^A-Za-z0-9]", "", word)
-                    ],
-                })
-            print(f"{source}: {len(parsed.entries)} entries checked")
-        except Exception as exc:
-            failed_feeds += 1
-            print(f"Trend source error ({source}): {exc}")
+    feeds = [(GOOGLE_TRENDS, "Google Trends India"), *NEWS_FEEDS]
+    def process_feed(feed):
+        url, source = feed
+        parsed = fetch_feed(make_session(), url)
+        if parsed.bozo and not parsed.entries:
+            raise RuntimeError(str(parsed.bozo_exception))
+        results = []
+        for entry in parsed.entries[:50]:
+            title = clean(entry.get("title", ""))
+            category = topic_category(title)
+            article_url = str(entry.get("link") or "").strip()
+            if not category or not valid_article_url(article_url):
+                continue
+            popularity = _popularity_value(entry) if source == "Google Trends India" else None
+            results.append({
+                "topic": title,
+                "summary": clean(entry.get("summary") or entry.get("description") or "")[:4000],
+                "display_title": display_title(title),
+                "source": source,
+                "url": article_url,
+                "score": popularity,
+                "popularity": popularity,
+                "popularity_source": "Google Trends reported approximate traffic" if popularity is not None else None,
+                "category": category,
+                "hashtags": [
+                    re.sub(r"[^A-Za-z0-9]", "", word)
+                    for word in title.split()[:6]
+                    if re.sub(r"[^A-Za-z0-9]", "", word)
+                ],
+            })
+        return source, results
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = {executor.submit(process_feed, feed): feed for feed in feeds}
+        for future in as_completed(futures):
+            source = futures[future][1]
+            try:
+                source, results = future.result()
+                items.extend(results)
+                successful_feeds += 1
+                print(f"{source}: {len(results)} technology topics collected")
+            except Exception as exc:
+                failed_feeds += 1
+                print(f"Trend source error ({source}): {exc}")
     if not successful_feeds:
         raise RuntimeError(
             f"All {failed_feeds} trend feeds failed. Check network access and retry."

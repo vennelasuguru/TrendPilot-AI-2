@@ -14,6 +14,7 @@ import subprocess
 import textwrap
 import wave
 import platform
+import random
 import tempfile
 import time
 import requests
@@ -137,21 +138,31 @@ def generate_reel_assets(topic: str, source: str = "") -> dict:
 Topic/headline: {topic}
 Article summary or source context: {source or 'No article summary supplied. Explain only established background and do not invent announcement details.'}
 Return JSON only with keys narration, scenes, caption, hashtags. narration must be 110-170 spoken words, structured as a direct explanatory introduction, specific details and practical example, and meaningful conclusion. Explain what the topic is, how it works or what changed, who it affects, and a concrete real-world implication. Use only facts supported by the supplied context or well-established background. Distinguish unknown details; never invent figures, dates, product capabilities, or outcomes. Do not repeat the headline as the script. Never ask questions or use rhetorical hooks, including questions ending in '?'. Use direct explanatory statements only.
-scenes must be an array of three or four objects with keys description, image_prompt, on_screen_text. Each scene should illustrate a different part of the complete narration in sequence, with specific relevant visual subjects; no generic laptop filler, text, logos, or unrelated imagery. Use four scenes when the story supports four distinct visuals, otherwise use three. on_screen_text is a concise factual subtitle-like phrase, not a question. caption must summarize this story accurately and hashtags must be an array of 4-8 relevant strings without #. Return valid JSON only."""
+scenes must be an array of exactly four objects with keys description, image_prompt, on_screen_text. Each scene should illustrate a different part of the complete narration in sequence, with specific relevant visual subjects; no generic laptop filler, text, logos, or unrelated imagery. on_screen_text is a concise factual subtitle-like phrase, not a question. caption must summarize this story accurately and hashtags must be an array of 4-8 relevant strings without #. Return valid JSON only."""
     try:
         request_data = {"model": model, "temperature": 0.35, "response_format": {"type": "json_object"},
                         "messages": [{"role": "system", "content": "You are a careful technology explainer. Follow the supplied evidence and never fabricate facts."},
                                      {"role": "user", "content": prompt}]}
+        response = None
         for attempt in range(3):
-            response = requests.post(endpoint, headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                                     json=request_data, timeout=90)
-            if response.status_code not in (429, 500, 502, 503, 504) or attempt == 2:
+            try:
+                response = requests.post(
+                    endpoint,
+                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                    json=request_data, timeout=(10, 60),
+                )
+            except requests.RequestException:
+                if attempt == 2:
+                    raise
+                time.sleep(min(4.0, 2 ** attempt) + random.uniform(0, 0.25))
+                continue
+            if response.status_code not in (408, 429, 500, 502, 503, 504) or attempt == 2:
                 break
             retry_after = response.headers.get("Retry-After", "")
             try:
                 delay = min(8.0, max(0.0, float(retry_after)))
             except (TypeError, ValueError):
-                delay = float(2 ** attempt)
+                delay = min(4.0, 2 ** attempt) + random.uniform(0, 0.25)
             time.sleep(delay)
         response.raise_for_status()
         data = json.loads(response.json()["choices"][0]["message"]["content"])
@@ -161,8 +172,8 @@ scenes must be an array of three or four objects with keys description, image_pr
     if "?" in narration or len(re.findall(r"\b[\w'-]+\b", narration)) < 80:
         raise RuntimeError("AI returned narration that is too short or contains a question; Reel generation was stopped.")
     scenes = data.get("scenes")
-    if not isinstance(scenes, list) or not 3 <= len(scenes) <= 4 or any(not isinstance(scene, dict) or not scene.get("image_prompt") or not scene.get("description") for scene in scenes):
-        raise RuntimeError("AI returned fewer than three or more than four complete Reel scenes; generation will retry.")
+    if not isinstance(scenes, list) or len(scenes) != 4 or any(not isinstance(scene, dict) or not scene.get("image_prompt") or not scene.get("description") for scene in scenes):
+        raise RuntimeError("AI must return exactly four complete Reel scenes; generation will retry.")
     if re.search(r"\?", " ".join(str(scene.get("on_screen_text", "")) for scene in scenes)):
         raise RuntimeError("AI returned a question in scene text; Reel generation was stopped.")
     words = re.findall(r"[\w]+", topic, flags=re.UNICODE)
@@ -469,15 +480,24 @@ def render_scene_card(topic: str, scene: dict, index: int, output_path: str | Pa
 
 def create_motion_video(topic: str, scenes: list[dict], output_path: str | Path,
                         duration: float = DEFAULT_REEL_SECONDS) -> Path:
-    """Animate three or four FLUX images across the requested Reel duration."""
+    """Animate exactly four FLUX images with a low-resolution intermediate."""
     ffmpeg, _ = ffmpeg_tools()
-    if not 3 <= len(scenes) <= 4:
-        raise ValueError("A Reel needs three or four topic-specific image scenes.")
+    if len(scenes) != 4:
+        raise ValueError("A Reel needs exactly four topic-specific image scenes.")
     duration = max(0.1, float(duration))
     images = [Path(scene.get("image_path") or "") for scene in scenes]
-    invalid = [str(path) for path in images if not path.is_file() or path.stat().st_size < 128]
+    invalid = []
+    for path in images:
+        try:
+            if not path.is_file() or path.stat().st_size < 128:
+                invalid.append(str(path))
+                continue
+            with Image.open(path) as image:
+                image.verify()
+        except (OSError, ValueError):
+            invalid.append(str(path))
     if invalid:
-        raise ValueError(f"Reel input image validation failed; missing or empty image(s): {invalid}")
+        raise ValueError(f"Reel input image validation failed; missing or invalid image(s): {invalid}")
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
     filters, inputs = [], []
@@ -490,10 +510,10 @@ def create_motion_video(topic: str, scenes: list[dict], output_path: str | Path,
     for index, image_path in enumerate(images):
         inputs.extend(["-i", str(image_path)])
         filters.append(
-            f"[{index}:v]scale={REEL_WIDTH}:{REEL_HEIGHT}:force_original_aspect_ratio=increase,"
-            f"crop={REEL_WIDTH}:{REEL_HEIGHT},"
+            f"[{index}:v]scale=720:1280:force_original_aspect_ratio=increase,"
+            "crop=720:1280,"
             f"zoompan=z='min(zoom+0.00045,1.07)':x='iw/2-(iw/zoom/2)':"
-            f"y='ih/2-(ih/zoom/2)':d={scene_frames}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={FPS},"
+            f"y='ih/2-(ih/zoom/2)':d={scene_frames}:s=720x1280:fps={FPS},"
             "setsar=1,format=yuv420p,settb=AVTB[v{}]".format(index)
         )
     last = "v0"
@@ -502,13 +522,13 @@ def create_motion_video(topic: str, scenes: list[dict], output_path: str | Path,
         offset = index * scene_step
         filters.append(f"[{last}][v{index}]xfade=transition=fade:duration={transition_seconds}:offset={offset:.6f}[{label}]")
         last = label
-    filters.append(f"[{last}]trim=duration={duration:.6f},setpts=PTS-STARTPTS[outv]")
+    filters.append(f"[{last}]trim=duration={duration:.6f},setpts=PTS-STARTPTS,scale={REEL_WIDTH}:{REEL_HEIGHT}[outv]")
     result = subprocess.run(
         [ffmpeg, "-y", *inputs, "-filter_complex", ";".join(filters),
          "-map", "[outv]", "-an", "-t", f"{duration:.6f}", "-c:v", "libx264",
-         "-crf", "20", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+         "-crf", "20", "-preset", "ultrafast", "-threads", "2", "-pix_fmt", "yuv420p",
          "-r", str(FPS), "-movflags", "+faststart", str(output)],
-        capture_output=True, text=True, timeout=300, check=False,
+        capture_output=True, text=True, timeout=180, check=False,
     )
     if result.returncode or not output.is_file() or output.stat().st_size < 1024:
         output_state = f"exists={output.is_file()}, size={output.stat().st_size if output.is_file() else 0}"
@@ -576,9 +596,9 @@ def process_video(video_path: str | Path, voice_path: str | Path, subtitle_path:
          f"[2:a]volume=0.10,apad,atrim=0:{duration_text}[music];[voice][music]amix=inputs=2:duration=longest:"
          "dropout_transition=0,alimiter=limit=0.95[audio]",
          "-map", "[video]", "-map", "[audio]", "-t", duration_text, "-c:v", "libx264", "-crf", "18",
-         "-preset", "ultrafast", "-r", str(FPS), "-c:a", "aac", "-b:a", "128k",
+         "-preset", "ultrafast", "-threads", "2", "-r", str(FPS), "-c:a", "aac", "-b:a", "128k",
          "-movflags", "+faststart", str(output)],
-        capture_output=True, text=True, timeout=300, check=False,
+        capture_output=True, text=True, timeout=180, check=False,
     )
     if result.returncode or not output.is_file() or output.stat().st_size < 1024:
         output_state = f"exists={output.is_file()}, size={output.stat().st_size if output.is_file() else 0}"
