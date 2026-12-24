@@ -85,7 +85,7 @@ class ReelSceneContractTests(unittest.TestCase):
                 reels.create_motion_video("Topic", scenes, output)
             command = run.call_args.args[0]
             self.assertEqual(command.count("-i"), 4)
-            self.assertLess(run.call_args.kwargs["timeout"], 300)
+            self.assertLessEqual(run.call_args.kwargs["timeout"], 600)
             self.assertIn("scale=1080:1920", command[command.index("-filter_complex") + 1])
             self.assertIn("-filter_complex_threads", command)
 

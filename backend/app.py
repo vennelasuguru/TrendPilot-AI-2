@@ -12,6 +12,7 @@ import math
 import random
 import re
 import time
+import wave
 import errno
 import sqlite3
 import shutil
@@ -4192,12 +4193,33 @@ def _reel_ffmpeg_available() -> bool:
         return False
 
 
-REEL_MAX_GENERATION_ATTEMPTS = 4
+try:
+    REEL_MAX_GENERATION_ATTEMPTS = max(1, int(os.getenv("REEL_MAX_GENERATION_ATTEMPTS", "4")))
+except ValueError:
+    REEL_MAX_GENERATION_ATTEMPTS = 4
 REEL_STALE_AFTER = timedelta(minutes=30)
 
 
 def recover_interrupted_reel_jobs():
     """Release durable image reservations and make abandoned work retryable."""
+    for database_attempt in range(3):
+        try:
+            recovered = _recover_interrupted_reel_jobs_once()
+            break
+        except Exception as exc:
+            if getattr(exc, "sqlstate", None) not in ("40P01", "40001") or database_attempt == 2:
+                raise
+            logger.warning(
+                "reel_recovery_deadlock_retry attempt=%s max_attempts=3",
+                database_attempt + 1,
+            )
+            time.sleep(0.1 * (database_attempt + 1))
+    for reel_id, user_id in recovered:
+        log("reel_worker_recovered", f"Reel #{reel_id} queued for automatic retry.", user_id)
+    return len(recovered)
+
+
+def _recover_interrupted_reel_jobs_once():
     stale_before = (now() - REEL_STALE_AFTER).isoformat()
     timestamp = now().isoformat()
     account = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip() or "shared-cloudflare-account"
@@ -4255,9 +4277,7 @@ def recover_interrupted_reel_jobs():
             (timestamp, "Automatic generation retry queued after app recovery.",
              REEL_MAX_GENERATION_ATTEMPTS),
         )
-    for reel_id, user_id in recovered:
-        log("reel_worker_recovered", f"Reel #{reel_id} queued for automatic retry.", user_id)
-    return len(recovered)
+    return recovered
 
 
 def _reel_generation_status() -> tuple[bool, str]:
@@ -4337,7 +4357,7 @@ def _generate_reel_artifacts(user_id: str, reel_id: int, topic: str, source_cont
     folder = _reel_folder(user_id, reel_id)
     with connect() as c:
         existing = c.execute(
-            "SELECT scenes_json,video_path,voiceover_path,narration FROM reel_suggestions "
+            "SELECT scenes_json,video_path,voiceover_path,narration,video_prompt,caption,hashtags FROM reel_suggestions "
             "WHERE id=? AND owner_user_id=?", (reel_id, user_id),
         ).fetchone()
     if existing:
@@ -4358,7 +4378,29 @@ def _generate_reel_artifacts(user_id: str, reel_id: int, topic: str, source_cont
             else:
                 _process_reel_files(user_id, reel_id, voice_path=voice_path, source_validated=True)
                 return
-    assets = reel_tools.generate_reel_assets(topic, source_context)
+    # A failed Reel is an existing draft. Continue from its persisted copy so
+    # recovery never replaces narration or scene choices with fresh AI output.
+    stored_scenes = []
+    if existing:
+        try:
+            stored_scenes = json.loads(existing["scenes_json"] or "[]")
+        except (TypeError, ValueError):
+            stored_scenes = []
+    if (existing and str(existing["narration"] or "").strip()
+            and reel_tools.MIN_REEL_SCENES <= len(stored_scenes) <= REEL_IMAGE_COUNT):
+        try:
+            stored_hashtags = json.loads(existing["hashtags"] or "[]")
+        except (TypeError, ValueError):
+            stored_hashtags = []
+        assets = {
+            "scenes": stored_scenes,
+            "narration": existing["narration"],
+            "video_prompt": existing["video_prompt"] or f"Existing scenes about: {topic}",
+            "caption": existing["caption"] or topic,
+            "hashtags": stored_hashtags,
+        }
+    else:
+        assets = reel_tools.generate_reel_assets(topic, source_context)
     scenes = list(assets.get("scenes") or [])
     generated_images = 0
     if not reel_tools.MIN_REEL_SCENES <= len(scenes) <= REEL_IMAGE_COUNT:
@@ -4462,7 +4504,17 @@ def _generate_reel_artifacts(user_id: str, reel_id: int, topic: str, source_cont
             with connect() as c:
                 c.execute("UPDATE reel_suggestions SET scenes_json=?,updated_at=? WHERE id=? AND owner_user_id=?",
                           (json.dumps(scenes), now().isoformat(), reel_id, user_id))
-            voice = reel_tools.generate_voiceover(assets["narration"], folder / "voiceover.wav")
+            voice = Path(existing["voiceover_path"] or folder / "voiceover.wav") if existing else folder / "voiceover.wav"
+            if not voice.is_file() and str(voice):
+                media_storage.ensure_local(voice, OUTPUTS)
+            voice_is_valid = voice.is_file() and voice.stat().st_size >= 128
+            if voice_is_valid:
+                try:
+                    voice_is_valid = reel_tools.wav_duration(voice) > 0
+                except (OSError, RuntimeError, ValueError, wave.Error):
+                    voice_is_valid = False
+            if not voice_is_valid:
+                voice = reel_tools.generate_voiceover(assets["narration"], folder / "voiceover.wav")
             media_storage.store_file(voice, OUTPUTS)
             narration_duration = reel_tools.wav_duration(voice)
         source_path = folder / "source.mp4"
@@ -4540,20 +4592,30 @@ def _start_reel_worker(user_id: str, trend: dict, reel_id: int):
             return False
         _reel_jobs.add(job)
 
-    try:
-        with connect() as c:
-            claimed = c.execute(
-                "UPDATE reel_suggestions SET status='processing',error=NULL,next_retry_at=NULL,"
-                "generation_attempts=generation_attempts+1,updated_at=? "
-                "WHERE id=? AND owner_user_id=? AND status IN ('trend_discovered','failed','rejected','awaiting_video') "
-                "AND generation_attempts<?",
-                (now().isoformat(), reel_id, user_id, REEL_MAX_GENERATION_ATTEMPTS),
+    claimed = None
+    for database_attempt in range(3):
+        try:
+            with connect() as c:
+                claimed = c.execute(
+                    "UPDATE reel_suggestions SET status='processing',error=NULL,next_retry_at=NULL,"
+                    "generation_attempts=generation_attempts+1,updated_at=? "
+                    "WHERE id=? AND owner_user_id=? AND status IN ('trend_discovered','failed','rejected','awaiting_video') "
+                    "AND generation_attempts<?",
+                    (now().isoformat(), reel_id, user_id, REEL_MAX_GENERATION_ATTEMPTS),
+                )
+            break
+        except Exception as exc:
+            sqlstate = getattr(exc, "sqlstate", None)
+            if sqlstate not in ("40P01", "40001") or database_attempt == 2:
+                with _reel_job_lock:
+                    _reel_jobs.discard(job)
+                logger.exception("Reel worker database claim failed for Reel %s", reel_id)
+                return False
+            logger.warning(
+                "reel_worker_claim_transaction_retry reel_id=%s attempt=%s sqlstate=%s",
+                reel_id, database_attempt + 1, sqlstate,
             )
-    except Exception:
-        with _reel_job_lock:
-            _reel_jobs.discard(job)
-        logger.exception("Reel worker database claim failed for Reel %s", reel_id)
-        return False
+            time.sleep(0.1 * (database_attempt + 1))
     if claimed.rowcount != 1:
         with _reel_job_lock:
             _reel_jobs.discard(job)
@@ -4694,6 +4756,99 @@ def list_reel_suggestions(user=Depends(require_user)):
             "video_generation_message": generation_message,
             "hardware": reel_tools.hardware_report(REEL_OUTPUTS),
             "paid_video_generation": False, "ffmpeg_available": _reel_ffmpeg_available()}
+
+
+@app.post("/api/reel-suggestions/recover-failed")
+def recover_one_failed_reel(user=Depends(require_user)):
+    """Owner-authorized recovery of one existing Reel using only saved content."""
+    current_owner = owner_id(user)
+
+    # Choose an existing failed generation for this owner. The selected record
+    # is then claimed with a status-guarded update, so simultaneous requests
+    # cannot start duplicate work for the same Reel.
+    with connect() as c:
+        candidate = c.execute(
+            "SELECT id,topic,source_context,scenes_json,narration FROM reel_suggestions "
+            "WHERE owner_user_id=? AND status='failed' AND linked_post_id IS NULL "
+            "ORDER BY created_at,id LIMIT 1",
+            (current_owner,),
+        ).fetchone()
+    if not candidate:
+        raise HTTPException(404, "No unlinked Failed Reel is available for recovery.")
+    candidate = dict(candidate)
+    try:
+        scenes = json.loads(candidate.get("scenes_json") or "[]")
+    except (TypeError, ValueError):
+        scenes = []
+    if (not str(candidate.get("narration") or "").strip()
+            or not reel_tools.MIN_REEL_SCENES <= len(scenes) <= REEL_IMAGE_COUNT):
+        raise HTTPException(
+            409,
+            "This Failed Reel does not have complete saved narration and scenes; recovery was not started.",
+        )
+
+    # Restore each saved image from PostgreSQL media storage when needed and
+    # refuse recovery if any of the original scene images is unavailable.
+    for scene in scenes:
+        if not isinstance(scene, dict) or not scene.get("image_path"):
+            raise HTTPException(409, "A saved scene image is missing; recovery was not started.")
+        image_path = Path(scene["image_path"])
+        try:
+            if not image_path.is_file():
+                media_storage.ensure_local(image_path, OUTPUTS)
+            if not _post_image_is_valid(image_path):
+                raise ValueError("invalid image")
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise HTTPException(
+                409,
+                "A saved scene image could not be verified; recovery was not started.",
+            ) from exc
+
+    # Retrying the claim transaction with a fresh connection is safe because
+    # the guarded update only transitions this existing failed row once.
+    claimed = None
+    for database_attempt in range(3):
+        try:
+            with connect() as c:
+                claimed = c.execute(
+                    "UPDATE reel_suggestions SET status='trend_discovered',error=NULL,"
+                    "next_retry_at=NULL,generation_attempts=0,updated_at=? "
+                    "WHERE id=? AND owner_user_id=? AND status='failed' "
+                    "AND linked_post_id IS NULL RETURNING id",
+                    (now().isoformat(), candidate["id"], current_owner),
+                )
+            break
+        except Exception as exc:
+            sqlstate = getattr(exc, "sqlstate", None)
+            if sqlstate not in ("40P01", "40001") or database_attempt == 2:
+                logger.exception("Owner-authorized Reel recovery claim failed")
+                raise HTTPException(503, "Reel recovery could not safely claim the existing Reel.") from exc
+            logger.warning(
+                "owner_reel_recovery_claim_retry reel_id=%s attempt=%s sqlstate=%s",
+                candidate["id"], database_attempt + 1, sqlstate,
+            )
+            time.sleep(0.1 * (database_attempt + 1))
+    if not claimed or claimed.rowcount != 1:
+        raise HTTPException(409, "The Failed Reel changed before recovery could claim it.")
+
+    started = _start_reel_worker(
+        current_owner,
+        {"topic": candidate["topic"], "source": "Owner-authorized recovery",
+         "summary": candidate.get("source_context") or ""},
+        int(candidate["id"]),
+    )
+    if not started:
+        with connect() as c:
+            c.execute(
+                "UPDATE reel_suggestions SET status='failed',error=?,next_retry_at=?,updated_at=? "
+                "WHERE id=? AND owner_user_id=? AND status='trend_discovered'",
+                ("Owner-authorized recovery could not start; automatic retry remains queued.",
+                 (now() + timedelta(seconds=60)).isoformat(), now().isoformat(),
+                 candidate["id"], current_owner),
+            )
+        raise HTTPException(503, "Recovery could not start; the existing Reel remains queued for automatic recovery.")
+
+    return {"ok": True, "status": "processing", "message": "The existing Failed Reel is being recovered."}
 
 
 @app.get("/api/reel-suggestions/{reel_id}/colab-job")
@@ -5025,17 +5180,23 @@ def _process_reel_files(user_id: str, reel_id: int, voice_path: str | Path | Non
         _, storage_errors = media_storage.sync_tree(folder, OUTPUTS, replace_existing=True)
         if storage_errors:
             raise RuntimeError(f"Could not persist {len(storage_errors)} Reel media file(s) to PostgreSQL.")
+        if media_storage.enabled():
+            stored_final = media_storage.read_file(final, OUTPUTS)
+            if not stored_final or hashlib.sha256(stored_final).digest() != hashlib.sha256(final.read_bytes()).digest():
+                raise RuntimeError("The validated final MP4 could not be verified in PostgreSQL media storage.")
         with connect() as c:
-            c.execute(
+            updated = c.execute(
                 """UPDATE reel_suggestions SET voiceover_path=?,subtitles_path=?,final_video_path=?,thumbnail_path=?,
                    status='ready_for_review',error=NULL,updated_at=? WHERE id=? AND owner_user_id=?
                    AND status='processing'""",
                 (str(voice), str(subtitles), str(final), str(thumbnail), now().isoformat(), reel_id, user_id),
             )
+        if updated.rowcount != 1:
+            raise RuntimeError("Reel status changed before the verified MP4 could be marked ready for approval.")
         log("reel_processed", f"Reel #{reel_id} is ready for human review.", user_id)
     except Exception as exc:
         with connect() as c:
-            c.execute("UPDATE reel_suggestions SET status='failed',error=?,updated_at=? WHERE id=? AND owner_user_id=?",
+            c.execute("UPDATE reel_suggestions SET status='failed',error=?,updated_at=? WHERE id=? AND owner_user_id=? AND status='processing'",
                       (str(exc), now().isoformat(), reel_id, user_id))
         log("reel_processing_error", f"Reel #{reel_id}: {exc}", user_id)
         raise

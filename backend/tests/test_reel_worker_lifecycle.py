@@ -104,6 +104,66 @@ class ReelWorkerLifecycleTests(unittest.TestCase):
             render.assert_not_called()
             self.assertTrue(any("status='ready_for_review'" in sql for sql, _ in connection.calls))
 
+    def test_failed_reel_reuses_saved_scenes_narration_and_voiceover(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            folder = Path(temp_dir)
+            scenes = []
+            for index in range(3):
+                image = folder / f"scene-{index}.jpg"
+                Image.new("RGB", (32, 32), (index * 40, 20, 10)).save(image)
+                scenes.append({"image_path": str(image), "image_prompt": f"Saved topic scene {index}",
+                               "description": f"Saved scene {index}"})
+            voice = folder / "voiceover.wav"
+            voice.write_bytes(b"existing narration audio" * 20)
+            source = folder / "source.mp4"
+            source.write_bytes(b"broken source video")
+            existing = {
+                "scenes_json": json.dumps(scenes), "video_path": str(source),
+                "voiceover_path": str(voice), "narration": "Original saved narration.",
+                "video_prompt": "Original saved prompt", "caption": "Original saved caption",
+                "hashtags": '["OriginalTag"]',
+            }
+            updates = []
+
+            def handler(sql, params):
+                if "SELECT scenes_json" in sql:
+                    return FakeCursor(row=existing)
+                if "SELECT reserved_images" in sql:
+                    return FakeCursor(row={"reserved_images": 0})
+                updates.append((sql, params))
+                return FakeCursor(rowcount=1)
+
+            connection = FakeConnection(handler)
+
+            def create_motion(topic, render_scenes, output, duration):
+                self.assertEqual(topic, "Original topic")
+                self.assertEqual([scene["image_path"] for scene in render_scenes],
+                                 [scene["image_path"] for scene in scenes])
+                output = Path(output)
+                output.write_bytes(b"rendered valid source")
+                return output
+
+            with patch.object(app, "_reel_generation_status", return_value=(True, "ready")), \
+                 patch.object(app, "connect", return_value=connection), \
+                 patch.object(app, "_reel_folder", return_value=folder), \
+                 patch.object(app.reel_tools, "generate_reel_assets") as generate_assets, \
+                 patch.object(app.reel_tools, "generate_voiceover") as generate_voice, \
+                 patch.object(app.reel_tools, "create_motion_video", side_effect=create_motion) as render, \
+                 patch.object(app.reel_tools, "validate_video", side_effect=ValueError("invalid source")), \
+                 patch.object(app.reel_tools, "wav_duration", return_value=8.0), \
+                 patch.object(app.media_storage, "store_file"), \
+                 patch.object(app, "_process_reel_files") as finish:
+                app._generate_reel_artifacts("owner-1", 52, "Original topic")
+
+            generate_assets.assert_not_called()
+            generate_voice.assert_not_called()
+            render.assert_called_once()
+            finish.assert_called_once_with("owner-1", 52, voice_path=voice, source_validated=True)
+            asset_updates = [params for sql, params in updates if "SET video_prompt=?,narration=?" in sql]
+            self.assertTrue(asset_updates)
+            self.assertEqual(asset_updates[0][1], "Original saved narration.")
+            self.assertEqual(asset_updates[0][2], "Original saved caption")
+
     def test_retry_reuses_three_valid_topic_images_and_generates_only_missing(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -174,6 +234,46 @@ class ReelWorkerLifecycleTests(unittest.TestCase):
         self.assertIn("worker stopped", recovery_update[1][0].lower())
         self.assertIsNotNone(recovery_update[1][1])
         self.assertIn("reserved_images=0", recovery_update[0])
+
+    def test_recovery_retries_only_postgres_deadlocks(self):
+        class DeadlockError(RuntimeError):
+            sqlstate = "40P01"
+
+        connections = []
+        deadlock_pending = [True]
+
+        def handler(sql, params):
+            if "WHERE status='failed' AND next_retry_at IS NULL" in sql and deadlock_pending[0]:
+                deadlock_pending[0] = False
+                raise DeadlockError("deadlock detected")
+            return FakeCursor(rowcount=1)
+
+        def connect():
+            connection = FakeConnection(handler)
+            connections.append(connection)
+            return connection
+
+        with patch.object(app, "connect", side_effect=connect), \
+             patch.object(app.time, "sleep") as sleep:
+            self.assertEqual(app.recover_interrupted_reel_jobs(), 0)
+
+        self.assertEqual(len(connections), 2)
+        sleep.assert_called_once_with(0.1)
+
+    def test_recovery_does_not_retry_other_database_errors(self):
+        class DatabaseError(RuntimeError):
+            sqlstate = "XX000"
+
+        connection = FakeConnection(
+            lambda sql, params: (_ for _ in ()).throw(DatabaseError("database error"))
+            if "WHERE status='failed' AND next_retry_at IS NULL" in sql
+            else FakeCursor(rowcount=1)
+        )
+        with patch.object(app, "connect", return_value=connection), \
+             patch.object(app.time, "sleep") as sleep:
+            with self.assertRaisesRegex(DatabaseError, "database error"):
+                app.recover_interrupted_reel_jobs()
+        sleep.assert_not_called()
 
     def test_automatic_queue_starts_worker_for_authenticated_account(self):
         def handler(sql, params):

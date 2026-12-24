@@ -35,7 +35,10 @@ REEL_HEIGHT = 1920
 FPS = 24
 MIN_REEL_SCENES = 3
 MAX_REEL_SCENES = 4
-FFMPEG_RENDER_TIMEOUT = 240
+try:
+    FFMPEG_RENDER_TIMEOUT = max(60, int(os.getenv("REEL_FFMPEG_RENDER_TIMEOUT", "600")))
+except ValueError:
+    FFMPEG_RENDER_TIMEOUT = 600
 logger = logging.getLogger(__name__)
 
 

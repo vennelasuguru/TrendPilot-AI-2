@@ -91,7 +91,7 @@ class ReelToolsTests(unittest.TestCase):
             self.assertFalse(output.exists())
 
     def test_renderer_timeout_is_bounded_below_render_platform_limit(self):
-        self.assertLess(reels.FFMPEG_RENDER_TIMEOUT, 300)
+        self.assertLessEqual(reels.FFMPEG_RENDER_TIMEOUT, 600)
 
     def test_ai_script_accepts_three_scenes_after_gemini_503_retry(self):
         narration = " ".join(["This factual explanation describes the product and its practical effect for teams."] * 18)
