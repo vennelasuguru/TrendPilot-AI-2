@@ -545,6 +545,7 @@ html, body {
 .post-preview-dialog{position:relative;width:min(1040px,calc(100vw - 32px));max-height:calc(100vh - 36px);overflow:auto;padding:30px;background:#fff}
 .post-preview-grid{display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,1.1fr);align-items:start;gap:26px}
 .post-preview-grid>img,.post-preview-grid>.image-fallback{display:block;width:100%;max-height:calc(100vh - 100px);aspect-ratio:4/5;object-fit:contain;object-position:center;border-radius:10px;background:#f1f4fa}
+.post-preview-grid>.image-fallback[hidden]{display:none}
 .post-preview-copy{min-width:0;padding:10px 4px 4px;color:#17213b}
 .post-preview-copy h2{margin:8px 0 20px;font-size:22px;line-height:1.25;overflow-wrap:anywhere}
 .post-preview-copy h3{margin:18px 0 7px;color:#34415b;font-size:12px}

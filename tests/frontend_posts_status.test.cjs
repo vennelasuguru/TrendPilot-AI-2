@@ -6,6 +6,7 @@ const vm = require("node:vm");
 
 const status = require("../frontend/static/post-status.js");
 const appJs = fs.readFileSync(path.join(__dirname, "../frontend/static/app.js"), "utf8");
+const styleCss = fs.readFileSync(path.join(__dirname, "../frontend/static/style.css"), "utf8");
 const indexHtml = fs.readFileSync(path.join(__dirname, "../frontend/static/index.html"), "utf8");
 
 test("Posts keeps only the requested filters", () => {
@@ -92,6 +93,8 @@ test("Posts preview binds each backend post's image, topic, full caption, and ha
 
   assert.equal(rendered.length, 3);
   assert.match(rendered[0].innerHTML, /src="\/media\/first\.jpg"[\s\S]*?class="post-preview-copy"/);
+  assert.match(rendered[0].innerHTML, /class="image-fallback" hidden>Image unavailable/);
+  assert.match(styleCss, /\.post-preview-grid>\.image-fallback\[hidden\]\{display:none\}/);
   assert.match(rendered[0].innerHTML, /<h2>First topic<\/h2>/);
   assert.match(rendered[0].innerHTML, /First full description\.\nIncludes more detail\./);
   assert.match(rendered[0].innerHTML, /#AI #Research/);
