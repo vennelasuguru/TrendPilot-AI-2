@@ -17,6 +17,7 @@ import platform
 import tempfile
 import time
 import requests
+import threading
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -32,8 +33,12 @@ REEL_HEIGHT = 1920
 FPS = 24
 
 
-def hardware_report(output_dir=None) -> dict:
-    """Report capacity without importing a GPU framework or loading models."""
+_hardware_report_lock = threading.Lock()
+_hardware_report_cache = {}
+_HARDWARE_REPORT_CACHE_TTL = 120
+
+
+def _collect_hardware_report(output_dir=None) -> dict:
     total_ram = available_ram = None
     try:
         import ctypes
@@ -90,6 +95,26 @@ def hardware_report(output_dir=None) -> dict:
             "model_memory_estimate_note": "Approximate 2B FP16 weights only; runtime needs additional RAM/VRAM and is not estimated here.",
             "model_load_allowed": False,
             "local_video_model": "disabled: Wan2.1 is run only in the interactive Colab notebook"}
+
+
+def hardware_report(output_dir=None) -> dict:
+    """Return a short-lived capacity snapshot without repeating system probes."""
+    try:
+        cache_key = str(Path(output_dir or Path.cwd()).resolve())
+    except OSError:
+        cache_key = str(output_dir or Path.cwd())
+    now = time.monotonic()
+    with _hardware_report_lock:
+        entry = _hardware_report_cache.get(cache_key)
+        if entry and now < entry[0]:
+            return dict(entry[1])
+        report = _collect_hardware_report(output_dir)
+        _hardware_report_cache[cache_key] = (now + _HARDWARE_REPORT_CACHE_TTL, report)
+        if len(_hardware_report_cache) > 16:
+            expired = [key for key, value in _hardware_report_cache.items() if now >= value[0]]
+            for key in expired:
+                _hardware_report_cache.pop(key, None)
+        return dict(report)
 
 
 def select_video_provider(report=None) -> str:

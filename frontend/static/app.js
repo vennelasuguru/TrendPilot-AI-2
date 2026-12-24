@@ -732,11 +732,11 @@ function renderPostChart(performance, loading = false, premium = false) {
 }
 
 function renderTopPost(post) {
-  return `<article class="panel top-post"><div class="section-head"><div><h2>Top Performing Post</h2></div><span class="top-badge">🔥 Top Post</span></div><div class="top-post-body">${post.image_url ? `<img src="${esc(post.image_url)}" alt="${esc(post.caption || "Instagram post")}">` : `<div class="image-fallback">Image unavailable</div>`}<div class="top-post-info"><b>${esc(post.caption || "Caption unavailable")}</b><small class="top-post-date">${dateLabel(post.published_at)}</small><div class="post-metrics"><span class="metric-views"><i>◉</i><b>${number(post.insights?.views)}</b><small>Views</small></span><span class="metric-likes"><i>♥</i><b>${number(post.likes)}</b><small>Likes</small></span><span class="metric-comments"><i>○</i><b>${number(post.comments)}</b><small>Comments</small></span></div></div></div></article>`;
+  return `<article class="panel top-post"><div class="section-head"><div><h2>Top Performing Post</h2></div><span class="top-badge">🔥 Top Post</span></div><div class="top-post-body">${post.image_url ? `<img src="${esc(post.image_url)}" alt="${esc(post.caption || "Instagram post")}" loading="lazy" decoding="async">` : `<div class="image-fallback">Image unavailable</div>`}<div class="top-post-info"><b>${esc(post.caption || "Caption unavailable")}</b><small class="top-post-date">${dateLabel(post.published_at)}</small><div class="post-metrics"><span class="metric-views"><i>◉</i><b>${number(post.insights?.views)}</b><small>Views</small></span><span class="metric-likes"><i>♥</i><b>${number(post.likes)}</b><small>Likes</small></span><span class="metric-comments"><i>○</i><b>${number(post.comments)}</b><small>Comments</small></span></div></div></div></article>`;
 }
 
 function postCardMini(post, index) {
-  return `<button class="recent-post" onclick="openInsightPost(${index})">${post.image_url ? `<img src="${esc(post.image_url)}" alt="${esc(post.caption || "Instagram post")}">` : `<span class="image-fallback">No image</span>`}<span><b>${esc(post.caption || "Caption unavailable")}</b><small>${esc(dateLabel(post.published_at))}</small><small>♥ ${number(post.likes)} · ○ ${number(post.comments)} · ◉ ${number(post.insights?.views)}</small></span></button>`;
+  return `<button class="recent-post" onclick="openInsightPost(${index})">${post.image_url ? `<img src="${esc(post.image_url)}" alt="${esc(post.caption || "Instagram post")}" loading="lazy" decoding="async">` : `<span class="image-fallback">No image</span>`}<span><b>${esc(post.caption || "Caption unavailable")}</b><small>${esc(dateLabel(post.published_at))}</small><small>♥ ${number(post.likes)} · ○ ${number(post.comments)} · ◉ ${number(post.insights?.views)}</small></span></button>`;
 }
 
 async function changeInsightsDays(days) {
@@ -1357,7 +1357,7 @@ function renderReelSuggestions() {
   const cards = (state.reelSuggestions || []).map(reel => {
     const id = Number(reel.id), busy = state.reelsBusy.has(id);
     const video = reel.video_url
-      ? `<video id="reel-video-${id}" class="reel-preview w-full h-full object-cover object-center" controls playsinline preload="metadata" poster="${esc(reel.thumbnail_url || "")}" src="${esc(reel.video_url)}"></video>`
+      ? `<video id="reel-video-${id}" class="reel-preview w-full h-full object-cover object-center" controls playsinline preload="none" poster="${esc(reel.thumbnail_url || "")}" src="${esc(reel.video_url)}"></video>`
       : `<div class="reel-video-placeholder">${reel.status === "failed" ? "Reel generation failed. Review the error below and retry when ready." : "Reel is being generated automatically."}</div>`;
     let actions = "";
     if (reel.status === "processing" || reel.status === "trend_discovered") actions += `<span class="reel-processing">Working… this page will refresh automatically.</span>`;
@@ -2013,7 +2013,7 @@ setInterval(async () => {
   } catch (error) {
     console.error("Automatic post status refresh failed:", error);
   }
-}, 15000);
+}, 5000);
 
 setInterval(() => {
   if (state.authenticated && state.route === "reels" &&

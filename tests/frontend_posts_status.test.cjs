@@ -116,6 +116,9 @@ test("all five data sections render cached data before background refreshes", ()
   assert.match(appJs, /if \(\["dashboard", "trends", "posts"\]\.includes\(state\.route\)[\s\S]*?void loadDashboard\(\)/);
   assert.match(appJs, /Date\.now\(\) - state\.suggestionsUpdatedAt > CACHE_BACKGROUND_REFRESH_AFTER_MS/);
   assert.match(appJs, /Date\.now\(\) - state\.reelsUpdatedAt > CACHE_BACKGROUND_REFRESH_AFTER_MS/);
+  assert.match(appJs, /top-post-body[\s\S]*?loading="lazy" decoding="async"/);
+  assert.match(appJs, /class="recent-post"[\s\S]*?loading="lazy" decoding="async"/);
+  assert.match(appJs, /reel-preview[\s\S]*?preload="none"/);
 });
 
 test("caption display prints each caption and hashtag entry once", () => {

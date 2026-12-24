@@ -1,4 +1,4 @@
-﻿
+
 from __future__ import annotations
 
 import os
@@ -616,8 +616,20 @@ def init_db():
             "ON suggested_posts(owner_user_id,status,created_at)"
         )
         c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_suggestions_owner_created "
+            "ON suggested_posts(owner_user_id,created_at DESC,id DESC)"
+        )
+        c.execute(
             "CREATE INDEX IF NOT EXISTS idx_reels_owner_status "
             "ON reel_suggestions(owner_user_id,status,created_at)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_reels_owner_created "
+            "ON reel_suggestions(owner_user_id,created_at DESC,id DESC)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_posts_owner_target_created "
+            "ON posts(owner_user_id,target_account_id,created_at DESC)"
         )
         ensure_column("posts", "post_type", "TEXT NOT NULL DEFAULT 'post'")
         ensure_column("posts", "reel_id", "INTEGER")
@@ -4087,6 +4099,8 @@ _reel_job_lock = threading.Lock()
 _reel_quota_lock = threading.Lock()
 _reel_render_lock = threading.BoundedSemaphore(1)
 _reel_jobs: set[tuple[str, str]] = set()
+_reel_duration_cache_lock = threading.Lock()
+_reel_duration_cache: dict[tuple[str, int, int], float] = {}
 
 
 def _reel_folder(user_id: str, reel_id: int) -> Path:
@@ -4094,23 +4108,30 @@ def _reel_folder(user_id: str, reel_id: int) -> Path:
     return REEL_OUTPUTS / owner_key / str(int(reel_id))
 
 
+def _cached_reel_duration(path: str | Path) -> float:
+    video_path = Path(path).resolve()
+    stat = video_path.stat()
+    cache_key = (str(video_path), stat.st_mtime_ns, stat.st_size)
+    with _reel_duration_cache_lock:
+        cached = _reel_duration_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    duration = reel_tools.probe_video_duration(video_path)
+    with _reel_duration_cache_lock:
+        if len(_reel_duration_cache) >= 256:
+            _reel_duration_cache.clear()
+        _reel_duration_cache[cache_key] = duration
+    return duration
+
+
 def _reel_view(row: dict, user_id: str) -> dict:
     result = dict(row)
     expected_folder = _reel_folder(user_id, result.get("id")).resolve()
-    for column in ("video_path", "voiceover_path", "subtitles_path", "final_video_path", "thumbnail_path"):
-        value = result.get(column)
-        if not value:
-            continue
-        path = Path(value).resolve()
-        if path.parent == expected_folder and not path.is_file():
-            try:
-                media_storage.ensure_local(path, OUTPUTS)
-            except Exception:
-                logger.exception("Reel media restore from PostgreSQL failed")
     result["hashtags"] = json.loads(result.get("hashtags") or "[]")
     result.pop("owner_user_id", None)
     renderable_video = result.get("provider") in REEL_RENDERABLE_PROVIDERS
-    has_final = bool(result.get("final_video_path")) and renderable_video
+    final_video_path = result.get("final_video_path")
+    has_final = bool(final_video_path) and renderable_video
     has_source = bool(result.get("video_path")) and renderable_video
     if not renderable_video and result.get("status") == "ready_for_review":
         result["status"] = "failed"
@@ -4130,9 +4151,10 @@ def _reel_view(row: dict, user_id: str) -> dict:
         result["scenes"] = []
     result.pop("scenes_json", None)
     duration = None
-    if has_final:
+    final_path = Path(final_video_path).resolve() if has_final else None
+    if final_path and final_path.parent == expected_folder and final_path.is_file():
         try:
-            duration = reel_tools.probe_video_duration(result.get("final_video_path"))
+            duration = _cached_reel_duration(final_path)
         except (OSError, RuntimeError, ValueError):
             pass
     result["duration"] = round(duration, 2) if duration is not None else None
@@ -4145,7 +4167,7 @@ def _reel_view(row: dict, user_id: str) -> dict:
     )
     result["thumbnail_url"] = (
         f"/api/reel-suggestions/{result['id']}/video?kind=thumbnail"
-        if has_final and thumbnail_path and Path(thumbnail_path).is_file() else None
+        if has_final and thumbnail_path and Path(thumbnail_path).resolve().parent == expected_folder else None
     )
     result["source_video_url"] = (
         f"/api/reel-suggestions/{result['id']}/video?kind=source"
@@ -4266,11 +4288,14 @@ def _reel_record(reel_id: int, user_id: str):
 
 
 def _reels_created_today(user_id: str) -> int:
-    today = now().date().isoformat()
+    current_day = now().date()
+    today = current_day.isoformat()
+    tomorrow = (current_day + timedelta(days=1)).isoformat()
     with connect() as c:
         row = c.execute(
-            "SELECT COUNT(*) AS n FROM reel_suggestions WHERE owner_user_id=? AND substr(created_at,1,10)=?",
-            (user_id, today),
+            "SELECT COUNT(*) AS n FROM reel_suggestions "
+            "WHERE owner_user_id=? AND created_at>=? AND created_at<?",
+            (user_id, today, tomorrow),
         ).fetchone()
     return int(row["n"] or 0)
 
@@ -5317,6 +5342,7 @@ def _account_post_filter(current_owner: str, active_id: str) -> tuple:
 def dashboard(user=Depends(require_user)):
     current_owner = owner_id(user)
     cur_active_id = active_account_id(user)
+    current_day = now().date()
 
     # Serve from in-process memory cache when fresh to avoid a full DB
     # round-trip on every navigation back to the dashboard.
@@ -5366,12 +5392,12 @@ def dashboard(user=Depends(require_user)):
             f"""
             SELECT image_path
             FROM posts
-            WHERE substr(created_at,1,10)=?
+            WHERE created_at>=? AND created_at<?
               AND {post_filter}
               AND caption IS NOT NULL
               AND TRIM(caption)!=''
             """,
-            (now().date().isoformat(), *post_params)
+            (current_day.isoformat(), (current_day + timedelta(days=1)).isoformat(), *post_params)
         ).fetchall()
 
         trend_refresh = c.execute(
@@ -5393,7 +5419,7 @@ def dashboard(user=Depends(require_user)):
             FROM daily_generation_runs
             WHERE run_date=?
             """,
-            (f"{now().date().isoformat()}:{current_owner}",),
+            (f"{current_day.isoformat()}:{current_owner}",),
         ).fetchone()
 
         # Merged from the second connect() block — avoids an extra DB

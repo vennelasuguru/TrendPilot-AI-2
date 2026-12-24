@@ -17,6 +17,15 @@ from PIL import Image
 
 
 class ReelToolsTests(unittest.TestCase):
+    def test_hardware_report_reuses_short_lived_probe_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            reels, "_collect_hardware_report", return_value={"gpu": "test-gpu"}
+        ) as collect:
+            first = reels.hardware_report(directory)
+            second = reels.hardware_report(directory)
+        self.assertEqual(first, second)
+        collect.assert_called_once_with(directory)
+
     def test_reel_assets_generate_topic_specific_explanations_for_multiple_topics(self):
         topics = (
             ("PostgreSQL adds vector indexing", "Vector indexes speed similarity search over embeddings."),
@@ -267,6 +276,28 @@ class ReelWorkflowTests(unittest.TestCase):
             result = app.list_reel_suggestions(self.user)
         self.assertEqual(result["daily_target"], 3)
         self.assertEqual(result["daily_count"], 1)
+
+    def test_reel_list_view_defers_missing_media_restore_until_media_request(self):
+        reel_id = 9876
+        folder = app._reel_folder(self.user["user_id"], reel_id)
+        row = {
+            "id": reel_id,
+            "owner_user_id": self.user["user_id"],
+            "status": "ready_for_review",
+            "provider": "local_flux_ffmpeg_motion",
+            "hashtags": '["Python"]',
+            "scenes_json": "[]",
+            "final_video_path": str(folder / "final.mp4"),
+            "thumbnail_path": str(folder / "thumbnail.jpg"),
+        }
+        with patch.object(app.media_storage, "ensure_local") as restore, patch.object(
+            app.reel_tools, "probe_video_duration"
+        ) as probe:
+            result = app._reel_view(row, self.user["user_id"])
+        restore.assert_not_called()
+        probe.assert_not_called()
+        self.assertEqual(result["video_url"], f"/api/reel-suggestions/{reel_id}/video?kind=final")
+        self.assertEqual(result["thumbnail_url"], f"/api/reel-suggestions/{reel_id}/video?kind=thumbnail")
 
     def test_daily_reel_scheduler_converts_sqlite_rows_and_creates_reel_without_worker(self):
         self._insert_trend_and_account()
