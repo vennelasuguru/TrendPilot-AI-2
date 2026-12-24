@@ -124,6 +124,20 @@ test("all five data sections render cached data before background refreshes", ()
   assert.match(appJs, /reel-preview[\s\S]*?preload="none"/);
 });
 
+test("dashboard sections load progressively in order without blocking navigation", () => {
+  const progressiveLoad = appJs.match(/async function loadDashboardProgressively\(\) \{[\s\S]*?\n\}/);
+  assert.ok(progressiveLoad);
+  const stages = ["loadInsights()", "loadDashboard()", "loadSuggestedPosts(true)", "loadReelSuggestions()"];
+  let previousIndex = -1;
+  for (const stage of stages) {
+    const stageIndex = progressiveLoad[0].indexOf(`await ${stage}`);
+    assert.ok(stageIndex > previousIndex, `${stage} follows the prior section`);
+    previousIndex = stageIndex;
+  }
+  assert.match(appJs, /void loadDashboardProgressively\(\)/);
+  assert.match(appJs, /if \(state\.route === "reels"\) renderReelSuggestions\(\)/);
+});
+
 test("caption display prints each caption and hashtag entry once", () => {
   const declaration = appJs.match(/function postCaption\(post\) \{[\s\S]*?\n\}/);
   assert.ok(declaration, "postCaption display helper exists");

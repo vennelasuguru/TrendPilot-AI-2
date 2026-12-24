@@ -3,7 +3,7 @@ const state = {
   reelSuggestions: [], reelsLoading: false, reelsBusy: new Set(), reelProvider: null, reelStatusFilter: "waiting",
   suggestedPosts: [], suggestionsGeneration: null, suggestionsLoading: false, trendsBusy: new Set(),
   suggestionsError: "", suggestionsFilter: "active", suggestionsBusy: new Set(),
-  suggestionsRequest: false, suggestionsRetrying: false,
+  suggestionsRequest: null, suggestionsRetrying: false,
   postsFilter: "all", search: "", calendarMonth: null, selectedDate: null,
   calendarView: "month", calendarPosts: [], calendarTimeZone: "Asia/Kolkata", calendarLoading: false,
   calendarError: "", calendarRequest: 0, calendarBusy: new Set(), postsBusy: new Set(),
@@ -556,9 +556,6 @@ async function loadDashboard() {
       if (state.route === "analytics") renderAnalytics();
       if (state.route === "posts") renderPosts();
       if (state.route === "calendar") loadCalendarPosts();
-      // Instagram calls are slower and already cached server-side; keep them off
-      // the critical path for the dashboard and other local content screens.
-      if (state.route === "dashboard" || state.route === "insights") void loadInsights();
     } finally {
       state.dashboardRequest = null;
     }
@@ -1215,29 +1212,33 @@ async function saveGeneratedPostEdit(postId, button) {
 }
 
 async function loadSuggestedPosts(silent = false) {
-  if (!state.authenticated || state.suggestionsRequest) return;
-  state.suggestionsRequest = true;
+  if (!state.authenticated) return;
+  if (state.suggestionsRequest) return state.suggestionsRequest;
   if (!silent) {
     state.suggestionsLoading = true;
     state.suggestionsError = "";
     if (state.route === "suggested") renderSuggestedPosts();
   }
-  try {
-    const result = await api("/api/suggested-posts");
-    if (!state.authenticated) return;
-    state.suggestedPosts = result.suggestions || [];
-    state.suggestionsGeneration = result.generation || null;
-    state.suggestionsError = "";
-    state.suggestionsUpdatedAt = Date.now();
-    _saveAccountSessionCache("suggested", result);
-  } catch (error) {
-    if (!state.authenticated) return;
-    state.suggestionsError = error.message;
-  } finally {
-    state.suggestionsLoading = false;
-    state.suggestionsRequest = false;
-    if (state.route === "suggested") renderSuggestedPosts();
-  }
+  const request = (async () => {
+    try {
+      const result = await api("/api/suggested-posts");
+      if (!state.authenticated) return;
+      state.suggestedPosts = result.suggestions || [];
+      state.suggestionsGeneration = result.generation || null;
+      state.suggestionsError = "";
+      state.suggestionsUpdatedAt = Date.now();
+      _saveAccountSessionCache("suggested", result);
+    } catch (error) {
+      if (!state.authenticated) return;
+      state.suggestionsError = error.message;
+    } finally {
+      state.suggestionsLoading = false;
+      state.suggestionsRequest = null;
+      if (state.route === "suggested") renderSuggestedPosts();
+    }
+  })();
+  state.suggestionsRequest = request;
+  return request;
 }
 
 async function retrySuggestionGeneration() {
@@ -1328,7 +1329,7 @@ function previewSuggestedPost(suggestionId) {
 async function loadReelSuggestions() {
   if (!state.authenticated || state.reelsLoading) return;
   state.reelsLoading = true;
-  renderReelSuggestions();
+  if (state.route === "reels") renderReelSuggestions();
   try {
     const result = await api("/api/reel-suggestions");
     state.reelSuggestions = result.reels || [];
@@ -1336,11 +1337,24 @@ async function loadReelSuggestions() {
     state.reelsUpdatedAt = Date.now();
     _saveAccountSessionCache("reels", result);
   } catch (error) {
-    alert(error.message);
+    console.error("Reel suggestions could not be loaded:", error);
   } finally {
     state.reelsLoading = false;
     if (state.route === "reels") renderReelSuggestions();
   }
+}
+
+// Warm dashboard sections in their display order without holding up routing.
+async function loadDashboardProgressively() {
+  if (!state.authenticated) return;
+  try { await loadInsights(); } catch (error) { console.error("Instagram data could not be loaded:", error); }
+  if (!state.authenticated) return;
+  try { await loadDashboard(); } catch (error) { console.error("Trending technologies and daily drafts could not be loaded:", error); }
+  if (!state.authenticated) return;
+  try { await loadSuggestedPosts(true); } catch (error) { console.error("Daily drafts could not be loaded:", error); }
+  if (!state.authenticated) return;
+  try { await loadReelSuggestions(); } catch (error) { console.error("Reel suggestions could not be loaded:", error); }
+  if (state.authenticated && state.route === "analytics") renderAnalytics();
 }
 
 function renderReelSuggestions() {
@@ -1974,17 +1988,7 @@ window.addEventListener("load", async () => {
   await renderRoute();
 
   // Fetch dashboard and insights in parallel — do not block one on the other.
-  const [dashError] = await Promise.allSettled([
-    loadDashboard().catch(err => { if (state.authenticated) console.error(err); }),
-    loadInsights(),
-  ]);
-
-  // Re-render after both complete (insights may still be loading; renderDashboard
-  // handles the loading state gracefully).
-  if (state.authenticated) {
-    if (state.route === "dashboard") renderDashboard();
-    if (state.route === "insights") renderInsights();
-  }
+  void loadDashboardProgressively();
 });
 
 setInterval(async () => {
