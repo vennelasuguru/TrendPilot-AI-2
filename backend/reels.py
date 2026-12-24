@@ -6,6 +6,7 @@ import base64
 import html
 import math
 import json
+import logging
 import os
 import re
 import shutil
@@ -32,6 +33,10 @@ DEFAULT_REEL_SECONDS = 8.0
 REEL_WIDTH = 1080
 REEL_HEIGHT = 1920
 FPS = 24
+MIN_REEL_SCENES = 3
+MAX_REEL_SCENES = 4
+FFMPEG_RENDER_TIMEOUT = 240
+logger = logging.getLogger(__name__)
 
 
 _hardware_report_lock = threading.Lock()
@@ -138,7 +143,7 @@ def generate_reel_assets(topic: str, source: str = "") -> dict:
 Topic/headline: {topic}
 Article summary or source context: {source or 'No article summary supplied. Explain only established background and do not invent announcement details.'}
 Return JSON only with keys narration, scenes, caption, hashtags. narration must be 110-170 spoken words, structured as a direct explanatory introduction, specific details and practical example, and meaningful conclusion. Explain what the topic is, how it works or what changed, who it affects, and a concrete real-world implication. Use only facts supported by the supplied context or well-established background. Distinguish unknown details; never invent figures, dates, product capabilities, or outcomes. Do not repeat the headline as the script. Never ask questions or use rhetorical hooks, including questions ending in '?'. Use direct explanatory statements only.
-scenes must be an array of exactly four objects with keys description, image_prompt, on_screen_text. Each scene should illustrate a different part of the complete narration in sequence, with specific relevant visual subjects; no generic laptop filler, text, logos, or unrelated imagery. on_screen_text is a concise factual subtitle-like phrase, not a question. caption must summarize this story accurately and hashtags must be an array of 4-8 relevant strings without #. Return valid JSON only."""
+    scenes must be an array of three or four objects with keys description, image_prompt, on_screen_text. Each scene should illustrate a different part of the complete narration in sequence, with specific relevant visual subjects; no generic laptop filler, text, logos, or unrelated imagery. on_screen_text is a concise factual subtitle-like phrase, not a question. caption must summarize this story accurately and hashtags must be an array of 4-8 relevant strings without #. Return valid JSON only."""
     try:
         request_data = {"model": model, "temperature": 0.35, "response_format": {"type": "json_object"},
                         "messages": [{"role": "system", "content": "You are a careful technology explainer. Follow the supplied evidence and never fabricate facts."},
@@ -158,6 +163,7 @@ scenes must be an array of exactly four objects with keys description, image_pro
                 continue
             if response.status_code not in (408, 429, 500, 502, 503, 504) or attempt == 2:
                 break
+            logger.warning("reel_ai_retry status=%s attempt=%s topic=%r", response.status_code, attempt + 1, topic[:120])
             retry_after = response.headers.get("Retry-After", "")
             try:
                 delay = min(8.0, max(0.0, float(retry_after)))
@@ -172,8 +178,8 @@ scenes must be an array of exactly four objects with keys description, image_pro
     if "?" in narration or len(re.findall(r"\b[\w'-]+\b", narration)) < 80:
         raise RuntimeError("AI returned narration that is too short or contains a question; Reel generation was stopped.")
     scenes = data.get("scenes")
-    if not isinstance(scenes, list) or len(scenes) != 4 or any(not isinstance(scene, dict) or not scene.get("image_prompt") or not scene.get("description") for scene in scenes):
-        raise RuntimeError("AI must return exactly four complete Reel scenes; generation will retry.")
+    if not isinstance(scenes, list) or not MIN_REEL_SCENES <= len(scenes) <= MAX_REEL_SCENES or any(not isinstance(scene, dict) or not scene.get("image_prompt") or not scene.get("description") for scene in scenes):
+        raise RuntimeError("AI must return three or four complete Reel scenes; generation will retry.")
     if re.search(r"\?", " ".join(str(scene.get("on_screen_text", "")) for scene in scenes)):
         raise RuntimeError("AI returned a question in scene text; Reel generation was stopped.")
     words = re.findall(r"[\w]+", topic, flags=re.UNICODE)
@@ -478,8 +484,8 @@ def create_motion_video(topic: str, scenes: list[dict], output_path: str | Path,
                         duration: float = DEFAULT_REEL_SECONDS) -> Path:
     """Render four FLUX images at final resolution with bounded filter threads."""
     ffmpeg, _ = ffmpeg_tools()
-    if len(scenes) != 4:
-        raise ValueError("A Reel needs exactly four topic-specific image scenes.")
+    if not MIN_REEL_SCENES <= len(scenes) <= MAX_REEL_SCENES:
+        raise ValueError("A Reel needs three or four topic-specific image scenes.")
     duration = max(0.1, float(duration))
     images = [Path(scene.get("image_path") or "") for scene in scenes]
     invalid = []
@@ -519,13 +525,17 @@ def create_motion_video(topic: str, scenes: list[dict], output_path: str | Path,
         filters.append(f"[{last}][v{index}]xfade=transition=fade:duration={transition_seconds}:offset={offset:.6f}[{label}]")
         last = label
     filters.append(f"[{last}]trim=duration={duration:.6f},setpts=PTS-STARTPTS[outv]")
-    result = subprocess.run(
-        [ffmpeg, "-y", "-filter_complex_threads", "1", *inputs, "-filter_complex", ";".join(filters),
+    command = [ffmpeg, "-y", "-filter_complex_threads", "1", *inputs, "-filter_complex", ";".join(filters),
          "-map", "[outv]", "-an", "-t", f"{duration:.6f}", "-c:v", "libx264",
-         "-crf", "20", "-preset", "ultrafast", "-threads", "2", "-pix_fmt", "yuv420p",
-         "-r", str(FPS), "-movflags", "+faststart", str(output)],
-        capture_output=True, text=True, timeout=180, check=False,
-    )
+         "-crf", "21", "-preset", "ultrafast", "-threads", "2", "-pix_fmt", "yuv420p",
+         "-r", str(FPS), "-movflags", "+faststart", str(output)]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True,
+                                timeout=FFMPEG_RENDER_TIMEOUT, check=False)
+    except subprocess.TimeoutExpired as exc:
+        output.unlink(missing_ok=True)
+        logger.error("reel_ffmpeg_timeout stage=source timeout_seconds=%s", FFMPEG_RENDER_TIMEOUT)
+        raise RuntimeError(f"FFmpeg source render exceeded {FFMPEG_RENDER_TIMEOUT} seconds; partial output removed for safe retry.") from exc
     if result.returncode or not output.is_file() or output.stat().st_size < 1024:
         output_state = f"exists={output.is_file()}, size={output.stat().st_size if output.is_file() else 0}"
         raise RuntimeError(
@@ -585,17 +595,21 @@ def process_video(video_path: str | Path, voice_path: str | Path, subtitle_path:
         "PrimaryColour=&H00FFFFFF,BackColour=&H80000000,BorderStyle=3,"
         "Outline=0,Shadow=0,Alignment=2,MarginV=24,MarginL=24,MarginR=24'"
     )
-    result = subprocess.run(
-        [ffmpeg, "-y", "-filter_complex_threads", "1", "-i", str(video_path), "-i", str(voice_path), "-i", str(background_music_path),
+    command = [ffmpeg, "-y", "-filter_complex_threads", "1", "-i", str(video_path), "-i", str(voice_path), "-i", str(background_music_path),
          "-filter_complex", f"[0:v]tpad=stop_mode=clone:stop_duration={duration_text},trim=duration={duration_text},{subtitle_filter}[video];"
          f"[1:a]loudnorm=I=-16:TP=-1.5:LRA=11,apad,atrim=0:{duration_text}[voice];"
          f"[2:a]volume=0.10,apad,atrim=0:{duration_text}[music];[voice][music]amix=inputs=2:duration=longest:"
          "dropout_transition=0,alimiter=limit=0.95[audio]",
          "-map", "[video]", "-map", "[audio]", "-t", duration_text, "-c:v", "libx264", "-crf", "18",
          "-preset", "ultrafast", "-threads", "2", "-r", str(FPS), "-c:a", "aac", "-b:a", "128k",
-         "-movflags", "+faststart", str(output)],
-        capture_output=True, text=True, timeout=180, check=False,
-    )
+         "-movflags", "+faststart", str(output)]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True,
+                                timeout=FFMPEG_RENDER_TIMEOUT, check=False)
+    except subprocess.TimeoutExpired as exc:
+        output.unlink(missing_ok=True)
+        logger.error("reel_ffmpeg_timeout stage=final timeout_seconds=%s", FFMPEG_RENDER_TIMEOUT)
+        raise RuntimeError(f"FFmpeg final render exceeded {FFMPEG_RENDER_TIMEOUT} seconds; partial output removed for safe retry.") from exc
     if result.returncode or not output.is_file() or output.stat().st_size < 1024:
         output_state = f"exists={output.is_file()}, size={output.stat().st_size if output.is_file() else 0}"
         raise RuntimeError(

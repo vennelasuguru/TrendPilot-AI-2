@@ -26,6 +26,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch, call
 from zoneinfo import ZoneInfo
+import pytest
+
+pytestmark = pytest.mark.no_postgres_fixture
 
 # ---------------------------------------------------------------------------
 # Bootstrap: override env BEFORE importing app so load_dotenv() values are

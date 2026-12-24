@@ -51,12 +51,16 @@ def _cloudflare_error(response, api_token):
             pass
     message = message.replace(api_token, "[redacted]")
     normalized = message.casefold()
-    quota_exhausted = getattr(response, "status_code", None) == 402 or str(code) in ("3036", "4006") or (
+    # A 429 and provider code 3036 are not enough for this app to conclude that
+    # this account's daily allocation is exhausted. Keep the provider message
+    # for diagnostics and let the bounded transient retry policy handle it.
+    ambiguous_account_limit = getattr(response, "status_code", None) == 429 and str(code) in ("3036", "4006")
+    quota_exhausted = getattr(response, "status_code", None) == 402 or (not ambiguous_account_limit and (
         "quota" in normalized and any(word in normalized for word in ("exceed", "exhaust", "limit", "reached"))
     ) or any(marker in normalized for marker in (
         "usage limit exceeded", "daily limit reached", "monthly limit reached",
         "billing limit", "insufficient credits", "credit limit reached",
-    ))
+    )))
     return code, message, quota_exhausted
 
 
@@ -143,6 +147,11 @@ def cloudflare_flux_image(prompt, topic="", image_format="portrait"):
             )
         transient_capacity = response.status_code == 429 or response.status_code >= 500 or str(code) == "3040" or "capacity" in message.casefold()
         if attempt < 2 and transient_capacity:
+            import logging
+            logging.getLogger(__name__).warning(
+                "cloudflare_flux_retry status=%s provider_code=%s attempt=%s",
+                response.status_code, code, attempt + 1,
+            )
             retry_after = response.headers.get("Retry-After", "1") if hasattr(response, "headers") else "1"
             try:
                 delay = min(30.0, max(0.0, float(retry_after)))

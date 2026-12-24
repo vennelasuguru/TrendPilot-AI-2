@@ -6,6 +6,7 @@ import asyncio
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
+import pytest
 
 import app
 import authentication
@@ -16,6 +17,7 @@ from fastapi import UploadFile
 from PIL import Image
 
 
+@pytest.mark.no_postgres_fixture
 class ReelToolsTests(unittest.TestCase):
     def test_hardware_report_reuses_short_lived_probe_snapshot(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(
@@ -68,9 +70,46 @@ class ReelToolsTests(unittest.TestCase):
     def test_motion_video_requires_exactly_four_generated_images(self):
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / "source.mp4"
-            with self.assertRaisesRegex(ValueError, "exactly four"):
+            with self.assertRaisesRegex(ValueError, "three or four"):
                 reels.create_motion_video("Rust", [], target)
             self.assertFalse(target.exists())
+
+    def test_renderer_accepts_three_valid_images(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scenes = []
+            for index in range(3):
+                path = root / f"scene-{index}.png"
+                Image.new("RGB", (320, 400), (index * 20, 40, 60)).save(path)
+                scenes.append({"image_path": str(path)})
+            output = root / "source.mp4"
+            with patch.object(reels, "ffmpeg_tools", return_value=("ffmpeg", "ffprobe")), \
+                 patch.object(reels.subprocess, "run", side_effect=reels.subprocess.TimeoutExpired("ffmpeg", 300)), \
+                 patch.object(reels, "validate_video"):
+                with self.assertRaisesRegex(RuntimeError, "partial output removed"):
+                    reels.create_motion_video("Topic", scenes, output)
+            self.assertFalse(output.exists())
+
+    def test_renderer_timeout_is_bounded_below_render_platform_limit(self):
+        self.assertLess(reels.FFMPEG_RENDER_TIMEOUT, 300)
+
+    def test_ai_script_accepts_three_scenes_after_gemini_503_retry(self):
+        narration = " ".join(["This factual explanation describes the product and its practical effect for teams."] * 18)
+        data = {"narration": narration, "caption": "Specific update", "hashtags": ["Technology"],
+                "scenes": [{"description": f"Scene {index}", "image_prompt": f"Visual {index}",
+                            "on_screen_text": "A detail"} for index in range(3)]}
+        failed = Mock(status_code=503, headers={"Retry-After": "2"})
+        failed.raise_for_status.side_effect = reels.requests.HTTPError("503")
+        success = Mock(status_code=200, headers={})
+        success.json.return_value = {"choices": [{"message": {"content": json.dumps(data)}}]}
+        with patch.dict(reels.os.environ, {"AI_API_KEY": "test-key", "AI_BASE_URL": "https://generativelanguage.googleapis.com/v1beta/openai"}), \
+             patch.object(reels.requests, "post", side_effect=[failed, success]) as post, \
+             patch.object(reels.time, "sleep") as sleep:
+            assets = reels.generate_reel_assets("A technology change")
+        self.assertEqual(len(assets["scenes"]), 3)
+        post.assert_called_with(post.call_args.args[0], headers=post.call_args.kwargs["headers"],
+                                json=post.call_args.kwargs["json"], timeout=(10, 60))
+        sleep.assert_called_once_with(2.0)
 
     def test_actual_reel_generation_audio_and_decode(self):
         try:
@@ -173,10 +212,9 @@ class ReelToolsTests(unittest.TestCase):
                 "format": {"duration": "8.0"},
                 "streams": [{"codec_type": "video", "width": 1080, "height": 1920}],
             }))
-            decoded = Mock(returncode=0, stdout="")
             moving = Mock(returncode=0, stdout="# frame hash\n0, 0, 1, 10, aaa\n1, 1, 1, 10, bbb\n")
             with patch.object(reels, "ffmpeg_tools", return_value=("ffmpeg", "ffprobe")), \
-                    patch.object(reels.subprocess, "run", side_effect=[probe, decoded, moving]):
+                    patch.object(reels.subprocess, "run", side_effect=[probe, moving]):
                 metadata = reels.validate_video(video)
         self.assertEqual(metadata["duration"], 8.0)
         self.assertEqual(metadata["height"], 1920)
@@ -269,6 +307,28 @@ class ReelWorkflowTests(unittest.TestCase):
             self.assertEqual(error.exception.status_code, 429)
             self.assertIn("daily reset", error.exception.detail)
             self.assertEqual(app._reels_created_today(self.user["user_id"]), 3)
+
+    def test_failed_reel_and_its_retry_keep_the_same_daily_quota_slot(self):
+        with app.connect() as connection:
+            connection.execute(
+                "UPDATE reel_suggestions SET status='failed' WHERE id=?",
+                (self.reel_id,),
+            )
+        reel_id = self.reel_id
+        self._insert_reel("failed-daily-slot-two")
+        self._insert_reel("failed-daily-slot-three")
+        self.assertEqual(app._reels_created_today(self.user["user_id"]), 3)
+        with patch.object(app, "_start_reel_worker", return_value=True) as start_worker:
+            result = app.regenerate_reel(reel_id, self.user)
+        self.assertEqual(result["status"], "trend_discovered")
+        self.assertEqual(app._reels_created_today(self.user["user_id"]), 3)
+        with app.connect() as connection:
+            count = connection.execute(
+                "SELECT COUNT(*) AS n FROM reel_suggestions WHERE owner_user_id=?",
+                (self.user["user_id"],),
+            ).fetchone()["n"]
+        self.assertEqual(count, 3)
+        start_worker.assert_called_once()
 
     def test_reel_suggestions_api_reports_daily_count_and_limit(self):
         with patch.object(app, "REEL_DAILY_TARGET", 3), \
@@ -425,6 +485,67 @@ class ReelWorkflowTests(unittest.TestCase):
         with app.connect() as connection:
             usage = connection.execute("SELECT generated_count,reserved_count FROM reel_image_generation_usage").fetchone()
         self.assertEqual((usage["generated_count"], usage["reserved_count"]), (4, 0))
+
+    def test_three_scene_retry_preserves_successful_flux_image_and_generates_only_missing(self):
+        topic = "Coastal city opens a solar ferry terminal"
+        assets = {"narration": "A factual explanation of how the solar ferry terminal works for passengers and operators. " * 8,
+                  "caption": topic, "hashtags": ["Ferries"], "video_prompt": topic,
+                  "scenes": [{"description": f"Scene {i}", "image_prompt": f"Specific ferry scene {i}"}
+                             for i in range(3)]}
+        generated = []
+
+        class PermanentProviderError(RuntimeError):
+            permanent = True
+
+        def fail_after_first(prompt, selected_topic):
+            if not generated:
+                image = Path(self.directory.name) / "preserved.png"
+                Image.new("RGB", (512, 640), "navy").save(image)
+                generated.append(image)
+                return str(image)
+            raise PermanentProviderError("temporary provider response")
+
+        with patch.object(app.reel_tools, "generate_reel_assets", return_value=assets), \
+             patch.object(app, "_reel_generation_status", return_value=(True, "ready")), \
+             patch.object(app, "create_reel_image", side_effect=fail_after_first):
+            with self.assertRaisesRegex(RuntimeError, "temporary provider response"):
+                app._generate_reel_artifacts(self.user["user_id"], self.reel_id, topic)
+
+        with app.connect() as connection:
+            saved = connection.execute("SELECT scenes_json FROM reel_suggestions WHERE id=?", (self.reel_id,)).fetchone()
+        preserved_path = json.loads(saved["scenes_json"])[0]["image_path"]
+        self.assertTrue(Path(preserved_path).is_file())
+        generated.clear()
+
+        def generate_missing(prompt, selected_topic):
+            image = Path(self.directory.name) / f"missing-{len(generated)}.png"
+            Image.new("RGB", (512, 640), (30 + len(generated), 70, 90)).save(image)
+            generated.append(image)
+            return str(image)
+
+        folder = app._reel_folder(self.user["user_id"], self.reel_id)
+        def make_source(selected_topic, scenes, output, duration):
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(b"source video")
+            return output
+
+        with patch.object(app.reel_tools, "generate_reel_assets", return_value=assets), \
+             patch.object(app, "_reel_generation_status", return_value=(True, "ready")), \
+             patch.object(app, "create_reel_image", side_effect=generate_missing), \
+             patch.object(app.reel_tools, "generate_voiceover", return_value=folder / "voice.wav"), \
+             patch.object(app.reel_tools, "wav_duration", return_value=8.0), \
+             patch.object(app.reel_tools, "create_motion_video", side_effect=make_source), \
+             patch.object(app.media_storage, "store_file"), \
+             patch.object(app, "_process_reel_files"):
+            (folder / "voice.wav").write_bytes(b"voice")
+            app._generate_reel_artifacts(self.user["user_id"], self.reel_id, topic)
+        self.assertEqual(len(generated), 2)
+        with app.connect() as connection:
+            saved = connection.execute("SELECT scenes_json FROM reel_suggestions WHERE id=?", (self.reel_id,)).fetchone()
+        final_scenes = json.loads(saved["scenes_json"])
+        self.assertEqual(len(final_scenes), 3)
+        self.assertEqual(final_scenes[0]["image_path"], preserved_path)
+        self.assertTrue(all(Path(scene["image_path"]).is_file() for scene in final_scenes))
 
     def test_legacy_graphics_cannot_be_approved_or_published(self):
         with self.assertRaises(HTTPException) as error:

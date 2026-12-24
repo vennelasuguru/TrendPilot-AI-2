@@ -4298,7 +4298,23 @@ def _reels_created_today(user_id: str) -> int:
             "WHERE owner_user_id=? AND created_at>=? AND created_at<?",
             (user_id, today, tomorrow),
         ).fetchone()
-    return int(row["n"] or 0)
+        deleted = c.execute(
+            "SELECT value FROM automation_state WHERE key=?",
+            (f"reel_deleted_usage:{user_id}:{today}",),
+        ).fetchone()
+    return int(row["n"] or 0) + (int(deleted["value"] or 0) if deleted else 0)
+
+
+def _preserve_deleted_reel_daily_usage(c, user_id: str, created_at: str | None) -> None:
+    today = now().date().isoformat()
+    if str(created_at or "")[:10] != today:
+        return
+    key = f"reel_deleted_usage:{user_id}:{today}"
+    c.execute(
+        "INSERT INTO automation_state(key,value,updated_at) VALUES(?,?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=CAST(COALESCE(automation_state.value,'0') AS INTEGER)+1,updated_at=excluded.updated_at",
+        (key, "1", now().isoformat()),
+    )
 
 
 def _reel_topic_exists(user_id: str, topic: str) -> bool:
@@ -4345,8 +4361,8 @@ def _generate_reel_artifacts(user_id: str, reel_id: int, topic: str, source_cont
     assets = reel_tools.generate_reel_assets(topic, source_context)
     scenes = list(assets.get("scenes") or [])
     generated_images = 0
-    if len(scenes) != REEL_IMAGE_COUNT:
-        raise RuntimeError("A Reel needs exactly four complete image scenes; generation will retry.")
+    if not reel_tools.MIN_REEL_SCENES <= len(scenes) <= REEL_IMAGE_COUNT:
+        raise RuntimeError("A Reel needs three or four complete image scenes; generation will retry.")
     # A retry reuses each successfully persisted FLUX image. This keeps one
     # failed render from paying for images that were already generated.
     try:
@@ -4361,7 +4377,7 @@ def _generate_reel_artifacts(user_id: str, reel_id: int, topic: str, source_cont
                     media_storage.ensure_local(prior_path, OUTPUTS)
                 except Exception:
                     pass
-            if prior_path.is_file() and prior_path.stat().st_size >= 128:
+            if _post_image_is_valid(prior_path):
                 scene["image_path"] = str(prior_path)
     missing_images = sum(not _post_image_is_valid(scene.get("image_path")) for scene in scenes)
     reel_date = now().astimezone(ZoneInfo("UTC")).date().isoformat()
@@ -4422,6 +4438,11 @@ def _generate_reel_artifacts(user_id: str, reel_id: int, topic: str, source_cont
                         break
                     except Exception as exc:
                         last_image_error = exc
+                        logger.warning(
+                            "reel_flux_image_failed reel_id=%s scene=%s attempt=%s provider_code=%s error=%s",
+                            reel_id, index + 1, image_attempt + 1,
+                            getattr(exc, "provider_code", None), str(exc)[:300],
+                        )
                         if getattr(exc, "permanent", False) or image_attempt == 2:
                             raise
                         time.sleep(2 ** image_attempt)
@@ -4436,8 +4457,8 @@ def _generate_reel_artifacts(user_id: str, reel_id: int, topic: str, source_cont
                     c.execute("UPDATE reel_suggestions SET scenes_json=?,generated_images=?,updated_at=? WHERE id=? AND owner_user_id=? AND status='processing'",
                               (json.dumps(scenes), generated_images, now().isoformat(), reel_id, user_id))
             ready_images = sum(_post_image_is_valid(scene.get("image_path")) for scene in scenes)
-            if ready_images != REEL_IMAGE_COUNT or ready_images != len(scenes):
-                raise RuntimeError(f"Only {ready_images} of {REEL_IMAGE_COUNT} required FLUX Reel images are valid. Generation will retry.")
+            if ready_images != len(scenes):
+                raise RuntimeError(f"Only {ready_images} of {len(scenes)} required FLUX Reel images are valid. Generation will retry.")
             with connect() as c:
                 c.execute("UPDATE reel_suggestions SET scenes_json=?,updated_at=? WHERE id=? AND owner_user_id=?",
                           (json.dumps(scenes), now().isoformat(), reel_id, user_id))
@@ -4549,9 +4570,7 @@ def _start_reel_worker(user_id: str, trend: dict, reel_id: int):
                 raise RuntimeError("Reel rendering did not pass final MP4 validation.")
         except Exception as exc:
             permanent_provider_error = bool(getattr(exc, "permanent", False))
-            quota_exhausted = bool(getattr(exc, "quota_exhausted", False)) or str(
-                getattr(exc, "provider_code", "")
-            ) in ("3036", "4006")
+            quota_exhausted = bool(getattr(exc, "quota_exhausted", False))
             with connect() as c:
                 row = c.execute("SELECT generation_attempts FROM reel_suggestions WHERE id=? AND owner_user_id=?",
                                 (reel_id, user_id)).fetchone()
@@ -4568,6 +4587,7 @@ def _start_reel_worker(user_id: str, trend: dict, reel_id: int):
                     c.execute("UPDATE reel_suggestions SET status='failed',error=?,next_retry_at=?,updated_at=? WHERE id=? AND owner_user_id=? AND status!='ready_for_review'",
                               (str(exc), retry_at, now().isoformat(), reel_id, user_id))
             log("reel_generation_error", f"Reel #{reel_id}: {exc}", user_id)
+            logger.exception("reel_generation_failed reel_id=%s owner_id=%s retry_at=%s", reel_id, user_id, retry_at)
         finally:
             with _reel_job_lock:
                 _reel_jobs.discard(job)
@@ -4821,8 +4841,6 @@ def regenerate_reel(reel_id: int, user=Depends(require_user)):
     reel = _reel_record(reel_id, current_owner)
     if reel["status"] not in ("failed", "rejected", "awaiting_video"):
         raise HTTPException(409, "Only an unfinished, failed, or rejected Reel can be regenerated.")
-    if "provider code 3036" in str(reel.get("error") or "").casefold():
-        raise HTTPException(409, "Cloudflare reported provider error 3036. Check Workers AI usage and account configuration before retrying.")
     with connect() as c:
         claimed = c.execute("UPDATE reel_suggestions SET status='trend_discovered',error=NULL,next_retry_at=NULL,generation_attempts=0,updated_at=? WHERE id=? AND owner_user_id=? AND status IN ('failed','rejected','awaiting_video')",
                             (now().isoformat(), reel_id, current_owner))
@@ -4916,23 +4934,61 @@ def reject_reel_suggestion(reel_id: int, user=Depends(require_user)):
     return {"ok": True, "status": "rejected"}
 
 
+@app.delete("/api/reel-suggestions/failed")
+def delete_failed_reel_suggestions(user=Depends(require_user)):
+    current_owner = owner_id(user)
+    with connect() as c:
+        rows = c.execute(
+            "SELECT id,created_at FROM reel_suggestions WHERE owner_user_id=? AND status='failed' AND linked_post_id IS NULL FOR UPDATE",
+            (current_owner,),
+        ).fetchall()
+        deleted_ids = [int(row["id"]) for row in rows]
+        try:
+            media_storage.delete_trees(
+                (_reel_folder(current_owner, reel_id) for reel_id in deleted_ids), OUTPUTS
+            )
+        except Exception as exc:
+            logger.exception("PostgreSQL failed Reel media deletion failed")
+            raise HTTPException(503, "Media storage is temporarily unavailable.") from exc
+        for row in rows:
+            reel_id = int(row["id"])
+            c.execute(
+                "DELETE FROM reel_suggestions WHERE id=? AND owner_user_id=? AND status='failed' AND linked_post_id IS NULL",
+                (reel_id, current_owner),
+            )
+            _preserve_deleted_reel_daily_usage(c, current_owner, row["created_at"])
+    import shutil as _shutil
+    for reel_id in deleted_ids:
+        folder = _reel_folder(current_owner, reel_id)
+        if folder.exists() and folder.parent.parent.resolve() == REEL_OUTPUTS.resolve():
+            _shutil.rmtree(folder)
+    return {"ok": True, "deleted": len(deleted_ids)}
+
+
 @app.delete("/api/reel-suggestions/{reel_id}")
 def delete_reel_suggestion(reel_id: int, user=Depends(require_user)):
     current_owner = owner_id(user)
-    reel = _reel_record(reel_id, current_owner)
-    if reel["status"] in ("scheduled", "publishing", "published"):
-        raise HTTPException(409, "Unlink or cancel the scheduled post before deleting this Reel.")
     folder = _reel_folder(current_owner, reel_id)
-    try:
-        media_storage.delete_tree(folder, OUTPUTS)
-    except Exception as exc:
-        logger.exception("PostgreSQL Reel media deletion failed")
-        raise HTTPException(503, "Media storage is temporarily unavailable.") from exc
     with connect() as c:
-        c.execute("DELETE FROM reel_suggestions WHERE id=? AND owner_user_id=?", (reel_id, current_owner))
-        if reel.get("linked_post_id"):
-            c.execute("DELETE FROM posts WHERE id=? AND owner_user_id=? AND status IN ('approved','scheduled','rejected','failed')",
-                      (reel["linked_post_id"], current_owner))
+        reel = c.execute(
+            "SELECT status,linked_post_id,created_at FROM reel_suggestions WHERE id=? AND owner_user_id=? FOR UPDATE",
+            (reel_id, current_owner),
+        ).fetchone()
+        if not reel:
+            raise HTTPException(404, "Reel suggestion not found.")
+        if reel["status"] != "failed" or reel["linked_post_id"]:
+            raise HTTPException(409, "Only failed Reels without a linked post can be deleted.")
+        try:
+            media_storage.delete_tree(folder, OUTPUTS)
+        except Exception as exc:
+            logger.exception("PostgreSQL Reel media deletion failed")
+            raise HTTPException(503, "Media storage is temporarily unavailable.") from exc
+        deleted = c.execute("DELETE FROM reel_suggestions WHERE id=? AND owner_user_id=? AND status='failed' AND linked_post_id IS NULL",
+                            (reel_id, current_owner)).rowcount
+        if deleted:
+            _preserve_deleted_reel_daily_usage(c, current_owner, reel["created_at"])
+    if not deleted:
+        raise HTTPException(409, "Only failed Reels without a linked post can be deleted.")
     import shutil as _shutil
     if folder.exists() and folder.parent.parent.resolve() == REEL_OUTPUTS.resolve():
         _shutil.rmtree(folder)

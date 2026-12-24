@@ -2,10 +2,13 @@ import os
 import sys
 import tempfile
 import unittest
+import json
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+import pytest
+from PIL import Image
 
 os.environ["DATABASE_URL"] = ""
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -41,6 +44,7 @@ class FakeConnection:
         return self.handler(sql, params)
 
 
+@pytest.mark.no_postgres_fixture
 class ReelWorkerLifecycleTests(unittest.TestCase):
     def setUp(self):
         app._reel_jobs.clear()
@@ -48,10 +52,10 @@ class ReelWorkerLifecycleTests(unittest.TestCase):
     def tearDown(self):
         app._reel_jobs.clear()
 
-    def test_artifact_generation_rejects_three_scene_contract(self):
+    def test_artifact_generation_rejects_fewer_than_three_scenes(self):
         with patch.object(app, "_reel_generation_status", return_value=(True, "ready")), \
-             patch.object(app.reel_tools, "generate_reel_assets", return_value={"scenes": [{}, {}, {}]}):
-            with self.assertRaisesRegex(RuntimeError, "exactly four"):
+             patch.object(app.reel_tools, "generate_reel_assets", return_value={"scenes": [{}, {}]}):
+            with self.assertRaisesRegex(RuntimeError, "three or four"):
                 app._generate_reel_artifacts("owner-1", 42, "Topic")
 
     def test_interrupted_job_reuses_valid_source_and_skips_image_generation(self):
@@ -99,6 +103,62 @@ class ReelWorkerLifecycleTests(unittest.TestCase):
             validate.assert_called_once_with(final, require_audio=True)
             render.assert_not_called()
             self.assertTrue(any("status='ready_for_review'" in sql for sql, _ in connection.calls))
+
+    def test_retry_reuses_three_valid_topic_images_and_generates_only_missing(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            folder = root / "reel"
+            preserved = root / "scene-1.png"
+            Image.new("RGB", (512, 640), "navy").save(preserved)
+            existing = {"scenes_json": json.dumps([{"image_path": str(preserved)}]),
+                        "video_path": None, "voiceover_path": None, "narration": ""}
+
+            def handler(sql, params):
+                if "SELECT scenes_json" in sql:
+                    return FakeCursor(row=existing)
+                if "SELECT reserved_images" in sql:
+                    return FakeCursor(row={"reserved_images": 0})
+                return FakeCursor(row=None, rowcount=1)
+
+            connection = FakeConnection(handler)
+            assets = {"narration": "A specific factual explanation of the topic. " * 24,
+                      "caption": "Story", "hashtags": ["Topic"], "video_prompt": "Story",
+                      "scenes": [{"description": f"Scene {index}", "image_prompt": f"Visual {index}"}
+                                 for index in range(3)]}
+            generated = []
+
+            def create_image(prompt, topic):
+                path = root / f"generated-{len(generated)}.png"
+                Image.new("RGB", (512, 640), (30 + len(generated), 50, 70)).save(path)
+                generated.append(path)
+                return str(path)
+
+            def create_source(topic, scenes, path, duration):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"source")
+                return path
+
+            with patch.object(app, "connect", return_value=connection), \
+                 patch.object(app, "_reel_folder", return_value=folder), \
+                 patch.object(app, "_reel_generation_status", return_value=(True, "ready")), \
+                 patch.object(app.reel_tools, "generate_reel_assets", return_value=assets), \
+                 patch.object(app, "create_reel_image", side_effect=create_image), \
+                 patch.object(app.reel_tools, "generate_voiceover", return_value=folder / "voice.wav"), \
+                 patch.object(app.reel_tools, "wav_duration", return_value=8.0), \
+                 patch.object(app.reel_tools, "create_motion_video", side_effect=create_source), \
+                 patch.object(app.media_storage, "store_file"), \
+                 patch.object(app.media_storage, "ensure_local", return_value=False), \
+                 patch.object(app, "_process_reel_files"):
+                (folder / "voice.wav").parent.mkdir(parents=True, exist_ok=True)
+                (folder / "voice.wav").write_bytes(b"voice")
+                app._generate_reel_artifacts("owner-1", 42, "Topic")
+
+            self.assertEqual(len(generated), 2)
+            saved = next(params[0] for sql, params in connection.calls if "SET scenes_json=?,updated_at=?" in sql)
+            scenes = json.loads(saved)
+            self.assertEqual(len(scenes), 3)
+            self.assertEqual(scenes[0]["image_path"], str(preserved))
+            self.assertTrue(all(Path(scene["image_path"]).is_file() for scene in scenes))
 
     def test_recovery_marks_stopped_worker_retryable_and_releases_reservation(self):
         stale = {"id": 49, "owner_user_id": "owner-1", "updated_at": "2020-01-01T00:00:00+00:00",

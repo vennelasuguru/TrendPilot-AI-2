@@ -1386,6 +1386,9 @@ function renderReelSuggestions() {
     if (["failed","rejected","awaiting_video"].includes(reel.status) && !reel.linked_post_id) {
       actions += `<button class="secondary" ${busy?"disabled":""} onclick="reelAction(${id},'regenerate')">${busy?"Retrying…":"Regenerate Reel"}</button>`;
     }
+    if (reel.status === "failed" && !reel.linked_post_id) {
+      actions += `<button type="button" class="reject-action" ${busy?"disabled":""} onclick="deleteReel(${id})">Delete failed Reel</button>`;
+    }
     actions += `<button type="button" class="reel-utility-action" ${reel.video_url ? `onclick="previewReel(${id})"` : "disabled"}>▶ Preview</button>`;
     actions += `<button type="button" class="reel-utility-action" ${reel.status === "ready_for_review" ? `onclick="toggleReelEdit(${id})"` : "disabled"}>Edit</button>`;
     if (reel.video_url) actions += `<a class="secondary" href="${esc(reel.video_url)}" download="trendpilot-reel-${id}.mp4">↓ Download MP4</a>`;
@@ -1424,6 +1427,7 @@ function renderReelSuggestions() {
   const filteredCards = selectedSection.items.map(item => item.card).join("");
   const reelLimit = Math.max(0, Number(provider.daily_target ?? 3));
   const reelCount = Math.max(0, Number(provider.daily_count ?? 0));
+  const failedReelCount = (state.reelSuggestions || []).filter(reel => reel.status === "failed" && !reel.linked_post_id).length;
   const dailyReelMessage = reelLimit
     ? `${reelCount} of ${reelLimit} Reels generated today.`
     : "Daily Reel generation is disabled.";
@@ -1441,7 +1445,7 @@ function renderReelSuggestions() {
       : "";
     return `<article class="reel-card panel"><div class="reel-card-media">${preview}</div><div class="reel-card-content"><h2>${esc(reel.caption || "Instagram Reel")}</h2><small>${esc(dateLabel(reel.published_at))}</small><div class="reel-actions">${sourceLink}</div></div></article>`;
   }).join("");
-  $("app-content").innerHTML = `${pageHeader("Suggested Reels",`${dailyReelMessage} Local video output animates three or four generated FLUX images with FFmpeg, narration, subtitles, and audio; it is not AI-generated video.`)}${!provider.video_generation_available?`<div class="reel-provider-note"><b>Automatic Reel generation unavailable:</b> ${esc(empty)}</div>`:""}<section class="panel"><div class="section-head"><div><h2>Published Instagram Reels</h2><small>Reels and video media accessible to the connected account</small></div></div><section class="reel-suggestions-grid">${instagramReelCards || `<div class="reel-empty">${state.insightsLoading ? "Loading Instagram Reels…" : "No accessible Instagram Reels found."}</div>`}</section></section><div class="reel-status-filters" role="group" aria-label="Filter generated Reels by status">${filterButtons}</div><section class="reel-suggestions-grid">${filteredCards || `<div class="reel-empty panel">${cards.length ? `No Reels in ${selectedSection.title}.` : esc(empty)}</div>`}</section>`;
+  $("app-content").innerHTML = `${pageHeader("Suggested Reels",`${dailyReelMessage} Local video output animates three or four generated FLUX images with FFmpeg, narration, subtitles, and audio; it is not AI-generated video.`)}${!provider.video_generation_available?`<div class="reel-provider-note"><b>Automatic Reel generation unavailable:</b> ${esc(empty)}</div>`:""}<section class="panel"><div class="section-head"><div><h2>Published Instagram Reels</h2><small>Reels and video media accessible to the connected account</small></div></div><section class="reel-suggestions-grid">${instagramReelCards || `<div class="reel-empty">${state.insightsLoading ? "Loading Instagram Reels…" : "No accessible Instagram Reels found."}</div>`}</section></section><div class="reel-status-filters" role="group" aria-label="Filter generated Reels by status">${filterButtons}${failedReelCount ? `<button type="button" class="reel-filter-button" onclick="clearFailedReels()">Clear all failed (${failedReelCount})</button>` : ""}</div><section class="reel-suggestions-grid">${filteredCards || `<div class="reel-empty panel">${cards.length ? `No Reels in ${selectedSection.title}.` : esc(empty)}</div>`}</section>`;
 }
 
 function setReelStatusFilter(filter) {
@@ -1513,9 +1517,19 @@ async function publishReelNow(id) {
 }
 
 async function deleteReel(id) {
-  if (!confirm("Delete this Reel and its local media files?")) return;
+  if (!confirm("Delete this failed Reel and its temporary media files? This cannot be undone.")) return;
   try { await api(`/api/reel-suggestions/${id}`, {method:"DELETE"}); showToast("Reel deleted."); await loadReelSuggestions(); }
   catch (error) { alert(error.message); }
+}
+
+async function clearFailedReels() {
+  const count = (state.reelSuggestions || []).filter(reel => reel.status === "failed" && !reel.linked_post_id).length;
+  if (!count || !confirm(`Delete all ${count} failed Reels and their temporary media files? This cannot be undone.`)) return;
+  try {
+    const result = await api("/api/reel-suggestions/failed", {method:"DELETE"});
+    showToast(`${result.deleted} failed Reel${result.deleted === 1 ? "" : "s"} deleted.`);
+    await loadReelSuggestions();
+  } catch (error) { alert(error.message); }
 }
 
 function handleSuggestedImageError(image) {

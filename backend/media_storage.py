@@ -101,14 +101,22 @@ def read_file(path: str | Path, root: str | Path) -> bytes | None:
 
 
 def delete_tree(folder: str | Path, root: str | Path) -> None:
+    delete_trees((folder,), root)
+
+
+def delete_trees(folders, root: str | Path) -> None:
+    """Delete several media trees in one storage transaction."""
     if not enabled():
         return
-    prefix = _key(folder, root).rstrip("/")
+    prefixes = [_key(folder, root).rstrip("/") for folder in folders]
+    if not prefixes:
+        return
     with _connect() as connection:
-        connection.execute(
-            "DELETE FROM media_blobs WHERE key=? OR key LIKE ?",
-            (prefix, prefix + "/%"),
-        )
+        for prefix in prefixes:
+            connection.execute(
+                "DELETE FROM media_blobs WHERE key=? OR key LIKE ?",
+                (prefix, prefix + "/%"),
+            )
 
 
 def sync_tree(folder: str | Path, root: str | Path, *, replace_existing: bool = False) -> tuple[int, list[str]]:

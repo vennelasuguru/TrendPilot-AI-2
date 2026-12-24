@@ -4089,3 +4089,39 @@ body.auth-anonymous .account-controls,body.auth-pending .account-controls{displa
 .summary-grid > .summary-card:hover {
     box-shadow: 0 9px 24px rgba(112,65,198,0.28) !important;
 }
+/* Posts page: purple Pending Approval, Import and Edit buttons */
+.posts-page-toolbar-reference .posts-status-tabs button[onclick*="setPostsFilter('pending_approval')"],
+.posts-page-toolbar-reference .posts-import-action,
+.posts-management-grid .edit-action {
+    background: #8B5CF6 !important;
+    border-color: #8B5CF6 !important;
+    color: #ffffff !important;
+}
+.posts-page-toolbar-reference .posts-status-tabs button[onclick*="setPostsFilter('pending_approval')"]:hover,
+.posts-page-toolbar-reference .posts-import-action:hover,
+.posts-management-grid .edit-action:hover {
+    background: #7C3AED !important;
+    border-color: #7C3AED !important;
+}
+/* All Posts status tabs: white normally, purple when selected */
+.posts-page-toolbar-reference .posts-status-tabs button {
+    background: #ffffff !important;
+    color: #333333 !important;
+    border: 1px solid #e5e7eb !important;
+}
+.posts-page-toolbar-reference .posts-status-tabs button.active {
+    background: #8B5CF6 !important;
+    color: #ffffff !important;
+    border-color: #8B5CF6 !important;
+}
+/* Force all five tabs to white when inactive and purple when active */
+.posts-page-toolbar-reference .posts-status-tabs button:not(.active) {
+    background: #ffffff !important;
+    color: #333333 !important;
+    border-color: #e5e7eb !important;
+}
+.posts-page-toolbar-reference .posts-status-tabs button.active {
+    background: #8B5CF6 !important;
+    color: #ffffff !important;
+    border-color: #8B5CF6 !important;
+}

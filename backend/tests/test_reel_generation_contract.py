@@ -2,6 +2,7 @@ import os
 import sys
 import tempfile
 import unittest
+import pytest
 import wave
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +25,7 @@ def _assets(scene_count):
             "scenes": scenes, "caption": "Story summary", "hashtags": ["Technology"]}
 
 
+@pytest.mark.no_postgres_fixture
 class ReelSceneContractTests(unittest.TestCase):
     def _response(self, scene_count):
         return SimpleNamespace(
@@ -33,11 +35,10 @@ class ReelSceneContractTests(unittest.TestCase):
             json=lambda: {"choices": [{"message": {"content": __import__("json").dumps(_assets(scene_count))}}]},
         )
 
-    def test_script_rejects_three_scenes(self):
+    def test_script_accepts_three_scenes(self):
         with patch.dict(os.environ, {"AI_API_KEY": "test-key"}), \
              patch.object(reels.requests, "post", return_value=self._response(3)):
-            with self.assertRaisesRegex(RuntimeError, "exactly four"):
-                reels.generate_reel_assets("A technology story")
+            self.assertEqual(len(reels.generate_reel_assets("A technology story")["scenes"]), 3)
 
     def test_script_keeps_all_four_scenes(self):
         with patch.dict(os.environ, {"AI_API_KEY": "test-key"}), \
@@ -47,7 +48,7 @@ class ReelSceneContractTests(unittest.TestCase):
     def test_script_rejects_fewer_than_four_for_worker_retry(self):
         with patch.dict(os.environ, {"AI_API_KEY": "test-key"}), \
              patch.object(reels.requests, "post", return_value=self._response(2)):
-            with self.assertRaisesRegex(RuntimeError, "exactly four"):
+            with self.assertRaisesRegex(RuntimeError, "three or four"):
                 reels.generate_reel_assets("A technology story")
 
     def test_script_retries_transient_503(self):
@@ -84,7 +85,7 @@ class ReelSceneContractTests(unittest.TestCase):
                 reels.create_motion_video("Topic", scenes, output)
             command = run.call_args.args[0]
             self.assertEqual(command.count("-i"), 4)
-            self.assertEqual(run.call_args.kwargs["timeout"], 180)
+            self.assertLess(run.call_args.kwargs["timeout"], 300)
             self.assertIn("scale=1080:1920", command[command.index("-filter_complex") + 1])
             self.assertIn("-filter_complex_threads", command)
 
@@ -125,10 +126,10 @@ class ReelSceneContractTests(unittest.TestCase):
 
     def test_renderer_rejects_non_four_image_inputs(self):
         with patch.object(reels, "ffmpeg_tools", return_value=("ffmpeg", "ffprobe")):
-            with self.assertRaisesRegex(ValueError, "exactly four"):
+            with self.assertRaisesRegex(ValueError, "three or four"):
                 reels.create_motion_video("Topic", [{"image_path": "one.png"}, {"image_path": "two.png"}], "out.mp4")
-            with self.assertRaisesRegex(ValueError, "exactly four"):
-                reels.create_motion_video("Topic", [{"image_path": f"{i}.png"} for i in range(3)], "out.mp4")
+            with self.assertRaisesRegex(ValueError, "three or four"):
+                reels.create_motion_video("Topic", [{"image_path": f"{i}.png"} for i in range(5)], "out.mp4")
 
     def test_renderer_rejects_corrupt_image_among_four_inputs(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -144,22 +145,27 @@ class ReelSceneContractTests(unittest.TestCase):
                     reels.create_motion_video("Topic", scenes, root / "out.mp4")
             run.assert_not_called()
 
-    def test_cloudflare_quota_codes_are_classified_without_retry(self):
+    def test_cloudflare_account_limited_429_codes_retry_without_quota_assumption(self):
         for code in (3036, 4006):
-            response = SimpleNamespace(
+            failure = SimpleNamespace(
                 status_code=429, headers={},
-                json=lambda code=code: {"errors": [{"code": code, "message": "quota exhausted"}]},
+                json=lambda code=code: {"errors": [{"code": code, "message": "Daily free allocation exhausted"}]},
             )
-            with self.subTest(code=code), \
-                 patch.dict(os.environ, {"CLOUDFLARE_ACCOUNT_ID": "local-test", "CLOUDFLARE_API_TOKEN": "local-test-token"}), \
-                 patch.object(imagegen.requests, "post", return_value=response) as post, \
-                 patch.object(imagegen.time, "sleep"):
-                with self.assertRaises(imagegen.CloudflareImageGenerationError) as raised:
-                    imagegen.cloudflare_flux_image("scene", "topic")
-                self.assertTrue(raised.exception.permanent)
-                self.assertEqual(str(raised.exception.provider_code), str(code))
-                self.assertTrue(raised.exception.quota_exhausted)
-                self.assertEqual(post.call_count, 1)
+            with tempfile.TemporaryDirectory() as directory:
+                import base64
+                import io
+                stream = io.BytesIO()
+                Image.new("RGB", (512, 640)).save(stream, format="PNG")
+                success = SimpleNamespace(status_code=200, ok=True,
+                    json=lambda: {"success": True, "result": {"image": base64.b64encode(stream.getvalue()).decode()}})
+                with self.subTest(code=code), \
+                     patch.dict(os.environ, {"CLOUDFLARE_ACCOUNT_ID": "local-test", "CLOUDFLARE_API_TOKEN": "local-test-token"}), \
+                     patch.object(imagegen, "OUTPUTS", Path(directory)), \
+                     patch.object(imagegen.requests, "post", side_effect=[failure, success]) as post, \
+                     patch.object(imagegen.time, "sleep"):
+                    generated = imagegen.cloudflare_flux_image("scene", "topic")
+                    self.assertTrue(Path(generated).is_file())
+                    self.assertEqual(post.call_count, 2)
 
     def test_unknown_explicit_quota_message_is_deferred_without_retry(self):
         response = SimpleNamespace(
