@@ -2331,6 +2331,8 @@ def complete_daily_image_generation(user_id, run_date, reserved_count=1, succeed
                 run_date,
             ),
         )
+    if succeeded > 0:
+        _invalidate_dashboard_cache(str(user_id))
 
 
 def _image_reference_key(value):

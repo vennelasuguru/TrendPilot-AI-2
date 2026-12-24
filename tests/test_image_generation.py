@@ -350,6 +350,17 @@ class ImageGenerationWorkflowTests(unittest.TestCase):
         status = app.daily_image_generation_status(self.owner)
         self.assertEqual(status["remaining"], 0)
 
+    def test_completed_image_generation_invalidates_cached_dashboard_counter(self):
+        run_date = app.reserve_daily_image_generation(self.owner, 1)
+        cache_key = f"{self.owner}:primary-account"
+        app._write_dashboard_cache(cache_key, {"daily_image_usage": {"generated": 0}})
+        self.assertIsNotNone(app._get_dashboard_cache(cache_key))
+
+        app.complete_daily_image_generation(self.owner, run_date, succeeded=1)
+
+        self.assertIsNone(app._get_dashboard_cache(cache_key))
+        self.assertEqual(app.daily_image_generation_status(self.owner)["generated"], 1)
+
     def test_successful_image_generation_automatically_starts_suggestions_after_daily_run(self):
         raw = io.BytesIO()
         Image.new("RGB", (512, 640), (30, 90, 150)).save(raw, format="PNG")
