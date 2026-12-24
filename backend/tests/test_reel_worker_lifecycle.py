@@ -1,5 +1,6 @@
 import os
 import sys
+import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -52,6 +53,52 @@ class ReelWorkerLifecycleTests(unittest.TestCase):
              patch.object(app.reel_tools, "generate_reel_assets", return_value={"scenes": [{}, {}, {}]}):
             with self.assertRaisesRegex(RuntimeError, "exactly four"):
                 app._generate_reel_artifacts("owner-1", 42, "Topic")
+
+    def test_interrupted_job_reuses_valid_source_and_skips_image_generation(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            folder = Path(temp_dir)
+            source = folder / "source.mp4"
+            voice = folder / "voiceover.wav"
+            source.write_bytes(b"local source")
+            voice.write_bytes(b"local voice")
+            existing = {"scenes_json": "[]", "video_path": str(source),
+                        "voiceover_path": str(voice), "narration": "Stored narration"}
+            connection = FakeConnection(lambda sql, params: FakeCursor(row=existing))
+            with patch.object(app, "_reel_generation_status", return_value=(True, "ready")), \
+                 patch.object(app, "connect", return_value=connection), \
+                 patch.object(app, "_reel_folder", return_value=folder), \
+                 patch.object(app.reel_tools, "validate_video"), \
+                 patch.object(app, "_process_reel_files") as finish, \
+                 patch.object(app.reel_tools, "generate_reel_assets") as generate:
+                app._generate_reel_artifacts("owner-1", 42, "Topic")
+            generate.assert_not_called()
+            finish.assert_called_once_with("owner-1", 42, voice_path=voice, source_validated=True)
+
+    def test_interrupted_final_video_is_adopted_without_second_render(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            folder = Path(temp_dir)
+            source = folder / "source.mp4"
+            final = folder / "final.mp4"
+            voice = folder / "voiceover.wav"
+            source.write_bytes(b"source")
+            final.write_bytes(b"completed final")
+            voice.write_bytes(b"voice")
+            reel = {"id": 43, "video_path": str(source), "final_video_path": None,
+                    "narration": "Stored narration", "voiceover_path": str(voice)}
+            connection = FakeConnection(lambda sql, params: FakeCursor(rowcount=1))
+            with patch.object(app, "_reel_record", return_value=reel), \
+                 patch.object(app, "_reel_folder", return_value=folder), \
+                 patch.object(app, "connect", return_value=connection), \
+                 patch.object(app.reel_tools, "wav_duration", return_value=8.0), \
+                 patch.object(app.reel_tools, "write_subtitles", return_value=folder / "subtitles.srt"), \
+                 patch.object(app.reel_tools, "validate_video") as validate, \
+                 patch.object(app.reel_tools, "process_video") as render, \
+                 patch.object(app.reel_tools, "create_thumbnail", return_value=folder / "thumbnail.jpg"), \
+                 patch.object(app.media_storage, "sync_tree", return_value=(0, [])):
+                app._process_reel_files("owner-1", 43, voice_path=voice, source_validated=True)
+            validate.assert_called_once_with(final, require_audio=True)
+            render.assert_not_called()
+            self.assertTrue(any("status='ready_for_review'" in sql for sql, _ in connection.calls))
 
     def test_recovery_marks_stopped_worker_retryable_and_releases_reservation(self):
         stale = {"id": 49, "owner_user_id": "owner-1", "updated_at": "2020-01-01T00:00:00+00:00",
@@ -114,6 +161,28 @@ class ReelWorkerLifecycleTests(unittest.TestCase):
             self.assertTrue(app._start_reel_worker("owner-1", {"topic": "Topic"}, 42))
         generate.assert_called_once()
         self.assertFalse(app._reel_jobs)
+
+    def test_worker_is_queued_in_background_and_marks_processing_before_render(self):
+        connection = FakeConnection(lambda sql, params: FakeCursor(rowcount=1))
+        spawned = []
+
+        class DeferredThread:
+            def __init__(self, target, **kwargs):
+                self.target = target
+                self.started = False
+
+            def start(self):
+                self.started = True
+                spawned.append(self)
+
+        with patch.object(app, "connect", return_value=connection), \
+             patch.object(app.threading, "Thread", DeferredThread), \
+             patch.object(app, "_generate_reel_artifacts") as generate:
+            self.assertTrue(app._start_reel_worker("owner-1", {"topic": "Topic", "summary": "Facts."}, 50))
+        self.assertEqual(len(spawned), 1)
+        self.assertTrue(spawned[0].started)
+        self.assertTrue(any("SET status='processing'" in call[0] for call in connection.calls))
+        generate.assert_not_called()
 
     def test_failed_worker_records_bounded_retry(self):
         connections = []

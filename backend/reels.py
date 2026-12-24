@@ -282,12 +282,8 @@ def validate_video(path: str | Path, require_audio: bool = False) -> dict:
         raise ValueError("Reel audio ends before the video and may cut off narration.")
     if duration <= 0:
         raise ValueError("Generated video has no playable duration.")
-    decoded = subprocess.run(
-        [ffmpeg, "-v", "error", "-i", str(video), "-f", "null", "-"],
-        capture_output=True, text=True, timeout=90, check=False,
-    )
-    if decoded.returncode:
-        raise ValueError("FFmpeg could not decode the complete MP4 video.")
+    # The frame-hash pass decodes the entire file through its final frame. It
+    # therefore checks container decode errors and motion in one pass.
     last_frame = max(1, int(duration * FPS) - 1)
     middle_frame = max(1, last_frame // 2)
     selected_frames = sorted({0, middle_frame, last_frame})
@@ -480,7 +476,7 @@ def render_scene_card(topic: str, scene: dict, index: int, output_path: str | Pa
 
 def create_motion_video(topic: str, scenes: list[dict], output_path: str | Path,
                         duration: float = DEFAULT_REEL_SECONDS) -> Path:
-    """Animate exactly four FLUX images with a low-resolution intermediate."""
+    """Render four FLUX images at final resolution with bounded filter threads."""
     ffmpeg, _ = ffmpeg_tools()
     if len(scenes) != 4:
         raise ValueError("A Reel needs exactly four topic-specific image scenes.")
@@ -510,10 +506,10 @@ def create_motion_video(topic: str, scenes: list[dict], output_path: str | Path,
     for index, image_path in enumerate(images):
         inputs.extend(["-i", str(image_path)])
         filters.append(
-            f"[{index}:v]scale=720:1280:force_original_aspect_ratio=increase,"
-            "crop=720:1280,"
+            f"[{index}:v]scale={REEL_WIDTH}:{REEL_HEIGHT}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={REEL_WIDTH}:{REEL_HEIGHT},"
             f"zoompan=z='min(zoom+0.00045,1.07)':x='iw/2-(iw/zoom/2)':"
-            f"y='ih/2-(ih/zoom/2)':d={scene_frames}:s=720x1280:fps={FPS},"
+            f"y='ih/2-(ih/zoom/2)':d={scene_frames}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={FPS},"
             "setsar=1,format=yuv420p,settb=AVTB[v{}]".format(index)
         )
     last = "v0"
@@ -522,9 +518,9 @@ def create_motion_video(topic: str, scenes: list[dict], output_path: str | Path,
         offset = index * scene_step
         filters.append(f"[{last}][v{index}]xfade=transition=fade:duration={transition_seconds}:offset={offset:.6f}[{label}]")
         last = label
-    filters.append(f"[{last}]trim=duration={duration:.6f},setpts=PTS-STARTPTS,scale={REEL_WIDTH}:{REEL_HEIGHT}[outv]")
+    filters.append(f"[{last}]trim=duration={duration:.6f},setpts=PTS-STARTPTS[outv]")
     result = subprocess.run(
-        [ffmpeg, "-y", *inputs, "-filter_complex", ";".join(filters),
+        [ffmpeg, "-y", "-filter_complex_threads", "1", *inputs, "-filter_complex", ";".join(filters),
          "-map", "[outv]", "-an", "-t", f"{duration:.6f}", "-c:v", "libx264",
          "-crf", "20", "-preset", "ultrafast", "-threads", "2", "-pix_fmt", "yuv420p",
          "-r", str(FPS), "-movflags", "+faststart", str(output)],
@@ -590,7 +586,7 @@ def process_video(video_path: str | Path, voice_path: str | Path, subtitle_path:
         "Outline=0,Shadow=0,Alignment=2,MarginV=24,MarginL=24,MarginR=24'"
     )
     result = subprocess.run(
-        [ffmpeg, "-y", "-i", str(video_path), "-i", str(voice_path), "-i", str(background_music_path),
+        [ffmpeg, "-y", "-filter_complex_threads", "1", "-i", str(video_path), "-i", str(voice_path), "-i", str(background_music_path),
          "-filter_complex", f"[0:v]tpad=stop_mode=clone:stop_duration={duration_text},trim=duration={duration_text},{subtitle_filter}[video];"
          f"[1:a]loudnorm=I=-16:TP=-1.5:LRA=11,apad,atrim=0:{duration_text}[voice];"
          f"[2:a]volume=0.10,apad,atrim=0:{duration_text}[music];[voice][music]amix=inputs=2:duration=longest:"

@@ -4318,6 +4318,30 @@ def _generate_reel_artifacts(user_id: str, reel_id: int, topic: str, source_cont
     available, message = _reel_generation_status()
     if not available:
         raise RuntimeError(message)
+    folder = _reel_folder(user_id, reel_id)
+    with connect() as c:
+        existing = c.execute(
+            "SELECT scenes_json,video_path,voiceover_path,narration FROM reel_suggestions "
+            "WHERE id=? AND owner_user_id=?", (reel_id, user_id),
+        ).fetchone()
+    if existing:
+        # Recover a worker that stopped after writing its source and narration.
+        # Validate and finish the durable artifacts rather than calling FLUX or
+        # rendering the same video again.
+        source_path = Path(existing["video_path"] or folder / "source.mp4")
+        voice_path = Path(existing["voiceover_path"] or folder / "voiceover.wav")
+        if not source_path.is_file():
+            media_storage.ensure_local(source_path, OUTPUTS)
+        if not voice_path.is_file():
+            media_storage.ensure_local(voice_path, OUTPUTS)
+        if source_path.is_file() and voice_path.is_file() and existing["narration"]:
+            try:
+                reel_tools.validate_video(source_path)
+            except (OSError, RuntimeError, ValueError):
+                pass
+            else:
+                _process_reel_files(user_id, reel_id, voice_path=voice_path, source_validated=True)
+                return
     assets = reel_tools.generate_reel_assets(topic, source_context)
     scenes = list(assets.get("scenes") or [])
     generated_images = 0
@@ -4325,9 +4349,6 @@ def _generate_reel_artifacts(user_id: str, reel_id: int, topic: str, source_cont
         raise RuntimeError("A Reel needs exactly four complete image scenes; generation will retry.")
     # A retry reuses each successfully persisted FLUX image. This keeps one
     # failed render from paying for images that were already generated.
-    with connect() as c:
-        existing = c.execute("SELECT scenes_json FROM reel_suggestions WHERE id=? AND owner_user_id=?",
-                              (reel_id, user_id)).fetchone()
     try:
         prior_scenes = json.loads(existing["scenes_json"] or "[]") if existing else []
     except (TypeError, ValueError):
@@ -4423,14 +4444,21 @@ def _generate_reel_artifacts(user_id: str, reel_id: int, topic: str, source_cont
             voice = reel_tools.generate_voiceover(assets["narration"], folder / "voiceover.wav")
             media_storage.store_file(voice, OUTPUTS)
             narration_duration = reel_tools.wav_duration(voice)
+        source_path = folder / "source.mp4"
+        if source_path.is_file():
+            try:
+                reel_tools.validate_video(source_path)
+            except (OSError, RuntimeError, ValueError):
+                source_path.unlink(missing_ok=True)
+        if not source_path.is_file():
             source_path = reel_tools.create_motion_video(
-                topic, scenes, folder / "source.mp4", duration=narration_duration,
+                topic, scenes, source_path, duration=narration_duration,
             )
             media_storage.store_file(source_path, OUTPUTS)
             with connect() as c:
                 c.execute("UPDATE reel_suggestions SET video_path=?,updated_at=? WHERE id=? AND owner_user_id=? AND status='processing'",
                           (str(source_path), now().isoformat(), reel_id, user_id))
-            _process_reel_files(user_id, reel_id, voice_path=voice)
+            _process_reel_files(user_id, reel_id, voice_path=voice, source_validated=True)
     finally:
         with connect() as c:
             reservation = c.execute(
@@ -4911,21 +4939,33 @@ def delete_reel_suggestion(reel_id: int, user=Depends(require_user)):
     return {"ok": True}
 
 
-def _process_reel_files(user_id: str, reel_id: int, voice_path: str | Path | None = None):
+def _process_reel_files(user_id: str, reel_id: int, voice_path: str | Path | None = None,
+                        source_validated: bool = False):
     reel = _reel_record(reel_id, user_id)
     source_path = Path(reel["video_path"] or "")
     folder = _reel_folder(user_id, reel_id)
     try:
         if not source_path.is_file():
             media_storage.ensure_local(source_path, OUTPUTS)
-        reel_tools.validate_video(source_path)
+        if not source_validated:
+            reel_tools.validate_video(source_path)
         voice = Path(voice_path) if voice_path else reel_tools.generate_voiceover(reel["narration"], folder / "voiceover.wav")
         narration_duration = reel_tools.wav_duration(voice)
         subtitles = reel_tools.write_subtitles(reel["narration"], folder / "subtitles.srt",
                                                duration=narration_duration)
-        final = reel_tools.process_video(source_path, voice, subtitles, folder / "final.mp4")
-        reel_tools.validate_video(final, require_audio=True)
-        thumbnail = reel_tools.create_thumbnail(final, folder / "thumbnail.jpg")
+        final = Path(reel.get("final_video_path") or folder / "final.mp4")
+        if not final.is_file():
+            media_storage.ensure_local(final, OUTPUTS)
+        try:
+            if not final.is_file():
+                raise ValueError("Existing final Reel file is missing.")
+            reel_tools.validate_video(final, require_audio=True)
+        except (OSError, RuntimeError, ValueError):
+            final = reel_tools.process_video(source_path, voice, subtitles, folder / "final.mp4")
+            reel_tools.validate_video(final, require_audio=True)
+        thumbnail = folder / "thumbnail.jpg"
+        if not thumbnail.is_file() or thumbnail.stat().st_size < 128:
+            thumbnail = reel_tools.create_thumbnail(final, thumbnail)
         _, storage_errors = media_storage.sync_tree(folder, OUTPUTS, replace_existing=True)
         if storage_errors:
             raise RuntimeError(f"Could not persist {len(storage_errors)} Reel media file(s) to PostgreSQL.")

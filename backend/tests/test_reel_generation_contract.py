@@ -85,7 +85,8 @@ class ReelSceneContractTests(unittest.TestCase):
             command = run.call_args.args[0]
             self.assertEqual(command.count("-i"), 4)
             self.assertEqual(run.call_args.kwargs["timeout"], 180)
-            self.assertIn("scale=720:1280", command[command.index("-filter_complex") + 1])
+            self.assertIn("scale=1080:1920", command[command.index("-filter_complex") + 1])
+            self.assertIn("-filter_complex_threads", command)
 
     def test_ffmpeg_generates_valid_video_from_four_images(self):
         try:
@@ -100,10 +101,10 @@ class ReelSceneContractTests(unittest.TestCase):
                 Image.new("RGB", (360, 480), (index * 45, 90, 140)).save(path)
                 scenes.append({"image_path": str(path)})
             output = reels.create_motion_video(
-                "Integration test", scenes, root / "actual.mp4", duration=1.25,
+                "Integration test", scenes, root / "actual.mp4", duration=reels.DEFAULT_REEL_SECONDS,
             )
             self.assertGreater(output.stat().st_size, 1024)
-            self.assertAlmostEqual(reels.probe_video_duration(output), 1.25, delta=0.15)
+            self.assertAlmostEqual(reels.probe_video_duration(output), reels.DEFAULT_REEL_SECONDS, delta=0.15)
             self.assertEqual(reels.validate_video(output)["width"], 1080)
 
             # Exercise the local subtitle, narration-audio, and background-audio
@@ -115,8 +116,8 @@ class ReelSceneContractTests(unittest.TestCase):
                     audio.setnchannels(1)
                     audio.setsampwidth(2)
                     audio.setframerate(22050)
-                    audio.writeframes(b"\0\0" * int(22050 * 1.25))
-            subtitles = reels.write_subtitles("A local test caption.", root / "subtitles.srt", 1.25)
+                    audio.writeframes(b"\0\0" * int(22050 * reels.DEFAULT_REEL_SECONDS))
+            subtitles = reels.write_subtitles("A local test caption.", root / "subtitles.srt", reels.DEFAULT_REEL_SECONDS)
             final = reels.process_video(output, voice, subtitles, root / "final.mp4", background)
             final_report = reels.validate_video(final, require_audio=True)
             self.assertEqual(final_report["width"], 1080)
