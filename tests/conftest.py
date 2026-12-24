@@ -73,11 +73,15 @@ def isolated_postgres_schema(request):
     app.USE_POSTGRES = True
     app.connect = test_connect
     app.media_storage.configure(test_connect, True)
+    with app._dashboard_memory_cache_lock:
+        app._dashboard_memory_cache.clear()
     with app._dashboard_trends_cache_lock:
         app._dashboard_trends_cache.update(expires_at=0.0, database_key=None, trends=[])
     try:
         yield
     finally:
+        with app._dashboard_memory_cache_lock:
+            app._dashboard_memory_cache.clear()
         with psycopg.connect(database_url, connect_timeout=10) as admin:
             admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         app.DATABASE_URL = original_url

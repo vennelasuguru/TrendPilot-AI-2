@@ -132,6 +132,20 @@ class DashboardCacheTests(unittest.TestCase):
         # Cleanup
         app._dashboard_memory_cache.pop(user_id, None)
 
+    def test_dashboard_cache_invalidation_clears_all_accounts_for_owner(self):
+        import app
+
+        app._write_dashboard_cache("cache-invalidation-owner:account-one", {"posts": []})
+        app._write_dashboard_cache("cache-invalidation-owner:account-two", {"posts": []})
+        app._write_dashboard_cache("other-owner:account-one", {"posts": []})
+
+        app._invalidate_dashboard_cache("cache-invalidation-owner")
+
+        self.assertIsNone(app._get_dashboard_cache("cache-invalidation-owner:account-one"))
+        self.assertIsNone(app._get_dashboard_cache("cache-invalidation-owner:account-two"))
+        self.assertIsNotNone(app._get_dashboard_cache("other-owner:account-one"))
+        app._dashboard_memory_cache.pop("other-owner:account-one", None)
+
 
 @pytest.mark.no_postgres_fixture
 class InsightsCacheFreshnessTests(unittest.TestCase):

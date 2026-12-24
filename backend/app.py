@@ -5248,9 +5248,12 @@ def _write_dashboard_cache(user_id: str, payload: dict) -> None:
 
 
 def _invalidate_dashboard_cache(user_id: str) -> None:
-    """Remove a user's cached dashboard so the next request reads fresh data."""
+    """Remove all account-scoped dashboard entries for a workspace owner."""
+    owner_prefix = f"{user_id}:"
     with _dashboard_memory_cache_lock:
-        _dashboard_memory_cache.pop(user_id, None)
+        for cache_key in tuple(_dashboard_memory_cache):
+            if cache_key == user_id or cache_key.startswith(owner_prefix):
+                _dashboard_memory_cache.pop(cache_key, None)
 
 
 def _invalidate_dashboard_trends_cache():
