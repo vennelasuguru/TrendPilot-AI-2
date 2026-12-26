@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import hashlib
 from pathlib import Path
 import tempfile
 from datetime import datetime, timezone
@@ -10,6 +11,14 @@ from typing import Callable
 
 _connect: Callable | None = None
 _enabled = False
+EPHEMERAL_FILENAMES = frozenset({"source.mp4"})
+EPHEMERAL_SUFFIXES = frozenset({".wav"})
+
+
+def is_ephemeral_media(path: str | Path) -> bool:
+    """Return True for intermediate render/audio files that must not be stored in PostgreSQL."""
+    name = Path(path).name.casefold()
+    return name in EPHEMERAL_FILENAMES or Path(name).suffix in EPHEMERAL_SUFFIXES
 
 
 def configure(connect: Callable, enabled: bool) -> None:
@@ -37,19 +46,26 @@ def _key(path: str | Path, root: str | Path) -> str:
 
 
 def store_file(path: str | Path, root: str | Path, *, replace_existing: bool = False) -> bool:
-    """Persist one local file. Existing keys are skipped during startup migration."""
+    """Persist one local file. Skips ephemeral render/audio files and unchanged duplicates."""
     if not enabled():
         return False
     source = Path(path)
+    if is_ephemeral_media(source):
+        return False
     key = _key(source, root)
     if not source.is_file():
         raise FileNotFoundError(source)
+    content = source.read_bytes()
     with _connect() as connection:
-        if not replace_existing and connection.execute(
-            "SELECT 1 FROM media_blobs WHERE key=?", (key,)
-        ).fetchone():
-            return False
-        content = source.read_bytes()
+        existing = connection.execute(
+            "SELECT content FROM media_blobs WHERE key=?", (key,)
+        ).fetchone()
+        if existing is not None:
+            if not replace_existing:
+                return False
+            existing_content = existing["content"] if isinstance(existing, dict) else existing[0]
+            if hashlib.sha256(bytes(existing_content)).digest() == hashlib.sha256(content).digest():
+                return False
         timestamp = datetime.now(timezone.utc).isoformat()
         connection.execute(
             """INSERT INTO media_blobs(key,content,updated_at) VALUES(?,?,?)
@@ -135,7 +151,7 @@ def delete_keys(keys) -> int:
 
 
 def sync_tree(folder: str | Path, root: str | Path, *, replace_existing: bool = False) -> tuple[int, list[str]]:
-    """Copy a tree into PostgreSQL; return stored count and failed relative keys."""
+    """Copy a tree into PostgreSQL; skips ephemeral files and returns stored count + failed keys."""
     folder, root = Path(folder), Path(root)
     if not enabled() or not folder.exists():
         return 0, []
@@ -143,15 +159,20 @@ def sync_tree(folder: str | Path, root: str | Path, *, replace_existing: bool = 
     errors = []
     with _connect() as connection:
         for path in folder.rglob("*"):
-            if not path.is_file():
+            if not path.is_file() or is_ephemeral_media(path):
                 continue
             key = _key(path, root)
             try:
-                if not replace_existing and connection.execute(
-                    "SELECT 1 FROM media_blobs WHERE key=?", (key,)
-                ).fetchone():
-                    continue
+                existing = connection.execute(
+                    "SELECT content FROM media_blobs WHERE key=?", (key,)
+                ).fetchone()
                 content = path.read_bytes()
+                if existing is not None:
+                    if not replace_existing:
+                        continue
+                    existing_content = existing["content"] if isinstance(existing, dict) else existing[0]
+                    if hashlib.sha256(bytes(existing_content)).digest() == hashlib.sha256(content).digest():
+                        continue
             except OSError:
                 errors.append(key)
                 continue

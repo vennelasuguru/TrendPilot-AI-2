@@ -46,6 +46,10 @@ class FakeConnection:
 
 @pytest.mark.no_postgres_fixture
 class ReelWorkerLifecycleTests(unittest.TestCase):
+    @pytest.fixture(autouse=True)
+    def _set_tmp_path(self, tmp_path):
+        self._tmp_path = tmp_path
+
     def setUp(self):
         app._reel_jobs.clear()
 
@@ -79,30 +83,37 @@ class ReelWorkerLifecycleTests(unittest.TestCase):
             finish.assert_called_once_with("owner-1", 42, voice_path=voice, source_validated=True)
 
     def test_interrupted_final_video_is_adopted_without_second_render(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            folder = Path(temp_dir)
-            source = folder / "source.mp4"
-            final = folder / "final.mp4"
-            voice = folder / "voiceover.wav"
-            source.write_bytes(b"source")
-            final.write_bytes(b"completed final")
-            voice.write_bytes(b"voice")
-            reel = {"id": 43, "video_path": str(source), "final_video_path": None,
-                    "narration": "Stored narration", "voiceover_path": str(voice)}
-            connection = FakeConnection(lambda sql, params: FakeCursor(rowcount=1))
-            with patch.object(app, "_reel_record", return_value=reel), \
-                 patch.object(app, "_reel_folder", return_value=folder), \
-                 patch.object(app, "connect", return_value=connection), \
-                 patch.object(app.reel_tools, "wav_duration", return_value=8.0), \
-                 patch.object(app.reel_tools, "write_subtitles", return_value=folder / "subtitles.srt"), \
-                 patch.object(app.reel_tools, "validate_video") as validate, \
-                 patch.object(app.reel_tools, "process_video") as render, \
-                 patch.object(app.reel_tools, "create_thumbnail", return_value=folder / "thumbnail.jpg"), \
-                 patch.object(app.media_storage, "sync_tree", return_value=(0, [])):
-                app._process_reel_files("owner-1", 43, voice_path=voice, source_validated=True)
-            validate.assert_called_once_with(final, require_audio=True)
-            render.assert_not_called()
-            self.assertTrue(any("status='ready_for_review'" in sql for sql, _ in connection.calls))
+        outputs_dir = self._tmp_path / "outputs"
+        outputs_dir.mkdir(parents=True, exist_ok=True)
+        folder = outputs_dir
+        source = folder / "source.mp4"
+        final = folder / "final.mp4"
+        voice = folder / "voiceover.wav"
+        source.write_bytes(b"source")
+        final.write_bytes(b"completed final")
+        voice.write_bytes(b"voice")
+        reel = {"id": 43, "video_path": str(source), "final_video_path": None,
+                "narration": "Stored narration", "voiceover_path": str(voice)}
+        connection = FakeConnection(lambda sql, params: FakeCursor(rowcount=1))
+        with patch.object(app, "OUTPUTS", outputs_dir), \
+             patch.object(app, "_reel_record", return_value=reel), \
+             patch.object(app, "_reel_folder", return_value=folder), \
+             patch.object(app, "connect", return_value=connection), \
+             patch.object(app.reel_tools, "wav_duration", return_value=8.0), \
+             patch.object(app.reel_tools, "write_subtitles", return_value=folder / "subtitles.srt"), \
+             patch.object(app.reel_tools, "validate_video") as validate, \
+             patch.object(app.reel_tools, "process_video") as render, \
+             patch.object(app.reel_tools, "create_thumbnail", return_value=folder / "thumbnail.jpg"), \
+             patch.object(app.media_storage, "sync_tree", return_value=(0, [])), \
+             patch.object(
+                 app.media_storage,
+                 "read_file",
+                 side_effect=lambda path, root: Path(path).read_bytes() if app.media_storage._key(path, root) else None,
+             ):
+            app._process_reel_files("owner-1", 43, voice_path=voice, source_validated=True)
+        validate.assert_called_once_with(final, require_audio=True)
+        render.assert_not_called()
+        self.assertTrue(any("status='ready_for_review'" in sql for sql, _ in connection.calls))
 
     def test_failed_reel_reuses_saved_scenes_narration_and_voiceover(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -291,6 +302,7 @@ class ReelWorkerLifecycleTests(unittest.TestCase):
              patch.object(app, "connect", side_effect=lambda: FakeConnection(handler)), \
              patch.object(app, "discover_and_store"), \
              patch.object(app, "authenticated_account_user_ids", return_value=["owner-1"]), \
+             patch.object(app, "filter_software_it_topics", side_effect=lambda rows: rows), \
              patch.object(app, "diversify_topics", side_effect=lambda rows, limit: rows), \
              patch.object(app, "_reels_created_today", return_value=0), \
              patch.object(app, "_create_reel_prompt", return_value=42) as create, \

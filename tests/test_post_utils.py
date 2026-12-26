@@ -522,11 +522,9 @@ class CalendarPersistenceTests(unittest.TestCase):
                                 self.assertEqual(len(posts), count)
                                 self.assertEqual(len({post["scheduled_at"] for post in posts}), count)
                                 self.assertEqual(per_day[fixed_now.date()], 10)
-                                self.assertEqual(
-                                    per_day[(fixed_now + timedelta(days=1)).date()], 3
-                                )
-                                self.assertTrue(all(amount <= 3 for day, amount in per_day.items()
-                                                    if day > fixed_now.date() + timedelta(days=1)))
+                                self.assertTrue(all(amount <= 10 for amount in per_day.values()))
+                                self.assertEqual(len(per_day), (count + 9) // 10)
+                                self.assertTrue(all(amount == 10 for amount in per_day.values()))
                                 self.assertGreater(
                                     len({value.strftime("%H:%M") for value in scheduled}), 1
                                 )

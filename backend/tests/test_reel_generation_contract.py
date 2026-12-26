@@ -151,21 +151,17 @@ class ReelSceneContractTests(unittest.TestCase):
                 status_code=429, headers={},
                 json=lambda code=code: {"errors": [{"code": code, "message": "Daily free allocation exhausted"}]},
             )
-            with tempfile.TemporaryDirectory() as directory:
-                import base64
-                import io
-                stream = io.BytesIO()
-                Image.new("RGB", (512, 640)).save(stream, format="PNG")
-                success = SimpleNamespace(status_code=200, ok=True,
-                    json=lambda: {"success": True, "result": {"image": base64.b64encode(stream.getvalue()).decode()}})
-                with self.subTest(code=code), \
-                     patch.dict(os.environ, {"CLOUDFLARE_ACCOUNT_ID": "local-test", "CLOUDFLARE_API_TOKEN": "local-test-token"}), \
-                     patch.object(imagegen, "OUTPUTS", Path(directory)), \
-                     patch.object(imagegen.requests, "post", side_effect=[failure, success]) as post, \
-                     patch.object(imagegen.time, "sleep"):
-                    generated = imagegen.cloudflare_flux_image("scene", "topic")
-                    self.assertTrue(Path(generated).is_file())
-                    self.assertEqual(post.call_count, 2)
+            with self.subTest(code=code), \
+                 patch.dict(os.environ, {"CLOUDFLARE_ACCOUNT_ID": "local-test", "CLOUDFLARE_API_TOKEN": "local-test-token"}), \
+                 patch.object(imagegen.requests, "post", return_value=failure) as post, \
+                 patch.object(imagegen.time, "sleep") as sleep:
+                with self.assertRaises(imagegen.CloudflareImageGenerationError) as raised:
+                    imagegen.cloudflare_flux_image("scene", "topic")
+                self.assertEqual(raised.exception.status_code, 429)
+                self.assertEqual(raised.exception.provider_code, code)
+                self.assertFalse(raised.exception.quota_exhausted)
+                self.assertEqual(post.call_count, 1)
+                sleep.assert_not_called()
 
     def test_unknown_explicit_quota_message_is_deferred_without_retry(self):
         response = SimpleNamespace(

@@ -17,6 +17,8 @@ const state = {
 const $ = (id) => document.getElementById(id);
 let manualPostRequest = false;
 let manualReelRequest = false;
+const batchState = { posts: null, reels: null, dismissed: { posts: false, reels: false } };
+let batchPollTimer = null;
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
 
 async function api(url, options = {}) {
@@ -35,6 +37,137 @@ async function api(url, options = {}) {
   return data;
 }
 
+function formatBatchItemStatus(status) {
+  const map = {
+    queued: "Queued",
+    generating: "Generating…",
+    processing: "Processing…",
+    pending_approval: "Pending Approval",
+    ready_for_review: "Pending Approval",
+    failed: "Failed"
+  };
+  return map[status] || status || "Queued";
+}
+
+function renderBatchCard(kind, batch) {
+  if (!batch || batch.status === "idle" || batchState.dismissed[kind]) return "";
+  const isPosts = kind === "posts";
+  const label = isPosts ? "Posts Batch" : "Reels Batch";
+  const target = Math.max(1, Number(batch.total || batch.target || (isPosts ? 10 : 3)));
+  const doneBefore = Math.max(0, Number(batch.existing_before || 0));
+  const completed = Math.max(0, Number(batch.completed || 0));
+  const failed = Math.max(0, Number(batch.failed || 0));
+  const currentTotal = Math.min(target, doneBefore + completed);
+  const pct = Math.max(0, Math.min(100, Math.round((currentTotal / target) * 100)));
+  const statusLabel = {
+    running: "Generating…",
+    completed: "Completed",
+    partial: "Partial — Ready for Retry",
+    failed: "Failed"
+  }[batch.status] || batch.status;
+  const items = Array.isArray(batch.items) ? batch.items : [];
+  const itemsHtml = items.map(item => {
+    const itemStatus = String(item.status || "queued");
+    const retryNote = Number(item.attempts || 0) > 1 ? ` · Attempt ${Number(item.attempts)}` : "";
+    const errorHtml = item.error ? `<small class="batch-item-error">${esc(item.error)}</small>` : "";
+    return `<li class="batch-item batch-item-${esc(itemStatus)}">
+      <div class="batch-item-main">
+        <span class="batch-item-topic" title="${esc(item.topic || "")}">${esc(item.topic || (isPosts ? `Post #${item.index}` : `Reel #${item.reel_id || item.index}`))}</span>
+        <span class="batch-item-status">${esc(formatBatchItemStatus(itemStatus))}${esc(retryNote)}</span>
+      </div>
+      ${errorHtml}
+    </li>`;
+  }).join("");
+  const retryBtn = (batch.status === "partial" || batch.status === "failed")
+    ? `<button type="button" class="batch-action-btn" onclick="${isPosts ? "generatePostsManually(document.getElementById('generate-posts-button'))" : "generateReelsManually(document.getElementById('generate-reels-button'))"}">Retry remaining</button>`
+    : "";
+  const dismissBtn = batch.status !== "running"
+    ? `<button type="button" class="batch-dismiss-btn" aria-label="Dismiss ${label}" onclick="dismissBatchStatus('${kind}')">×</button>`
+    : "";
+  const summaryText = `${currentTotal} / ${target} saved in Pending Approval${failed ? ` · ${failed} failed` : ""}`;
+  return `<section class="batch-progress-card batch-${esc(batch.status)}" data-batch-kind="${kind}">
+    <div class="batch-progress-head">
+      <div class="batch-progress-title">
+        <b>${esc(label)}</b>
+        <span class="batch-status-pill batch-pill-${esc(batch.status)}">${esc(statusLabel)}</span>
+        <small>${esc(summaryText)}</small>
+      </div>
+      <div class="batch-progress-actions">${retryBtn}${dismissBtn}</div>
+    </div>
+    <div class="batch-progress-track" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100">
+      <div class="batch-progress-fill" style="width:${pct}%"></div>
+    </div>
+    ${batch.error ? `<div class="batch-progress-error">${esc(batch.error)}</div>` : ""}
+    ${items.length ? `<details class="batch-items-details" ${batch.status === "running" || failed ? "open" : ""}>
+      <summary>Individual status (${items.length} item${items.length === 1 ? "" : "s"})</summary>
+      <ul class="batch-items-list">${itemsHtml}</ul>
+    </details>` : ""}
+  </section>`;
+}
+
+function renderBatchProgress() {
+  const container = $("batch-progress-container");
+  if (!container) return;
+  const html = `${renderBatchCard("posts", batchState.posts)}${renderBatchCard("reels", batchState.reels)}`;
+  container.innerHTML = html;
+  container.hidden = !html;
+}
+
+window.dismissBatchStatus = function (kind) {
+  if (kind === "posts" || kind === "reels") {
+    batchState.dismissed[kind] = true;
+    renderBatchProgress();
+  }
+};
+
+function stopBatchPolling() {
+  if (batchPollTimer) {
+    clearTimeout(batchPollTimer);
+    batchPollTimer = null;
+  }
+}
+
+async function pollBatchStatuses() {
+  stopBatchPolling();
+  if (!state.authenticated) return;
+  const shouldPollPosts = batchState.posts?.status === "running";
+  const shouldPollReels = batchState.reels?.status === "running";
+  if (!shouldPollPosts && !shouldPollReels) return;
+  try {
+    if (shouldPollPosts) {
+      const prevCompleted = batchState.posts?.completed || 0;
+      const postStatus = await api("/api/posts/generation-batch/status");
+      batchState.posts = postStatus;
+      if ((postStatus.completed || 0) > prevCompleted || postStatus.status !== "running") {
+        state.dashboardUpdatedAt = 0;
+        if (["posts", "dashboard", "trends"].includes(state.route)) void loadDashboard();
+      }
+    }
+    if (shouldPollReels) {
+      const prevCompleted = batchState.reels?.completed || 0;
+      const reelStatus = await api("/api/reel-suggestions/batch-status");
+      batchState.reels = reelStatus;
+      if ((reelStatus.completed || 0) > prevCompleted || reelStatus.status !== "running") {
+        state.reelsUpdatedAt = 0;
+        if (state.route === "reels") void loadReelSuggestions();
+      }
+    }
+    renderBatchProgress();
+  } catch (error) {
+    console.warn("Batch status poll failed:", error);
+  }
+  if (batchState.posts?.status === "running" || batchState.reels?.status === "running") {
+    batchPollTimer = setTimeout(pollBatchStatuses, 3000);
+  }
+}
+
+function scheduleBatchPolling() {
+  if (!state.authenticated) return;
+  if ((batchState.posts?.status === "running" || batchState.reels?.status === "running") && !batchPollTimer) {
+    batchPollTimer = setTimeout(pollBatchStatuses, 2000);
+  }
+}
+
 async function runManualGeneration(kind, button) {
   const isPosts = kind === "posts";
   const flag = isPosts ? manualPostRequest : manualReelRequest;
@@ -48,7 +181,15 @@ async function runManualGeneration(kind, button) {
       ? await api("/api/posts/generate-extra", {method:"POST"})
       : await api("/api/reel-suggestions/generate", {method:"POST", body:"{}"});
     if (result.started === false) throw new Error(result.message || "Generation is already running.");
-    showToast(isPosts ? "Post generation started. Drafts remain pending approval." : "Reel generation started. It will wait for your approval when ready.");
+    if (result.batch) {
+      batchState[kind] = result.batch;
+      batchState.dismissed[kind] = false;
+      renderBatchProgress();
+      scheduleBatchPolling();
+    }
+    showToast(isPosts
+      ? `Post batch started (up to ${result.target || 10} daily posts). All drafts remain Pending Approval.`
+      : `Reel batch started (${result.count || result.target || 3} Reels, 4 images + MP4 each). All Reels remain Pending Approval.`);
     if (isPosts) {
       state.dashboardUpdatedAt = 0;
       if (["posts", "dashboard", "trends"].includes(state.route)) void loadDashboard();
@@ -93,6 +234,10 @@ function showLogin(message = "") {
   state.suggestedPosts = [];
   state.suggestionsGeneration = null;
   state.calendarPosts = [];
+  stopBatchPolling();
+  batchState.posts = null;
+  batchState.reels = null;
+  renderBatchProgress();
   $("app-content").replaceChildren();
   document.body.classList.remove("auth-pending", "authenticated");
   document.body.classList.add("auth-anonymous");
@@ -1368,6 +1513,11 @@ async function loadReelSuggestions() {
     const result = await api("/api/reel-suggestions");
     state.reelSuggestions = result.reels || [];
     state.reelProvider = result;
+    if (result.batch && result.batch.status && result.batch.status !== "idle") {
+      batchState.reels = result.batch;
+      renderBatchProgress();
+      if (result.batch.status === "running") scheduleBatchPolling();
+    }
     state.reelsUpdatedAt = Date.now();
     _saveAccountSessionCache("reels", result);
   } catch (error) {

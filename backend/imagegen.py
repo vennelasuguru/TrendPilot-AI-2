@@ -146,10 +146,10 @@ def cloudflare_flux_image(prompt, topic="", image_format="portrait"):
                 quota_exhausted=True,
             )
         transient_capacity = (
-    response.status_code >= 500
-    or str(code) == "3040"
-    or "capacity" in message.casefold()
-)
+            response.status_code >= 500
+            or str(code) == "3040"
+            or "capacity" in message.casefold()
+        )
         if attempt < 2 and transient_capacity:
             import logging
             logging.getLogger(__name__).warning(

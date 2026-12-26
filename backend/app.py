@@ -136,6 +136,10 @@ _thread_lock = threading.Lock()
 _process_lock_fd = None
 _manual_post_jobs = set()
 _manual_post_jobs_lock = threading.Lock()
+_manual_post_batches: dict[str, dict] = {}
+_manual_reel_batches: dict[str, dict] = {}
+_manual_reel_batch_lock = threading.Lock()
+_manual_reel_batch_active: set[str] = set()
 
 AUTO_PUBLISH = os.getenv(
     "AUTO_PUBLISH", "false"
@@ -2952,7 +2956,7 @@ def next_schedule_slots(count, user_id, post=None):
             candidates = []
             candidate_times = (
                 calendar_post_times
-                if use_calendar_post_times
+                if (use_calendar_post_times and not performance)
                 else _candidate_slot_times(day, performance)
             )
             for minute_of_day in candidate_times:
@@ -3656,86 +3660,226 @@ def _stored_media_key(value):
         return None
 
 
+TREND_HISTORY_RETENTION_DAYS = int(os.getenv("TREND_HISTORY_RETENTION_DAYS", "5"))
+ACTIVITY_RETENTION_DAYS = int(os.getenv("ACTIVITY_RETENTION_DAYS", "20"))
+STORAGE_WARN_MB = int(os.getenv("STORAGE_WARN_MB", "400"))
+MEDIA_BLOBS_WARN_MB = int(os.getenv("MEDIA_BLOBS_WARN_MB", "300"))
+_cleanup_lock = threading.Lock()
+
+
+def _remove_ephemeral_reel_files(folder: Path) -> int:
+    """Remove temporary local source.mp4 and *.wav files after final.mp4 is verified."""
+    removed = 0
+    if not folder.exists():
+        return removed
+    for path in folder.iterdir():
+        if not path.is_file() or not media_storage.is_ephemeral_media(path):
+            continue
+        try:
+            path.unlink()
+            removed += 1
+        except OSError:
+            logger.warning("Could not remove ephemeral Reel file %s", path)
+    return removed
+
+
+def get_storage_usage_report() -> dict:
+    """Return current storage usage metrics and warnings (read-only)."""
+    report = {
+        "database_bytes": 0,
+        "media_blobs_count": 0,
+        "media_blobs_bytes": 0,
+        "trend_history_rows": 0,
+        "activity_rows": 0,
+        "warnings": [],
+    }
+    try:
+        with connect() as c:
+            if USE_POSTGRES:
+                row = c.execute("SELECT pg_database_size(current_database()) AS bytes").fetchone()
+                report["database_bytes"] = int(row["bytes"] or 0) if row else 0
+            if media_storage.enabled():
+                row = c.execute(
+                    "SELECT COUNT(*) AS cnt, COALESCE(SUM(octet_length(content)), 0) AS bytes FROM media_blobs"
+                ).fetchone()
+                if row:
+                    report["media_blobs_count"] = int(row["cnt"] or 0)
+                    report["media_blobs_bytes"] = int(row["bytes"] or 0)
+            row = c.execute("SELECT COUNT(*) AS cnt FROM trend_history").fetchone()
+            report["trend_history_rows"] = int(row["cnt"] or 0) if row else 0
+            row = c.execute("SELECT COUNT(*) AS cnt FROM activity").fetchone()
+            report["activity_rows"] = int(row["cnt"] or 0) if row else 0
+    except Exception:
+        logger.exception("Could not collect storage usage report.")
+        return report
+
+    db_mb = report["database_bytes"] / (1024 * 1024)
+    blobs_mb = report["media_blobs_bytes"] / (1024 * 1024)
+    if db_mb >= STORAGE_WARN_MB:
+        warning = f"Database size ({db_mb:.1f} MB) exceeded warning threshold ({STORAGE_WARN_MB} MB)."
+        report["warnings"].append(warning)
+        logger.warning("storage_warning: %s", warning)
+    if blobs_mb >= MEDIA_BLOBS_WARN_MB:
+        warning = f"media_blobs raw size ({blobs_mb:.1f} MB) exceeded warning threshold ({MEDIA_BLOBS_WARN_MB} MB)."
+        report["warnings"].append(warning)
+        logger.warning("storage_warning: %s", warning)
+    return report
+
+
 def cleanup_expired_media(retention=timedelta(hours=24)):
-    """Remove expired local/blob media only after checking every durable reference."""
-    cutoff = now() - retention
-    referenced = set()
-    with connect() as c:
-        for row in c.execute(
-            "SELECT image_path,status FROM posts WHERE image_path IS NOT NULL"
-        ).fetchall():
-            # A rejected draft is intentionally allowed to expire. All other post
-            # states, including approval and publishing states, retain their media.
-            if str(row["status"] or "").casefold() != "rejected":
-                key = _stored_media_key(row["image_path"])
-                if key:
-                    referenced.add(key)
-        for row in c.execute(
-            "SELECT image_path,status FROM suggested_posts WHERE image_path IS NOT NULL"
-        ).fetchall():
-            if str(row["status"] or "").casefold() != "rejected":
-                key = _stored_media_key(row["image_path"])
-                if key:
-                    referenced.add(key)
-        reel_rows = c.execute(
-            """SELECT status,video_path,voiceover_path,subtitles_path,final_video_path,
-                      thumbnail_path,scenes_json FROM reel_suggestions"""
-        ).fetchall()
-        protected_reel_states = {
-            "processing", "awaiting_video", "ready_for_review", "approved",
-            "scheduled", "publishing", "published", "pending_publishing",
+    """Remove expired local/blob media, rejected posts, and stale logs safely."""
+    if not _cleanup_lock.acquire(blocking=False):
+        return {
+            "skipped": True,
+            "blobs_deleted": 0,
+            "files_deleted": 0,
+            "rejected_posts_deleted": 0,
+            "trend_history_deleted": 0,
+            "activity_deleted": 0,
+            "warnings": [],
         }
-        for row in reel_rows:
-            if str(row["status"] or "").casefold() not in protected_reel_states:
-                continue
-            for field in ("video_path", "voiceover_path", "subtitles_path",
-                          "final_video_path", "thumbnail_path"):
-                key = _stored_media_key(row[field])
-                if key:
-                    referenced.add(key)
-            try:
-                scenes = json.loads(row["scenes_json"] or "[]")
-            except (TypeError, ValueError):
-                scenes = []
-            for scene in scenes if isinstance(scenes, list) else []:
-                if isinstance(scene, dict):
-                    key = _stored_media_key(scene.get("image_path"))
+    try:
+        cutoff = now() - retention
+        cutoff_iso = cutoff.astimezone(timezone.utc).isoformat()
+        referenced = set()
+        linked_post_ids = set()
+        with connect() as c:
+            for row in c.execute(
+                "SELECT image_path,status FROM posts WHERE image_path IS NOT NULL"
+            ).fetchall():
+                # A rejected draft is intentionally allowed to expire. All other post
+                # states, including approval and publishing states, retain their media.
+                if str(row["status"] or "").casefold() != "rejected":
+                    key = _stored_media_key(row["image_path"])
                     if key:
                         referenced.add(key)
-
-    expired_keys = []
-    if media_storage.enabled():
-        # Preserve legacy local files only when a live database row still points
-        # to them. Unreferenced cache files never get copied into PostgreSQL.
-        for key in referenced:
-            path = OUTPUTS / key
-            if path.is_file():
-                media_storage.store_file(path, OUTPUTS)
-        with connect() as c:
-            rows = c.execute(
-                "SELECT key,updated_at FROM media_blobs WHERE updated_at<?",
-                (cutoff.astimezone(timezone.utc).isoformat(),),
+            for row in c.execute(
+                "SELECT image_path,status FROM suggested_posts WHERE image_path IS NOT NULL"
+            ).fetchall():
+                if str(row["status"] or "").casefold() != "rejected":
+                    key = _stored_media_key(row["image_path"])
+                    if key:
+                        referenced.add(key)
+            reel_rows = c.execute(
+                """SELECT status,linked_post_id,video_path,voiceover_path,subtitles_path,final_video_path,
+                          thumbnail_path,scenes_json FROM reel_suggestions"""
             ).fetchall()
-        for row in rows:
-            key = str(row["key"] or "")
-            if key and key not in referenced:
-                expired_keys.append(key)
-    deleted_blobs = media_storage.delete_keys(expired_keys)
+            protected_reel_states = {
+                "processing", "awaiting_video", "ready_for_review", "approved",
+                "scheduled", "publishing", "published", "pending_publishing",
+            }
+            for row in reel_rows:
+                if row["linked_post_id"] is not None:
+                    linked_post_ids.add(int(row["linked_post_id"]))
+                if str(row["status"] or "").casefold() not in protected_reel_states:
+                    continue
+                for field in ("video_path", "voiceover_path", "subtitles_path",
+                              "final_video_path", "thumbnail_path"):
+                    key = _stored_media_key(row[field])
+                    if key and not media_storage.is_ephemeral_media(key):
+                        referenced.add(key)
+                try:
+                    scenes = json.loads(row["scenes_json"] or "[]")
+                except (TypeError, ValueError):
+                    scenes = []
+                for scene in scenes if isinstance(scenes, list) else []:
+                    if isinstance(scene, dict):
+                        key = _stored_media_key(scene.get("image_path"))
+                        if key and not media_storage.is_ephemeral_media(key):
+                            referenced.add(key)
 
-    deleted_files = 0
-    if OUTPUTS.exists():
-        for path in OUTPUTS.rglob("*"):
-            if not path.is_file():
-                continue
-            try:
-                key = path.resolve().relative_to(OUTPUTS.resolve()).as_posix()
-                modified = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
-                if key not in referenced and modified < cutoff.astimezone(timezone.utc):
-                    path.unlink()
-                    deleted_files += 1
-            except (OSError, ValueError):
-                logger.exception("Could not clean expired media file %s", path)
-    return {"blobs_deleted": deleted_blobs, "files_deleted": deleted_files}
+        expired_keys = []
+        if media_storage.enabled():
+            # Preserve legacy local files only when a live database row still points
+            # to them. Unreferenced cache files and ephemeral files never get copied into PostgreSQL.
+            for key in referenced:
+                if media_storage.is_ephemeral_media(key):
+                    continue
+                path = OUTPUTS / key
+                if path.is_file():
+                    try:
+                        media_storage.store_file(path, OUTPUTS)
+                    except Exception:
+                        logger.exception("Could not backfill referenced media %s", key)
+            with connect() as c:
+                rows = c.execute(
+                    "SELECT key,updated_at FROM media_blobs WHERE updated_at<?",
+                    (cutoff_iso,),
+                ).fetchall()
+            for row in rows:
+                key = str(row["key"] or "")
+                if key and (key not in referenced or media_storage.is_ephemeral_media(key)):
+                    expired_keys.append(key)
+        deleted_blobs = 0
+        try:
+            deleted_blobs = media_storage.delete_keys(expired_keys)
+        except Exception:
+            logger.exception("Could not delete expired media blobs.")
+
+        deleted_files = 0
+        if OUTPUTS.exists():
+            for path in OUTPUTS.rglob("*"):
+                if not path.is_file():
+                    continue
+                try:
+                    key = path.resolve().relative_to(OUTPUTS.resolve()).as_posix()
+                    modified = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+                    if key not in referenced and modified < cutoff.astimezone(timezone.utc):
+                        path.unlink()
+                        deleted_files += 1
+                except (OSError, ValueError):
+                    logger.exception("Could not clean expired media file %s", path)
+
+        rejected_posts_deleted = 0
+        try:
+            with connect() as c:
+                for ref_sql in (
+                    "SELECT post_id FROM trend_post_generation WHERE post_id IS NOT NULL",
+                    "SELECT post_id FROM publish_logs WHERE post_id IS NOT NULL",
+                ):
+                    for ref_row in c.execute(ref_sql).fetchall():
+                        if ref_row["post_id"] is not None:
+                            linked_post_ids.add(int(ref_row["post_id"]))
+                rejected_rows = c.execute(
+                    "SELECT id FROM posts WHERE lower(status)='rejected' AND created_at<?",
+                    (cutoff_iso,),
+                ).fetchall()
+                to_delete = [int(r["id"]) for r in rejected_rows if int(r["id"]) not in linked_post_ids]
+                for post_id in to_delete:
+                    res = c.execute("DELETE FROM posts WHERE id=? AND lower(status)='rejected'", (post_id,))
+                    rejected_posts_deleted += max(0, int(res.rowcount or 0))
+        except Exception:
+            logger.exception("Could not clean expired rejected posts.")
+
+        trend_history_deleted = 0
+        try:
+            trend_cutoff = (now() - timedelta(days=max(1, TREND_HISTORY_RETENTION_DAYS))).astimezone(timezone.utc).isoformat()
+            with connect() as c:
+                res = c.execute("DELETE FROM trend_history WHERE discovered_at<?", (trend_cutoff,))
+                trend_history_deleted = max(0, int(res.rowcount or 0))
+        except Exception:
+            logger.exception("Could not prune trend_history.")
+
+        activity_deleted = 0
+        try:
+            activity_cutoff = (now() - timedelta(days=max(1, ACTIVITY_RETENTION_DAYS))).astimezone(timezone.utc).isoformat()
+            with connect() as c:
+                res = c.execute("DELETE FROM activity WHERE created_at<?", (activity_cutoff,))
+                activity_deleted = max(0, int(res.rowcount or 0))
+        except Exception:
+            logger.exception("Could not prune activity logs.")
+
+        usage = get_storage_usage_report()
+        return {
+            "blobs_deleted": deleted_blobs,
+            "files_deleted": deleted_files,
+            "rejected_posts_deleted": rejected_posts_deleted,
+            "trend_history_deleted": trend_history_deleted,
+            "activity_deleted": activity_deleted,
+            "warnings": usage.get("warnings", []),
+        }
+    finally:
+        _cleanup_lock.release()
 
 
 # --------------------------------------------------
@@ -4813,7 +4957,20 @@ def list_reel_suggestions(user=Depends(require_user)):
             "video_generation_available": generation_available,
             "video_generation_message": generation_message,
             "hardware": reel_tools.hardware_report(REEL_OUTPUTS),
-            "paid_video_generation": False, "ffmpeg_available": _reel_ffmpeg_available()}
+            "paid_video_generation": False, "ffmpeg_available": _reel_ffmpeg_available(),
+            "batch": _reel_batch_snapshot(current_owner)}
+
+
+@app.get("/api/reel-suggestions/batch-status")
+def reel_generation_batch_status(user=Depends(require_user)):
+    current_owner = owner_id(user)
+    snapshot = _reel_batch_snapshot(current_owner)
+    snapshot["daily_target"] = REEL_DAILY_TARGET
+    snapshot["daily_count"] = _reels_created_today(current_owner)
+    available, message = _reel_generation_status()
+    snapshot["video_generation_available"] = available
+    snapshot["video_generation_message"] = message
+    return snapshot
 
 
 @app.post("/api/reel-suggestions/recover-failed")
@@ -5005,47 +5162,350 @@ def update_reel_settings(payload: dict, user=Depends(require_user)):
     return {"ok": True, "auto_generation": enabled}
 
 
+def _run_reel_batch_worker(user_id: str, queue: list[dict], existing_before: int, target: int):
+    key = str(user_id)
+    items = [
+        {
+            "index": idx + 1,
+            "reel_id": int(entry["id"]),
+            "topic": str(entry["topic"]),
+            "status": "queued",
+            "attempts": 0,
+            "error": None,
+        }
+        for idx, entry in enumerate(queue)
+    ]
+    completed = 0
+    failed = 0
+    batch_error = None
+    started_at = now().isoformat()
+
+    def _set_batch(**updates):
+        with _manual_reel_batch_lock:
+            current = _manual_reel_batches.setdefault(key, {
+                "status": "running",
+                "target": target,
+                "existing_before": existing_before,
+                "completed": 0,
+                "failed": 0,
+                "total": target,
+                "started_at": started_at,
+                "updated_at": started_at,
+                "completed_at": None,
+                "error": None,
+                "items": [],
+            })
+            current.update(updates)
+            current["updated_at"] = now().isoformat()
+
+    try:
+        _set_batch(status="running", error=None, completed_at=None, items=list(items))
+        stop_batch = False
+        for item, entry in zip(items, queue):
+            if stop_batch:
+                item["status"] = "failed"
+                item["error"] = batch_error or "Batch stopped after permanent provider error."
+                failed += 1
+                _set_batch(completed=completed, failed=failed, error=batch_error, items=list(items))
+                continue
+
+            reel_id = int(entry["id"])
+            topic = str(entry["topic"])
+            source_context = str(entry.get("summary") or entry.get("source_context") or "")
+            job = (key, topic_key(topic))
+            with _reel_job_lock:
+                if job in _reel_jobs:
+                    item["status"] = "processing"
+                    _set_batch(items=list(items))
+                    continue
+                _reel_jobs.add(job)
+
+            reel_done = False
+            last_exc = None
+            try:
+                for retry_index in range(2):
+                    item["attempts"] = retry_index + 1
+                    item["status"] = "processing"
+                    item["error"] = None
+                    _set_batch(completed=completed, failed=failed, items=list(items))
+                    with connect() as c:
+                        claimed = c.execute(
+                            "UPDATE reel_suggestions SET status='processing',error=NULL,next_retry_at=NULL,"
+                            "generation_attempts=generation_attempts+1,updated_at=? "
+                            "WHERE id=? AND owner_user_id=? AND status IN ('trend_discovered','failed','rejected','awaiting_video') "
+                            "AND generation_attempts<?",
+                            (now().isoformat(), reel_id, user_id, REEL_MAX_GENERATION_ATTEMPTS),
+                        )
+                    if claimed.rowcount != 1:
+                        with connect() as c:
+                            existing_row = c.execute(
+                                "SELECT status FROM reel_suggestions WHERE id=? AND owner_user_id=?",
+                                (reel_id, user_id),
+                            ).fetchone()
+                        if existing_row and existing_row["status"] == "ready_for_review":
+                            completed += 1
+                            item["status"] = "ready_for_review"
+                            reel_done = True
+                        break
+                    try:
+                        _generate_reel_artifacts(user_id, reel_id, topic, source_context)
+                        with connect() as c:
+                            status_row = c.execute(
+                                "SELECT status FROM reel_suggestions WHERE id=? AND owner_user_id=?",
+                                (reel_id, user_id),
+                            ).fetchone()
+                        if not status_row or status_row["status"] != "ready_for_review":
+                            raise RuntimeError("Reel rendering did not pass final MP4 validation.")
+                        completed += 1
+                        item["status"] = "ready_for_review"
+                        item["error"] = None
+                        reel_done = True
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                        permanent = _is_permanent_generation_error(exc)
+                        quota_exhausted = bool(getattr(exc, "quota_exhausted", False))
+                        retry_at = None
+                        with connect() as c:
+                            if quota_exhausted:
+                                retry_at = (now() + timedelta(hours=24)).isoformat()
+                                c.execute(
+                                    "UPDATE reel_suggestions SET status='failed',error=?,next_retry_at=?,"
+                                    "generation_attempts=0,updated_at=? WHERE id=? AND owner_user_id=? AND status!='ready_for_review'",
+                                    (str(exc), retry_at, now().isoformat(), reel_id, user_id),
+                                )
+                            else:
+                                if not permanent:
+                                    retry_at = (now() + timedelta(seconds=60)).isoformat()
+                                c.execute(
+                                    "UPDATE reel_suggestions SET status='failed',error=?,next_retry_at=?,updated_at=? "
+                                    "WHERE id=? AND owner_user_id=? AND status!='ready_for_review'",
+                                    (str(exc), retry_at, now().isoformat(), reel_id, user_id),
+                                )
+                        log("reel_generation_error", f"Reel #{reel_id}: {exc}", user_id)
+                        logger.exception("reel_batch_item_failed reel_id=%s owner_id=%s", reel_id, user_id)
+                        if retry_index == 0 and _is_retryable_generation_error(exc):
+                            time.sleep(2.0)
+                            continue
+                        if permanent:
+                            batch_error = str(exc)[:500]
+                            stop_batch = True
+                        break
+            finally:
+                with _reel_job_lock:
+                    _reel_jobs.discard(job)
+
+            if not reel_done and item["status"] != "ready_for_review":
+                failed += 1
+                item["status"] = "failed"
+                item["error"] = str(last_exc)[:400] if last_exc else "Reel generation could not complete."
+
+            _set_batch(completed=completed, failed=failed, error=batch_error, items=list(items))
+
+        total_ready = existing_before + completed
+        if total_ready >= target or (len(queue) > 0 and failed == 0):
+            final_status = "completed"
+        elif completed > 0:
+            final_status = "partial"
+            if not batch_error:
+                batch_error = f"Generated {completed} of {len(queue)} Reels. Retry to finish remaining Reels."
+        else:
+            final_status = "failed"
+            if not batch_error:
+                batch_error = "Could not generate Reels for this batch."
+
+        _set_batch(
+            status=final_status,
+            completed=completed,
+            failed=failed,
+            error=batch_error,
+            completed_at=now().isoformat(),
+            items=list(items),
+        )
+        log("reel_batch_finished", f"status={final_status} completed={completed} failed={failed}", user_id)
+    except Exception as exc:
+        batch_error = str(exc)[:500]
+        _set_batch(
+            status="partial" if completed > 0 else "failed",
+            completed=completed,
+            failed=max(failed, 1 if completed == 0 else failed),
+            error=batch_error,
+            completed_at=now().isoformat(),
+            items=list(items),
+        )
+        logger.exception("reel_batch_worker_error owner_id=%s", user_id)
+    finally:
+        with _manual_reel_batch_lock:
+            _manual_reel_batch_active.discard(key)
+
+
 @app.post("/api/reel-suggestions/generate")
 def start_reel_suggestion(payload: dict, user=Depends(require_user)):
     current_owner = owner_id(user)
-    if _reels_created_today(current_owner) >= REEL_DAILY_TARGET:
-        raise HTTPException(429, f"Daily Reel limit reached ({REEL_DAILY_TARGET}). Try again after the daily reset.")
     available, message = _reel_generation_status()
     if not available:
         raise HTTPException(503, message)
     trend_id = payload.get("trend_id")
     custom_topic = str(payload.get("topic") or "").strip()
-    if trend_id:
-        with connect() as c:
-            trend = c.execute("SELECT * FROM trends WHERE id=?", (int(trend_id),)).fetchone()
-        if not trend:
-            raise HTTPException(404, "Trending topic not found.")
-        selected = dict(trend)
-    elif custom_topic:
-        selected = {"topic": custom_topic, "source": "User-selected topic", "url": ""}
-    else:
-        with connect() as c:
-            rows = diversify_topics([dict(row) for row in c.execute(
-                "SELECT * FROM trends ORDER BY discovered_at DESC,id DESC LIMIT 300"
-            ).fetchall()], limit=100)
-        selected = next((dict(row) for row in rows if not _reel_topic_exists(current_owner, row["topic"])), None)
-        if not selected:
-            raise HTTPException(409, "No new trending topics are available. Refresh trends and try again.")
-    if _reel_topic_exists(current_owner, selected["topic"]):
-        raise HTTPException(409, "A Reel suggestion already exists for this or a very similar topic.")
-    with _reel_quota_lock:
+
+    # Preserve single-Reel workflow when a caller specifies a topic or trend_id.
+    if trend_id or custom_topic:
         if _reels_created_today(current_owner) >= REEL_DAILY_TARGET:
             raise HTTPException(429, f"Daily Reel limit reached ({REEL_DAILY_TARGET}). Try again after the daily reset.")
-        reel_id = _create_reel_prompt(current_owner, selected)
-        if not reel_id:
-            raise HTTPException(409, "A Reel already exists for this topic.")
-        if not _start_reel_worker(current_owner, selected, reel_id):
+        if trend_id:
             with connect() as c:
-                c.execute("UPDATE reel_suggestions SET status='failed',error=?,updated_at=? WHERE id=? AND owner_user_id=?",
-                          ("Two Reel jobs are already in progress. Retry when one finishes.", now().isoformat(), reel_id, current_owner))
-            raise HTTPException(429, "Two Reel jobs are already in progress. Wait for one to finish.")
-    return {"ok": True, "id": reel_id, "status": "trend_discovered", "topic": selected["topic"],
-            "message": "Generating this topic's Reel with FLUX images, offline voiceover, subtitles, and FFmpeg."}
+                trend = c.execute("SELECT * FROM trends WHERE id=?", (int(trend_id),)).fetchone()
+            if not trend:
+                raise HTTPException(404, "Trending topic not found.")
+            selected = dict(trend)
+        else:
+            selected = {"topic": custom_topic, "source": "User-selected topic", "url": ""}
+        if _reel_topic_exists(current_owner, selected["topic"]):
+            raise HTTPException(409, "A Reel suggestion already exists for this or a very similar topic.")
+        with _reel_quota_lock:
+            if _reels_created_today(current_owner) >= REEL_DAILY_TARGET:
+                raise HTTPException(429, f"Daily Reel limit reached ({REEL_DAILY_TARGET}). Try again after the daily reset.")
+            reel_id = _create_reel_prompt(current_owner, selected)
+            if not reel_id:
+                raise HTTPException(409, "A Reel already exists for this topic.")
+            if not _start_reel_worker(current_owner, selected, reel_id):
+                with connect() as c:
+                    c.execute("UPDATE reel_suggestions SET status='failed',error=?,updated_at=? WHERE id=? AND owner_user_id=?",
+                              ("Two Reel jobs are already in progress. Retry when one finishes.", now().isoformat(), reel_id, current_owner))
+                raise HTTPException(429, "Two Reel jobs are already in progress. Wait for one to finish.")
+        return {"ok": True, "id": reel_id, "status": "trend_discovered", "topic": selected["topic"],
+                "message": "Generating this topic's Reel with FLUX images, offline voiceover, subtitles, and FFmpeg."}
+
+    # Default empty-payload request (header Generate Reels button):
+    # Generate all remaining daily Reels (up to REEL_DAILY_TARGET = 3) in one batch.
+    with _manual_reel_batch_lock:
+        if current_owner in _manual_reel_batch_active:
+            raise HTTPException(409, "Reel batch generation is already running for this account.")
+        _manual_reel_batch_active.add(current_owner)
+
+    try:
+        current_day = now().date()
+        today = current_day.isoformat()
+        tomorrow = (current_day + timedelta(days=1)).isoformat()
+        with connect() as c:
+            existing_today_rows = c.execute(
+                "SELECT id,topic,source_context,status FROM reel_suggestions "
+                "WHERE owner_user_id=? AND created_at>=? AND created_at<? ORDER BY created_at,id",
+                (current_owner, today, tomorrow),
+            ).fetchall()
+            trend_rows = [dict(row) for row in c.execute(
+                "SELECT * FROM trends ORDER BY discovered_at DESC,id DESC LIMIT 300"
+            ).fetchall()]
+
+        # Reuse unfinished failed/queued Reels created today before creating new ones.
+        retryable_today = [
+            dict(row) for row in existing_today_rows
+            if row["status"] in ("failed", "trend_discovered", "awaiting_video")
+        ]
+        ready_today = sum(
+            1 for row in existing_today_rows
+            if row["status"] in ("ready_for_review", "approved", "scheduled", "publishing", "published")
+        )
+        # Prioritize fresh trending topics before retrying unfinished Reels.
+        retry_queue: list[dict] = []
+        for row in retryable_today:
+            retry_queue.append({
+                "id": int(row["id"]),
+                "topic": row["topic"],
+                "summary": row.get("source_context") or "",
+            })
+        queue: list[dict] = []
+        needed_new = max(0, REEL_DAILY_TARGET - _reels_created_today(current_owner))
+        if needed_new > 0:
+            eligible_trends = filter_software_it_topics(trend_rows)
+            if not eligible_trends:
+                eligible_trends = trend_rows
+            diversified = diversify_topics(eligible_trends, limit=100)
+            with _reel_quota_lock:
+                for trend in diversified:
+                    if needed_new <= 0:
+                        break
+                    topic = str(trend.get("topic") or "").strip()
+                    if not topic or _reel_topic_exists(current_owner, topic):
+                        continue
+                    source_url = str(trend.get("url") or "").strip()
+                    if source_url and not valid_article_url(source_url):
+                        continue
+                    if _reels_created_today(current_owner) >= REEL_DAILY_TARGET:
+                        break
+                    reel_id = _create_reel_prompt(current_owner, trend)
+                    if not reel_id:
+                        continue
+                    queue.append({
+                        "id": int(reel_id),
+                        "topic": topic,
+                        "summary": str(trend.get("summary") or ""),
+                    })
+                    needed_new -= 1
+        # Retry unfinished Reels only when fresh trends do not fill the batch.
+        remaining_slots = max(0, REEL_DAILY_TARGET - ready_today - len(queue))
+        queue.extend(retry_queue[:remaining_slots])
+
+        if not queue:
+            with _manual_reel_batch_lock:
+                _manual_reel_batch_active.discard(current_owner)
+            if ready_today >= REEL_DAILY_TARGET or _reels_created_today(current_owner) >= REEL_DAILY_TARGET:
+                raise HTTPException(429, f"Daily Reel limit reached ({REEL_DAILY_TARGET}). Try again after the daily reset.")
+            raise HTTPException(409, "No new trending topics are available. Refresh trends and try again.")
+
+        started_at = now().isoformat()
+        with _manual_reel_batch_lock:
+            _manual_reel_batches[current_owner] = {
+                "status": "running",
+                "target": REEL_DAILY_TARGET,
+                "existing_before": ready_today,
+                "completed": 0,
+                "failed": 0,
+                "total": REEL_DAILY_TARGET,
+                "started_at": started_at,
+                "updated_at": started_at,
+                "completed_at": None,
+                "error": None,
+                "items": [
+                    {
+                        "index": idx + 1,
+                        "reel_id": int(entry["id"]),
+                        "topic": str(entry["topic"]),
+                        "status": "queued",
+                        "attempts": 0,
+                        "error": None,
+                    }
+                    for idx, entry in enumerate(queue)
+                ],
+            }
+
+        threading.Thread(
+            target=_run_reel_batch_worker,
+            args=(current_owner, queue, ready_today, REEL_DAILY_TARGET),
+            name=f"reel-batch-{current_owner}",
+            daemon=True,
+        ).start()
+    except HTTPException:
+        with _manual_reel_batch_lock:
+            _manual_reel_batch_active.discard(current_owner)
+        raise
+    except Exception as exc:
+        with _manual_reel_batch_lock:
+            _manual_reel_batch_active.discard(current_owner)
+            _manual_reel_batches.pop(current_owner, None)
+        raise HTTPException(503, f"Reel batch generation could not start: {exc}") from exc
+
+    return {
+        "ok": True,
+        "started": True,
+        "id": queue[0]["id"],
+        "ids": [item["id"] for item in queue],
+        "count": len(queue),
+        "target": REEL_DAILY_TARGET,
+        "status": "processing",
+        "message": f"Generating {len(queue)} Reel{'s' if len(queue) != 1 else ''} (4 images + MP4 each) in a batch.",
+        "batch": _reel_batch_snapshot(current_owner),
+    }
 
 
 @app.post("/api/reel-suggestions/{reel_id}/regenerate")
@@ -5251,6 +5711,7 @@ def _process_reel_files(user_id: str, reel_id: int, voice_path: str | Path | Non
             )
         if updated.rowcount != 1:
             raise RuntimeError("Reel status changed before the verified MP4 could be marked ready for approval.")
+        _remove_ephemeral_reel_files(folder)
         log("reel_processed", f"Reel #{reel_id} is ready for human review.", user_id)
     except Exception as exc:
         with connect() as c:
@@ -7605,26 +8066,209 @@ def publish_suggestion_now(suggestion_id: int, user=Depends(require_user)):
 # MANUAL AUTOPILOT TRIGGER
 # --------------------------------------------------
 
-def generate_extra_post_worker(user_id):
+def _post_batch_snapshot(user_id: str) -> dict:
+    key = str(user_id)
+    with _manual_post_jobs_lock:
+        batch = _manual_post_batches.get(key)
+        if batch:
+            items = [dict(item) for item in batch.get("items", [])]
+            return {
+                "kind": "posts",
+                "status": batch.get("status", "idle"),
+                "target": int(batch.get("target") or DAILY_TARGET),
+                "existing_before": int(batch.get("existing_before") or 0),
+                "completed": int(batch.get("completed") or 0),
+                "failed": int(batch.get("failed") or 0),
+                "total": int(batch.get("total") or DAILY_TARGET),
+                "started_at": batch.get("started_at"),
+                "updated_at": batch.get("updated_at"),
+                "completed_at": batch.get("completed_at"),
+                "error": batch.get("error"),
+                "items": items,
+            }
+    return {
+        "kind": "posts",
+        "status": "idle",
+        "target": DAILY_TARGET,
+        "existing_before": 0,
+        "completed": 0,
+        "failed": 0,
+        "total": DAILY_TARGET,
+        "started_at": None,
+        "updated_at": None,
+        "completed_at": None,
+        "error": None,
+        "items": [],
+    }
+
+
+def _reel_batch_snapshot(user_id: str) -> dict:
+    key = str(user_id)
+    with _manual_reel_batch_lock:
+        batch = _manual_reel_batches.get(key)
+        if batch:
+            items = [dict(item) for item in batch.get("items", [])]
+            return {
+                "kind": "reels",
+                "status": batch.get("status", "idle"),
+                "target": int(batch.get("target") or REEL_DAILY_TARGET),
+                "existing_before": int(batch.get("existing_before") or 0),
+                "completed": int(batch.get("completed") or 0),
+                "failed": int(batch.get("failed") or 0),
+                "total": int(batch.get("total") or REEL_DAILY_TARGET),
+                "started_at": batch.get("started_at"),
+                "updated_at": batch.get("updated_at"),
+                "completed_at": batch.get("completed_at"),
+                "error": batch.get("error"),
+                "items": items,
+            }
+    return {
+        "kind": "reels",
+        "status": "idle",
+        "target": REEL_DAILY_TARGET,
+        "existing_before": 0,
+        "completed": 0,
+        "failed": 0,
+        "total": REEL_DAILY_TARGET,
+        "started_at": None,
+        "updated_at": None,
+        "completed_at": None,
+        "error": None,
+        "items": [],
+    }
+
+
+def _is_permanent_generation_error(exc: Exception) -> bool:
+    if getattr(exc, "permanent", False) or getattr(exc, "quota_exhausted", False):
+        return True
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        match = re.search(r"\bHTTP\s+(\d{3})\b", str(exc), re.IGNORECASE)
+        status = int(match.group(1)) if match else None
+    if status in (400, 401, 402, 403, 404, 422):
+        return True
+    message = str(exc).casefold()
+    return "daily image limit" in message or "quota exhausted" in message
+
+
+def _is_retryable_generation_error(exc: Exception) -> bool:
+    if _is_permanent_generation_error(exc):
+        return False
+    status = getattr(exc, "status_code", None)
+    if status in (429, 500, 502, 503, 504):
+        return True
+    if isinstance(exc, (TimeoutError, ConnectionError, requests.RequestException)):
+        return True
+    message = str(exc).casefold()
+    return any(token in message for token in ("timeout", "timed out", "temporarily", "connection", "502", "503", "504"))
+
+
+def generate_extra_post_worker(user_id, target=None):
+    batch_target = max(1, min(DAILY_TARGET, int(target if target is not None else DAILY_TARGET)))
+    run_date = now().date().isoformat()
+    started_at = now().isoformat()
+
+    def _set_batch(**updates):
+        with _manual_post_jobs_lock:
+            current = _manual_post_batches.setdefault(str(user_id), {
+                "status": "running",
+                "target": batch_target,
+                "existing_before": 0,
+                "completed": 0,
+                "failed": 0,
+                "total": batch_target,
+                "started_at": started_at,
+                "updated_at": started_at,
+                "completed_at": None,
+                "error": None,
+                "items": [],
+            })
+            current.update(updates)
+            current["updated_at"] = now().isoformat()
+
     if not acquire_process_lock():
-        log("extra_post", "Another generation process is running.")
+        _set_batch(status="failed", error="Another generation process is running.", completed_at=now().isoformat())
+        log("extra_post", "Another generation process is running.", user_id)
         return
+
+    created = 0
+    failed = 0
+    existing_today = 0
+    items = []
+    batch_error = None
+
     try:
-        discover_and_store()
+        _set_batch(status="running", error=None, completed_at=None, items=[])
+        try:
+            discover_and_store()
+        except Exception as exc:
+            log("trend_discovery_error", str(exc), user_id)
+
         with connect() as c:
+            existing_rows_today = c.execute(
+                """
+                SELECT image_path
+                FROM posts
+                WHERE substr(created_at,1,10)=?
+                  AND owner_user_id=?
+                  AND caption IS NOT NULL
+                  AND TRIM(caption)!=''
+                """,
+                (run_date, user_id),
+            ).fetchall()
             trends = diversify_topics(filter_software_it_topics(c.execute("""
                 SELECT *
                 FROM trends
                 ORDER BY discovered_at DESC,id DESC
                 LIMIT 300
-            """).fetchall()), limit=100)
-            trends = [trend for trend in trends if valid_article_url(trend.get("url"))]
+            """).fetchall()), limit=150)
+            trends = [dict(trend) for trend in trends if valid_article_url(trend.get("url"))]
             existing_rows = c.execute(
                 "SELECT topic,image_path FROM posts WHERE owner_user_id=?",
                 (user_id,),
             ).fetchall()
+
+        existing_today = sum(
+            1 for row in existing_rows_today
+            if _post_image_is_valid(row["image_path"])
+        )
+        needed = max(0, batch_target - existing_today)
+        usage = daily_image_generation_status(user_id)
+        remaining_quota = max(0, int(usage.get("remaining", 0)))
+        planned = min(needed, remaining_quota)
+
+        if needed == 0:
+            _set_batch(
+                status="completed",
+                existing_before=existing_today,
+                completed=0,
+                failed=0,
+                total=batch_target,
+                completed_at=now().isoformat(),
+                error=None,
+                items=[],
+            )
+            log("post_batch_complete", f"Daily target already met ({existing_today}/{batch_target}).", user_id)
+            return
+
+        if planned == 0:
+            batch_error = "Daily image generation limit reached. Try again after the daily reset."
+            _set_batch(
+                status="failed",
+                existing_before=existing_today,
+                completed=0,
+                failed=needed,
+                total=batch_target,
+                completed_at=now().isoformat(),
+                error=batch_error,
+                items=[],
+            )
+            log("post_batch_quota", batch_error, user_id)
+            return
+
         if not trends:
-            raise RuntimeError("No trends available.")
+            raise RuntimeError("No eligible trends available.")
+
         existing_topics = {
             str(row["topic"] or "").strip().casefold()
             for row in existing_rows
@@ -7635,72 +8279,188 @@ def generate_extra_post_worker(user_id):
             for row in existing_rows
             if str(row["image_path"] or "").strip()
         }
-        last_error = None
-        for attempt, trend in enumerate(
-            trends[:MAX_GENERATION_ATTEMPTS], start=1
-        ):
-            try:
-                topic = trend["topic"]
-                if topic.strip().casefold() in existing_topics:
-                    continue
-                if not claim_trend_generation(user_id, trend["id"]):
-                    continue
-                source_context = "\n".join(part for part in (
-                    str(trend.get("source") or "").strip(),
-                    f"Article summary: {str(trend.get('summary') or '').strip()}" if trend.get("summary") else "",
-                    f"Original article URL: {str(trend.get('url') or '').strip()}" if trend.get("url") else "",
-                ) if part)
-                draft = generate_draft_assets(
-                    topic,
-                    source_context,
-                    excluded_images=existing_images,
-                    user_id=user_id,
-                    enforce_limit=True,
-                )
-                with connect() as c:
-                    inserted = c.execute(
-                        """
-                        INSERT INTO posts(
-                            trend_id, topic, caption, hashtags,
-                            image_path, source_url, scheduled_at, status, created_at,
-                            owner_user_id
-                        )
-                        VALUES(?,?,?,?,?,?,NULL,?,?,?) RETURNING id
-                        """,
-                        (
-                            trend["id"],
-                            topic,
-                            draft["caption"],
-                            json.dumps(draft["hashtags"]),
-                            draft["image_path"],
-                            trend["url"],
-                            "pending_approval",
-                            now().isoformat(),
-                            user_id,
-                        )
-                    )
-                    post_id = inserted.fetchone()["id"]
-                    finish_trend_generation(user_id, trend["id"], post_id=post_id, connection=c)
-                if trend["id"]:
-                    with connect() as c:
-                        c.execute(
-                            "UPDATE trends SET processed=1 WHERE id=?",
-                            (trend["id"],)
-                        )
-                log("extra_post_created", topic, user_id)
-                return
-            except Exception as exc:
-                last_error = exc
-                if trend.get("id"):
-                    finish_trend_generation(user_id, trend["id"], error=exc)
-                log("extra_post_attempt_error", str(exc), user_id)
-        raise RuntimeError(
-            f"Could not generate one extra post: {last_error}"
+
+        candidates = []
+        seen_topics = set(existing_topics)
+        for trend in trends:
+            topic = str(trend.get("topic") or "").strip()
+            key = topic.casefold()
+            if not topic or key in seen_topics:
+                continue
+            seen_topics.add(key)
+            candidates.append(trend)
+
+        if not candidates:
+            raise RuntimeError("No new unique trends are available. Refresh trends and try again.")
+
+        _set_batch(
+            status="running",
+            existing_before=existing_today,
+            completed=0,
+            failed=0,
+            total=batch_target,
+            items=items,
         )
+
+        max_attempts = max(planned * 3, planned)
+        attempts = 0
+        stop_batch = False
+
+        for trend in candidates:
+            if created >= planned or attempts >= max_attempts or stop_batch:
+                break
+            trend_id = trend.get("id")
+            topic = str(trend.get("topic") or "").strip()
+            if not topic or topic.casefold() in existing_topics:
+                continue
+            if trend_id and not claim_trend_generation(user_id, trend_id):
+                continue
+
+            attempts += 1
+            item = {
+                "index": len(items) + 1,
+                "trend_id": trend_id,
+                "topic": topic,
+                "status": "generating",
+                "post_id": None,
+                "attempts": 0,
+                "error": None,
+            }
+            items.append(item)
+            _set_batch(completed=created, failed=failed, items=list(items))
+
+            source_context = "\n".join(part for part in (
+                str(trend.get("source") or "").strip(),
+                f"Article summary: {str(trend.get('summary') or '').strip()}" if trend.get("summary") else "",
+                f"Original article URL: {str(trend.get('url') or '').strip()}" if trend.get("url") else "",
+            ) if part)
+
+            last_exc = None
+            post_saved = False
+            for retry_index in range(2):
+                item["attempts"] = retry_index + 1
+                try:
+                    draft = generate_draft_assets(
+                        topic,
+                        source_context,
+                        excluded_images=existing_images,
+                        user_id=user_id,
+                        enforce_limit=True,
+                    )
+                    with connect() as c:
+                        inserted = c.execute(
+                            """
+                            INSERT INTO posts(
+                                trend_id, topic, caption, hashtags,
+                                image_path, source_url, scheduled_at, status, created_at,
+                                owner_user_id
+                            )
+                            VALUES(?,?,?,?,?,?,NULL,?,?,?) RETURNING id
+                            """,
+                            (
+                                trend_id,
+                                topic,
+                                draft["caption"],
+                                json.dumps(draft["hashtags"]),
+                                draft["image_path"],
+                                trend.get("url"),
+                                "pending_approval",
+                                now().isoformat(),
+                                user_id,
+                            ),
+                        )
+                        post_id = inserted.fetchone()["id"]
+                        if trend_id:
+                            finish_trend_generation(user_id, trend_id, post_id=post_id, connection=c)
+                    if trend_id:
+                        with connect() as c:
+                            c.execute("UPDATE trends SET processed=1 WHERE id=?", (trend_id,))
+                    created += 1
+                    existing_topics.add(topic.casefold())
+                    existing_images.add(str(draft["image_path"]))
+                    item["status"] = "pending_approval"
+                    item["post_id"] = int(post_id)
+                    item["error"] = None
+                    post_saved = True
+                    log("extra_post_created", f"Post {existing_today + created}/{batch_target}: {topic}", user_id)
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if retry_index == 0 and _is_retryable_generation_error(exc):
+                        time.sleep(1.5)
+                        continue
+                    break
+
+            if not post_saved and last_exc is not None:
+                failed += 1
+                item["status"] = "failed"
+                item["error"] = str(last_exc)[:400]
+                if trend_id:
+                    finish_trend_generation(user_id, trend_id, error=last_exc)
+                log("extra_post_attempt_error", f"{topic}: {last_exc}", user_id)
+                if _is_permanent_generation_error(last_exc):
+                    batch_error = str(last_exc)[:500]
+                    stop_batch = True
+
+            _set_batch(completed=created, failed=failed, error=batch_error, items=list(items))
+
+        total_today = existing_today + created
+        if total_today >= batch_target:
+            final_status = "completed"
+        elif created > 0:
+            final_status = "partial"
+            if not batch_error:
+                batch_error = f"Generated {created} of {needed} remaining posts. Retry to generate the rest."
+        else:
+            final_status = "failed"
+            if not batch_error:
+                batch_error = "Could not generate posts for this batch."
+
+        _set_batch(
+            status=final_status,
+            existing_before=existing_today,
+            completed=created,
+            failed=failed,
+            total=batch_target,
+            error=batch_error,
+            completed_at=now().isoformat(),
+            items=list(items),
+        )
+        log("post_batch_finished", f"status={final_status} created={created} existing={existing_today} failed={failed}", user_id)
     except Exception as exc:
+        batch_error = str(exc)[:500]
+        _set_batch(
+            status="partial" if created > 0 else "failed",
+            existing_before=existing_today,
+            completed=created,
+            failed=max(failed, 1 if created == 0 else failed),
+            total=batch_target,
+            error=batch_error,
+            completed_at=now().isoformat(),
+            items=list(items),
+        )
         log("extra_post_error", str(exc), user_id)
     finally:
         release_process_lock()
+
+
+@app.get("/api/posts/generation-batch/status")
+def post_generation_batch_status(user=Depends(require_user)):
+    current_owner = owner_id(user)
+    snapshot = _post_batch_snapshot(current_owner)
+    run_date = now().date().isoformat()
+    with connect() as c:
+        rows = c.execute(
+            "SELECT image_path FROM posts WHERE substr(created_at,1,10)=? AND owner_user_id=? "
+            "AND caption IS NOT NULL AND TRIM(caption)!=''",
+            (run_date, current_owner),
+        ).fetchall()
+    snapshot["generated_today"] = sum(1 for row in rows if _post_image_is_valid(row["image_path"]))
+    snapshot["daily_target"] = DAILY_TARGET
+    snapshot["image_usage"] = daily_image_generation_status(current_owner)
+    return snapshot
+
+
 @app.post("/api/posts/generate-extra")
 def generate_extra_post(user=Depends(require_user)):
     current_owner = owner_id(user)
@@ -7718,23 +8478,40 @@ def generate_extra_post(user=Depends(require_user)):
         if current_owner in _manual_post_jobs:
             raise HTTPException(409, "Post generation is already running for this account.")
         _manual_post_jobs.add(current_owner)
+        started_at = now().isoformat()
+        _manual_post_batches[current_owner] = {
+            "status": "running",
+            "target": DAILY_TARGET,
+            "existing_before": 0,
+            "completed": 0,
+            "failed": 0,
+            "total": DAILY_TARGET,
+            "started_at": started_at,
+            "updated_at": started_at,
+            "completed_at": None,
+            "error": None,
+            "items": [],
+        }
 
     def run_manual_post():
         try:
-            generate_extra_post_worker(current_owner)
+            generate_extra_post_worker(current_owner, target=DAILY_TARGET)
         finally:
             with _manual_post_jobs_lock:
                 _manual_post_jobs.discard(current_owner)
 
     try:
-        threading.Thread(target=run_manual_post, daemon=True).start()
+        threading.Thread(target=run_manual_post, name=f"post-batch-{current_owner}", daemon=True).start()
     except Exception as exc:
         with _manual_post_jobs_lock:
             _manual_post_jobs.discard(current_owner)
+            _manual_post_batches.pop(current_owner, None)
         raise HTTPException(503, "Post generation could not start. Please retry.") from exc
     return {
         "started": True,
-        "message": "Generating one extra post."
+        "target": DAILY_TARGET,
+        "message": f"Generating up to {DAILY_TARGET} daily posts in a batch.",
+        "batch": _post_batch_snapshot(current_owner),
     }
 
 

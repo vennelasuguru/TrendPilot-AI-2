@@ -418,20 +418,27 @@ class ReelWorkflowTests(unittest.TestCase):
 
     def test_manual_reel_generation_converts_sqlite_rows_and_creates_reel_without_worker(self):
         self._insert_trend_and_account()
-        with patch.object(app, "_reel_generation_status", return_value=(True, "ready")), \
-                patch.object(app, "_start_reel_worker", return_value=True) as start_worker:
-            result = app.start_reel_suggestion({}, self.user)
+        try:
+            with patch.object(app, "_reel_generation_status", return_value=(True, "ready")), \
+                    patch.object(app.threading, "Thread") as thread_cls:
+                result = app.start_reel_suggestion({}, self.user)
 
-        with app.connect() as connection:
-            row = connection.execute(
-                "SELECT owner_user_id,topic,status FROM reel_suggestions WHERE id=?",
-                (result["id"],),
-            ).fetchone()
-        self.assertIsNotNone(row)
-        self.assertEqual(row["owner_user_id"], self.user["user_id"])
-        self.assertEqual(row["topic"], "Satellite launch delivers new climate-monitoring instruments")
-        self.assertEqual(row["status"], "trend_discovered")
-        start_worker.assert_called_once()
+            with app.connect() as connection:
+                row = connection.execute(
+                    "SELECT owner_user_id,topic,status FROM reel_suggestions WHERE id=?",
+                    (result["id"],),
+                ).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row["owner_user_id"], self.user["user_id"])
+            self.assertEqual(row["topic"], "Satellite launch delivers new climate-monitoring instruments")
+            self.assertEqual(row["status"], "trend_discovered")
+            thread_cls.assert_called_once()
+            self.assertIs(thread_cls.call_args.kwargs["target"], app._run_reel_batch_worker)
+            thread_cls.return_value.start.assert_called_once()
+        finally:
+            with app._manual_reel_batch_lock:
+                app._manual_reel_batch_active.discard(self.user["user_id"])
+                app._manual_reel_batches.pop(self.user["user_id"], None)
 
     def test_flUX_to_ready_workflow_tracks_reel_quota_independently_and_validates_final_mp4(self):
         source_images = Path(self.directory.name) / "flux-images"
