@@ -4127,3 +4127,61 @@ body.auth-anonymous .account-controls,body.auth-pending .account-controls{displa
     color: #ffffff !important;
     border-color: #8B5CF6 !important;
 }
+/* Generate Posts & Generate Reels - Dashboard Styling */
+.global-generation-actions .generate-posts-button,
+.global-generation-actions .generate-reels-button {
+    background: #6D28D9 !important;
+    color: #FFFFFF !important;
+    padding: 12px 22px !important;
+    margin: 0 6px !important;
+    border: 1px solid #7C3AED !important;
+    border-radius: 10px !important;
+    font-size: 14px !important;
+    font-weight: 600 !important;
+    letter-spacing: 0.2px;
+    min-height: 42px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    box-shadow: 0 3px 10px rgba(109, 40, 217, 0.2);
+}
+.global-generation-actions .generate-posts-button:hover,
+.global-generation-actions .generate-reels-button:hover {
+    background: #5B21B6 !important;
+    border-color: #8B5CF6 !important;
+    transform: translateY(-2px);
+    box-shadow: 0 5px 14px rgba(109, 40, 217, 0.3);
+}
+.global-generation-actions .generate-posts-button:active,
+.global-generation-actions .generate-reels-button:active {
+    transform: scale(0.97);
+}
+/* Fix: Generate Posts and Generate Reels */
+#generate-posts-button,
+#generate-reels-button {
+    background: #6D28D9 !important;
+    color: #FFFFFF !important;
+    padding: 12px 22px !important;
+    margin: 0 6px !important;
+    border: 1px solid #7C3AED !important;
+    border-radius: 10px !important;
+    font-size: 14px !important;
+    font-weight: 600 !important;
+    min-height: 42px;
+    display: inline-flex !important;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    box-shadow: 0 3px 10px rgba(109,40,217,0.2);
+}
+#generate-posts-button:hover,
+#generate-reels-button:hover {
+    background: #5B21B6 !important;
+    border-color: #8B5CF6 !important;
+    transform: translateY(-2px);
+}
