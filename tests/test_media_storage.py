@@ -79,3 +79,17 @@ def test_sync_tree_and_delete_tree(blob_store):
 def test_media_key_rejects_paths_outside_output_root(tmp_path):
     with pytest.raises(ValueError):
         media_storage._key(tmp_path.parent / "outside.jpg", tmp_path)
+
+
+def test_delete_keys_removes_only_exact_blob_keys(blob_store):
+    root, connect = blob_store
+    for name in ("reels/owner/4/final.mp4", "reels/owner/4/final.mp4.tmp"):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(name.encode())
+        assert media_storage.store_file(path, root)
+
+    assert media_storage.delete_keys(["reels/owner/4/final.mp4"]) == 1
+    with connect() as connection:
+        keys = [row[0] for row in connection.execute("SELECT key FROM media_blobs")]
+    assert keys == ["reels/owner/4/final.mp4.tmp"]

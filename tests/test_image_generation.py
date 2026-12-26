@@ -392,14 +392,13 @@ class ImageGenerationWorkflowTests(unittest.TestCase):
 
         self.assertEqual(app.daily_image_generation_status(self.owner)["generated"], 1)
         with patch.object(app, "authenticated_account_user_ids", return_value=[self.owner]), \
-             patch.object(app, "_autopilot_for_user"), patch.object(
-            app, "_daily_generation_completed", return_value=True
-        ), patch.object(app, "_generate_suggestions_for_user") as suggestions, patch.object(
-            app, "generate_daily_reel_suggestions"
-        ) as reels:
+             patch.object(app, "_autopilot_for_user") as generate_posts, patch.object(
+            app, "_generate_suggestions_for_user"
+        ) as suggestions, patch.object(app, "generate_daily_reel_suggestions") as reels:
             app.autopilot()
-        suggestions.assert_called_once_with(self.owner)
-        reels.assert_called_once_with()
+        generate_posts.assert_called_once_with(self.owner)
+        suggestions.assert_not_called()
+        reels.assert_not_called()
 
     def test_quota_date_changes_at_next_local_day(self):
         run_date = app.reserve_daily_image_generation(self.owner, 1)

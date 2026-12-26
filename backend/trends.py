@@ -154,12 +154,16 @@ def _topics_are_similar(first, second):
     if not first_tokens or not second_tokens:
         return False
     overlap = len(first_tokens & second_tokens) / len(first_tokens | second_tokens)
-    sequence = SequenceMatcher(
+    if overlap >= 0.72:
+        return True
+    matcher = SequenceMatcher(
         None,
         " ".join(sorted(first_tokens)),
         " ".join(sorted(second_tokens)),
-    ).ratio()
-    return overlap >= 0.72 or sequence >= 0.82
+    )
+    if matcher.quick_ratio() < 0.82:
+        return False
+    return matcher.ratio() >= 0.82
 
 
 def diversify_topics(items, limit=150):
@@ -167,9 +171,18 @@ def diversify_topics(items, limit=150):
     seen_urls = set()
     for item in items:
         url = str(item.get("url") or "").strip().casefold()
-        if url and url in seen_urls:
-            continue
-        if any(_topics_are_similar(item["topic"], previous["topic"]) for previous in unique):
+        duplicate_index = next(
+            (
+                index for index, previous in enumerate(unique)
+                if (url and url == str(previous.get("url") or "").strip().casefold())
+                or _topics_are_similar(item["topic"], previous["topic"])
+            ),
+            None,
+        )
+        if duplicate_index is not None:
+            existing = unique[duplicate_index]
+            if item.get("popularity") is not None and existing.get("popularity") is None:
+                unique[duplicate_index] = item
             continue
         unique.append(item)
         if url:

@@ -1,10 +1,10 @@
 # TrendPilot AI 2.0
 
-## Automated Reel Suggestions
+## Manual content generation
 
-Reel Suggestions automatically select trending topics from Google Trends and
-RSS feeds and create up to three single-topic vertical Reels per
-connected account each day. Each Reel uses four original images from the
+Use **Generate Posts** or **Generate Reels** in the shared dashboard header to
+start that workflow explicitly. Login, startup, refresh, tab navigation, and
+scheduler jobs do not generate content. Each Reel uses four original images from the
 existing Cloudflare FLUX Schnell provider,
 then FFmpeg adds animated zoom and pan, transitions, animated topic text,
 English offline speech, synchronized subtitles, and an original low-volume music
@@ -22,11 +22,10 @@ scheduled Reels enter the existing Instagram publisher.
 The scheduler checks the Reel's active approval again immediately before
 publishing.
 
-The default target is three Reels per connected account each day. Generation runs
-in a separate background job, serially, to keep memory use suitable for an 8 GB
-Windows laptop. Interrupted jobs release their image reservations and retry up
-to four times with increasing delays. Set `REEL_AUTO_GENERATION=false` to pause the daily job;
-`REEL_DAILY_TARGET=0` also disables it.
+Generation runs in a separate worker after the manual request, serially, to keep
+memory use suitable for an 8 GB Windows laptop. Failed jobs can be retried by
+the account owner from Suggested Reels. The per-account daily Reel limit remains
+three; the per-account image generation limit remains 15.
 FFmpeg renders locally from FLUX generated images; video model downloads and
 paid video services are not used. Reels never publish until the account owner
 approves the completed Reel.
@@ -37,22 +36,19 @@ approves the completed Reel.
    directory to the Windows `PATH`.
 2. Restart TrendPilot after changing `PATH`, or set `FFMPEG_PATH` to the full
    path of `ffmpeg.exe` in `.env` (with `ffprobe.exe` beside it).
-3. Keep `REEL_AUTO_GENERATION=true` and `REEL_DAILY_TARGET=3` to create up to three
-   Reel drafts per account each day. The fourth Reel is blocked until the next daily reset. Open **Suggested Reels** to preview them,
-   edit captions or hashtags, then approve and schedule or reject each Reel.
+3. Open any dashboard tab and click **Generate Reels** to create a Reel draft.
+   The fourth Reel is blocked until the next daily reset. Open **Suggested Reels**
+   to preview it, edit captions or hashtags, then approve and schedule or reject it.
 
 TrendPilot AI discovers current topics, generates Instagram post drafts with captions, hashtags, and images, and lets you review, edit, regenerate, reject, schedule, or explicitly publish those drafts. Suggested Posts analyzes available Instagram Insights and trending topics to produce separate image-and-caption recommendations for review.
 
-## Daily draft generation
+## Post generation
 
-- The FastAPI service runs a daily background job at `08:00` in `Asia/Kolkata` by default.
-- Keep the service running for the scheduled job to execute. If it restarts after the configured time, startup performs a catch-up run when that day's target has not been reached.
-- A database run record prevents the same daily run from starting twice across service instances and supports recovery from stale runs.
-- The generator uses the configured trend feeds and existing AI/image integrations. Failed topics are logged and do not prevent remaining topics from being processed.
+- Click **Generate Posts** to start one post draft using the configured trend feeds and existing AI/image integrations. Failed topics are logged and do not prevent remaining topics from being processed.
 - New content is saved as `pending_approval` drafts with no scheduled date. The Calendar shows only posts that have actually been scheduled.
 - Approve & Schedule selects available future slots using timestamped historical Instagram post performance when available; otherwise it uses the existing suitable-time windows as an estimate. The approval response exposes this distinction as `schedule_basis` (`instagram_historical_performance` or `estimated_fallback`). The current Insights integration does not provide audience active-hour data, so scheduling does not fabricate it.
-- New drafts are generated automatically and wait for account-owner approval. Approval assigns the next available configured publishing slot; with `AUTO_PUBLISH=true`, the background publisher publishes the approved post when due. Rejected posts are never eligible for publishing.
-- Suggested Posts are generated automatically after the daily post run. Their images use Cloudflare FLUX too, and share the same per-account limit of 15 successful image generations per configured local calendar day.
+- New drafts wait for account-owner approval. Approval assigns the next available configured publishing slot; publishing remains governed by the existing approval and `AUTO_PUBLISH` settings. Rejected posts are never eligible for publishing.
+- Suggested Posts are a separate workflow and only start from an explicit request in that feature. Their images use Cloudflare FLUX and share the same per-account limit of 15 successful image generations per configured local calendar day.
 - When available, actual Instagram Insights rank successful topics and categories primarily by reach and views, with impressions and engagement used only when returned. AI creates a fresh topic angle, caption, hashtags, and image from those themes. The app caches observed metrics; if live metrics are unavailable, it uses cached metrics, historical post topics, and current trends while explicitly making no performance claim. Reach potential is a qualitative AI prediction (not a reported or guaranteed reach figure).
 - Instagram does not provide historical visual-style performance labels, so the app does not claim a visual style is proven to perform well; each suggestion gets a fresh AI-generated visual concept and FLUX image.
 - Failed or stale Suggested Posts runs preserve saved suggestions and recover automatically when the background worker next runs.
@@ -70,7 +66,7 @@ for processing and serving. Startup migrates any existing local media into the
 database. Media usage counts toward the database's available storage.
 
 - `DAILY_GENERATION_TIME=08:00`: daily run time in 24-hour `HH:MM` format.
-- `DAILY_POST_TARGET=10`: target number of automatically generated post drafts. The app reserves quota for the configured Suggested Posts target so their combined image generation remains within 15 per day.
+- `DAILY_POST_TARGET=10`: maximum target used by the legacy explicit daily-generation endpoint. The shared header's Generate Posts action creates one draft per request.
 - `SUGGESTED_POST_TARGET=5`: daily target for separate suggested posts per connected account.
 - `TIMEZONE=Asia/Kolkata`: timezone for the daily scheduler and post scheduling.
 - `MIN_SCHEDULE_GAP_MINUTES=60`: minimum spacing between automatically scheduled posts. The scheduler enforces a 30-minute minimum even if configured lower.

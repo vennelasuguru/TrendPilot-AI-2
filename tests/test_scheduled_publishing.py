@@ -78,7 +78,7 @@ class ScheduledPublishingTests(unittest.TestCase):
     def test_startup_schedules_an_immediate_publishing_recovery_run(self):
         scheduler = Mock(running=False)
         startup_time = datetime(2026, 12, 9, 5, 0, tzinfo=app.TZ)
-        with patch.object(app, "init_db"), patch.object(app, "scheduler", scheduler):
+        with patch.object(app, "init_db"), patch.object(app, "cleanup_expired_media", return_value={"blobs_deleted": 0, "files_deleted": 0}), patch.object(app, "recover_interrupted_reel_jobs", return_value=0), patch.object(app, "scheduler", scheduler), patch.object(app.threading, "Thread"):
             with patch.object(app, "SCHEDULER_ENABLED", True):
                 with patch.object(app, "now", return_value=startup_time):
                     app.startup()
@@ -88,13 +88,12 @@ class ScheduledPublishingTests(unittest.TestCase):
             if call.kwargs.get("id") == "publisher"
         )
         self.assertEqual(publisher_job.kwargs["next_run_time"], startup_time)
-        technology_recovery = next(
-            call for call in scheduler.add_job.call_args_list
-            if call.kwargs.get("id") == "technology_generation_recovery"
-        )
-        self.assertEqual(technology_recovery.args[0], app.recover_technology_generation)
-        self.assertEqual(technology_recovery.args[1], "interval")
-        self.assertGreaterEqual(technology_recovery.kwargs["minutes"], 15)
+        scheduled_ids = {call.kwargs.get("id") for call in scheduler.add_job.call_args_list}
+        self.assertIn("trend_discovery", scheduled_ids)
+        self.assertIn("expired_media_cleanup", scheduled_ids)
+        self.assertNotIn("daily_autopilot", scheduled_ids)
+        self.assertNotIn("technology_generation_recovery", scheduled_ids)
+        self.assertNotIn("automatic_reel_generation", scheduled_ids)
 
     def test_restart_does_not_retry_failed_posts(self):
         self._insert_post(1)

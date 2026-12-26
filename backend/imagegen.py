@@ -1,4 +1,4 @@
-﻿import os
+import os
 import re
 import time
 import hashlib
@@ -145,7 +145,11 @@ def cloudflare_flux_image(prompt, topic="", image_format="portrait"):
                 status_code=response.status_code, permanent=True, provider_code=code,
                 quota_exhausted=True,
             )
-        transient_capacity = response.status_code == 429 or response.status_code >= 500 or str(code) == "3040" or "capacity" in message.casefold()
+        transient_capacity = (
+    response.status_code >= 500
+    or str(code) == "3040"
+    or "capacity" in message.casefold()
+)
         if attempt < 2 and transient_capacity:
             import logging
             logging.getLogger(__name__).warning(
@@ -315,7 +319,7 @@ def _file_hash(path):
 
 
 def search_terms(topic):
-    topic = re.sub(r"\s*[-|–]\s*.*$", "", topic or "")
+    topic = re.sub(r"\s*[-|?]\s*.*$", "", topic or "")
     words = re.findall(r"[a-zA-Z0-9]+", topic)
     return list(dict.fromkeys([
         " ".join(words[:8]),
@@ -326,7 +330,7 @@ def search_terms(topic):
 
 
 def _topic_search_terms(topic):
-    topic = re.sub(r"\s*[-|–]\s*.*$", "", str(topic or "")).strip()
+    topic = re.sub(r"\s*[-|?]\s*.*$", "", str(topic or "")).strip()
     words = re.findall(r"[a-zA-Z0-9]+", topic)
     return list(dict.fromkeys(
         query for query in (

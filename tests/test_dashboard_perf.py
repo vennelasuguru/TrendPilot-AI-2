@@ -25,6 +25,38 @@ pytest_mark = pytest.mark.no_postgres_fixture
 @pytest.mark.no_postgres_fixture
 class DashboardCacheTests(unittest.TestCase):
 
+    @classmethod
+    def setUpClass(cls):
+        # Full-suite runs use a disposable local data directory with PostgreSQL
+        # intentionally disabled for these cache-only checks.
+        import app
+        import sqlite3
+        cls.app = app
+        cls.original_use_postgres = app.USE_POSTGRES
+        cls.original_connect = app.connect
+        # Force this test class to use the local SQLite database.
+        app.USE_POSTGRES = False
+        def local_sqlite_connect():
+            conn = sqlite3.connect(
+                str(app.DB),
+                timeout=60,
+                isolation_level="DEFERRED",
+                factory=app.SQLiteConnection,
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=60000")
+            conn.execute("PRAGMA foreign_keys=ON")
+            return conn
+        app.connect = local_sqlite_connect
+        app.media_storage.configure(app.connect, False)
+        app.init_db()
+    @classmethod
+    def tearDownClass(cls):
+        app = cls.app
+        app.connect = cls.original_connect
+        app.USE_POSTGRES = cls.original_use_postgres
+        app.media_storage.configure(app.connect, app.USE_POSTGRES)
+
     def _make_user(self, user_id="test-perf-user"):
         return {
             "user_id": user_id,

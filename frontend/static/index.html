@@ -120,7 +120,10 @@
 
   <main class="main">
     <header class="topbar">
-      <label class="search"><span>⌕</span><input id="global-search" placeholder="Search posts, topics..." oninput="searchEverything(this.value)"></label>
+      <div class="global-generation-actions" aria-label="Manual content generation">
+        <button id="generate-posts-button" class="generate-posts-button" type="button" onclick="generatePostsManually(this)">Generate Posts</button>
+        <button id="generate-reels-button" class="generate-reels-button" type="button" onclick="generateReelsManually(this)">Generate Reels</button>
+      </div>
       <div class="top-actions">
         <div class="account-controls" aria-hidden="true" style="display:none">
           <label class="account-control"><small>Meta account</small>

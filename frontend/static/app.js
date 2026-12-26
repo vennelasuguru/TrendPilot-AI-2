@@ -15,6 +15,8 @@ const state = {
   dashboardUpdatedAt: 0, suggestionsUpdatedAt: 0, reelsUpdatedAt: 0
 };
 const $ = (id) => document.getElementById(id);
+let manualPostRequest = false;
+let manualReelRequest = false;
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
 
 async function api(url, options = {}) {
@@ -32,6 +34,38 @@ async function api(url, options = {}) {
   if (!response.ok) throw new Error(data.detail || "Request failed");
   return data;
 }
+
+async function runManualGeneration(kind, button) {
+  const isPosts = kind === "posts";
+  const flag = isPosts ? manualPostRequest : manualReelRequest;
+  if (!state.authenticated || flag || !button || button.disabled) return;
+  if (isPosts) manualPostRequest = true; else manualReelRequest = true;
+  button.disabled = true;
+  const original = button.textContent;
+  button.textContent = isPosts ? "Starting posts…" : "Starting reels…";
+  try {
+    const result = isPosts
+      ? await api("/api/posts/generate-extra", {method:"POST"})
+      : await api("/api/reel-suggestions/generate", {method:"POST", body:"{}"});
+    if (result.started === false) throw new Error(result.message || "Generation is already running.");
+    showToast(isPosts ? "Post generation started. Drafts remain pending approval." : "Reel generation started. It will wait for your approval when ready.");
+    if (isPosts) {
+      state.dashboardUpdatedAt = 0;
+      if (["posts", "dashboard", "trends"].includes(state.route)) void loadDashboard();
+    } else {
+      state.reelsUpdatedAt = 0;
+      void loadReelSuggestions();
+    }
+  } catch (error) {
+    showToast(error.message || "Generation could not be started.");
+  } finally {
+    button.textContent = original;
+    button.disabled = false;
+    if (isPosts) manualPostRequest = false; else manualReelRequest = false;
+  }
+}
+window.generatePostsManually = button => runManualGeneration("posts", button);
+window.generateReelsManually = button => runManualGeneration("reels", button);
 window.toggleLoginInstructions = function () {
     const content = document.getElementById("loginInstructions");
     const dropdown = document.querySelector(".login-help-dropdown");
@@ -1372,7 +1406,7 @@ function renderReelSuggestions() {
     const id = Number(reel.id), busy = state.reelsBusy.has(id);
     const video = reel.video_url
       ? `<video id="reel-video-${id}" class="reel-preview w-full h-full object-cover object-center" controls playsinline preload="none" poster="${esc(reel.thumbnail_url || "")}" src="${esc(reel.video_url)}"></video>`
-      : `<div class="reel-video-placeholder">${reel.status === "failed" ? "Reel generation failed. Review the error below and retry when ready." : "Reel is being generated automatically."}</div>`;
+      : `<div class="reel-video-placeholder">${reel.status === "failed" ? "Reel generation failed. Review the error below and retry when ready." : "Reel generation is in progress."}</div>`;
     let actions = "";
     if (reel.status === "processing" || reel.status === "trend_discovered") actions += `<span class="reel-processing">Working… this page will refresh automatically.</span>`;
     if (reel.status === "ready_for_review") {
@@ -1434,8 +1468,8 @@ function renderReelSuggestions() {
   const empty = state.reelsLoading ? "Loading Reel suggestions…" : (provider.video_generation_available
     ? (reelCount >= reelLimit && reelLimit > 0
       ? `Daily limit reached (${reelLimit} Reels). It resets tomorrow. ${dailyReelMessage}`
-      : `Up to ${reelLimit} topic-specific Reels are generated automatically each day. ${dailyReelMessage}`)
-    : (provider.video_generation_message || "Automatic Reel generation is not configured."));
+      : `Use Generate Reels in the header to create a topic-specific Reel. ${dailyReelMessage}`)
+    : (provider.video_generation_message || "Reel generation is not configured."));
   const instagramReelCards = instagramReels.map(reel => {
     const preview = reel.media_url
       ? `<video controls playsinline preload="none" poster="${esc(reel.thumbnail_url || reel.image_url || "")}" src="${esc(reel.media_url)}"></video>`
@@ -1445,7 +1479,7 @@ function renderReelSuggestions() {
       : "";
     return `<article class="reel-card panel"><div class="reel-card-media">${preview}</div><div class="reel-card-content"><h2>${esc(reel.caption || "Instagram Reel")}</h2><small>${esc(dateLabel(reel.published_at))}</small><div class="reel-actions">${sourceLink}</div></div></article>`;
   }).join("");
-  $("app-content").innerHTML = `${pageHeader("Suggested Reels",`${dailyReelMessage} Local video output animates three or four generated FLUX images with FFmpeg, narration, subtitles, and audio; it is not AI-generated video.`)}${!provider.video_generation_available?`<div class="reel-provider-note"><b>Automatic Reel generation unavailable:</b> ${esc(empty)}</div>`:""}<section class="panel"><div class="section-head"><div><h2>Published Instagram Reels</h2><small>Reels and video media accessible to the connected account</small></div></div><section class="reel-suggestions-grid">${instagramReelCards || `<div class="reel-empty">${state.insightsLoading ? "Loading Instagram Reels…" : "No accessible Instagram Reels found."}</div>`}</section></section><div class="reel-status-filters" role="group" aria-label="Filter generated Reels by status">${filterButtons}${failedReelCount ? `<button type="button" class="reel-filter-button" onclick="clearFailedReels()">Clear all failed (${failedReelCount})</button>` : ""}</div><section class="reel-suggestions-grid">${filteredCards || `<div class="reel-empty panel">${cards.length ? `No Reels in ${selectedSection.title}.` : esc(empty)}</div>`}</section>`;
+  $("app-content").innerHTML = `${pageHeader("Suggested Reels",`${dailyReelMessage} Local video output animates three or four generated FLUX images with FFmpeg, narration, subtitles, and audio; it is not AI-generated video.`)}${!provider.video_generation_available?`<div class="reel-provider-note"><b>Reel generation unavailable:</b> ${esc(empty)}</div>`:""}<section class="panel"><div class="section-head"><div><h2>Published Instagram Reels</h2><small>Reels and video media accessible to the connected account</small></div></div><section class="reel-suggestions-grid">${instagramReelCards || `<div class="reel-empty">${state.insightsLoading ? "Loading Instagram Reels…" : "No accessible Instagram Reels found."}</div>`}</section></section><div class="reel-status-filters" role="group" aria-label="Filter generated Reels by status">${filterButtons}${failedReelCount ? `<button type="button" class="reel-filter-button" onclick="clearFailedReels()">Clear all failed (${failedReelCount})</button>` : ""}</div><section class="reel-suggestions-grid">${filteredCards || `<div class="reel-empty panel">${cards.length ? `No Reels in ${selectedSection.title}.` : esc(empty)}</div>`}</section>`;
 }
 
 function setReelStatusFilter(filter) {

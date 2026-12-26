@@ -101,7 +101,7 @@ class ScheduledTechnologyAutomationTests(unittest.TestCase):
         self.assertEqual(generation["status"], "completed")
         self.assertEqual(generation["post_id"], posts[0]["id"])
 
-    def test_incomplete_generation_is_retried_by_recovery_job(self):
+    def test_incomplete_generation_is_not_retried_by_background_recovery(self):
         today_key = f"{app.now().date().isoformat()}:{self.owner}"
         with app.connect() as connection:
             connection.execute(
@@ -111,7 +111,7 @@ class ScheduledTechnologyAutomationTests(unittest.TestCase):
             )
         with patch.object(app, "_autopilot_for_user") as retry:
             app.recover_technology_generation()
-        retry.assert_called_once_with(self.owner)
+        retry.assert_not_called()
 
     def test_permanent_quota_failure_is_not_retried_until_the_next_day(self):
         today_key = f"{app.now().date().isoformat()}:{self.owner}"

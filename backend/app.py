@@ -21,7 +21,7 @@ import uuid
 import requests
 import hmac
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
@@ -134,6 +134,8 @@ scheduler = BackgroundScheduler(timezone=TZ)
 
 _thread_lock = threading.Lock()
 _process_lock_fd = None
+_manual_post_jobs = set()
+_manual_post_jobs_lock = threading.Lock()
 
 AUTO_PUBLISH = os.getenv(
     "AUTO_PUBLISH", "false"
@@ -1983,84 +1985,66 @@ def release_process_lock():
 
 def _discover_and_store():
     found = discover_trends()
-
     if not isinstance(found, list):
         raise RuntimeError("Trend discovery returned invalid data.")
     found = filter_software_it_topics(found)
-
-    with connect() as c:
-        for t in found:
-            topic = str(t.get("topic", "")).strip()
-
-            if not topic:
-                continue
-
-            c.execute(
-                """
-                INSERT INTO trends(
-                    topic,source,summary,url,score,discovered_at,category,hashtags
+    found = sorted(found, key=lambda item: str(item.get("topic", "")).strip().casefold())
+    for attempt in range(4):
+        try:
+            with connect() as c:
+                for t in found:
+                    topic = str(t.get("topic", "")).strip()
+                    if not topic:
+                        continue
+                    c.execute(
+                        """
+                        INSERT INTO trends(topic,source,summary,url,score,discovered_at,category,hashtags)
+                        VALUES(?,?,?,?,?,?,?,?)
+                        ON CONFLICT(topic) DO UPDATE SET
+                            score=excluded.score,
+                            source=excluded.source,
+                            summary=excluded.summary,
+                            url=excluded.url,
+                            discovered_at=excluded.discovered_at,
+                            category=COALESCE(excluded.category,trends.category),
+                            hashtags=COALESCE(excluded.hashtags,trends.hashtags)
+                        """,
+                        (topic, t.get("source", ""), t.get("summary", ""), t.get("url", ""),
+                         t.get("popularity", t.get("score")), now().isoformat(),
+                         t.get("category", "Trending"), json.dumps(t.get("hashtags", [])))
+                    )
+                    c.execute(
+                        """
+                        INSERT INTO trend_history(topic,source,url,category,popularity,discovered_at,processed,hashtags)
+                        VALUES(?,?,?,?,?,?,0,?)
+                        """,
+                        (topic, t.get("source", ""), t.get("url", ""),
+                         t.get("category", "Trending"), t.get("popularity", t.get("score")),
+                         now().isoformat(), json.dumps(t.get("hashtags", [])))
+                    )
+                c.execute(
+                    """INSERT INTO automation_state(key,value,updated_at) VALUES(?,?,?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at""",
+                    ("trend_last_refresh", now().isoformat(), now().isoformat())
                 )
-                VALUES(?,?,?,?,?,?,?,?)
-                ON CONFLICT(topic) DO UPDATE SET
-                    score=excluded.score,
-                    source=excluded.source,
-                    summary=excluded.summary,
-                    url=excluded.url,
-                    discovered_at=excluded.discovered_at,
-                    category=COALESCE(excluded.category,trends.category),
-                    hashtags=COALESCE(excluded.hashtags,trends.hashtags)
-                """,
-                (
-                    topic,
-                    t.get("source", ""),
-                    t.get("summary", ""),
-                    t.get("url", ""),
-                    t.get("popularity", t.get("score")),
-                    now().isoformat(),
-                    t.get("category", "Trending"),
-                    json.dumps(t.get("hashtags", []))
+                c.execute(
+                    "INSERT INTO automation_state(key,value,updated_at) VALUES('trend_discovery_status','complete',?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                    (now().isoformat(),)
                 )
-            )
-
-            c.execute(
-                """
-                INSERT INTO trend_history(
-                    topic,source,url,category,popularity,discovered_at,processed,hashtags
-                )
-                VALUES(?,?,?,?,?,?,0,?)
-                """,
-                (
-                    topic,
-                    t.get("source", ""),
-                    t.get("url", ""),
-                    t.get("category", "Trending"),
-                    t.get("popularity", t.get("score")),
-                    now().isoformat(),
-                    json.dumps(t.get("hashtags", []))
-                )
-            )
-
-        c.execute(
-            """
-            INSERT INTO automation_state(key,value,updated_at)
-            VALUES(?,?,?)
-            ON CONFLICT(key) DO UPDATE SET
-                value=excluded.value,
-                updated_at=excluded.updated_at
-            """,
-            ("trend_last_refresh", now().isoformat(), now().isoformat())
-        )
-        c.execute(
-            "INSERT INTO automation_state(key,value,updated_at) VALUES('trend_discovery_status','complete',?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
-            (now().isoformat(),),
-        )
-        c.execute("DELETE FROM automation_state WHERE key='trend_discovery_error'")
-
+                c.execute("DELETE FROM automation_state WHERE key='trend_discovery_error'")
+            break
+        except Exception as exc:
+            sqlstate = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+            if sqlstate not in ("40P01", "40001") or attempt == 3:
+                raise
+            delay = 0.5 * (2 ** attempt)
+            log("trend_discovery_retry", f"Database conflict ({sqlstate}); retry {attempt + 1}/3 in {delay}s")
+            import time
+            time.sleep(delay)
     _invalidate_dashboard_trends_cache()
     log("trend_discovery", f"{len(found)} topics refreshed")
     return found
-
 
 def discover_and_store():
     """Run a refresh with durable dashboard status and useful failure details."""
@@ -3065,43 +3049,14 @@ def _daily_generation_completed(run_date, user_id):
 
 
 def autopilot():
-    owners = authenticated_account_user_ids()
-    completed_any = False
-    for user_id in owners:
-        run_date = now().date().isoformat()
+    """Legacy explicit trigger; it only generates post drafts for each owner."""
+    for user_id in authenticated_account_user_ids():
         _autopilot_for_user(user_id)
-        if _daily_generation_completed(run_date, user_id):
-            _generate_suggestions_for_user(user_id)
-            completed_any = True
-        else:
-            log(
-                "suggestion_generation_skipped",
-                f"Daily post generation for {run_date} is not complete.",
-                user_id,
-            )
-    if completed_any:
-        generate_daily_reel_suggestions()
 
 
 def recover_technology_generation():
-    """Retry incomplete daily technology runs without restarting other automations."""
-    run_date = now().date().isoformat()
-    owners = authenticated_account_user_ids()
-    with connect() as c:
-        runs = {
-            row["run_date"]: dict(row) for row in c.execute(
-                "SELECT run_date,status,error FROM daily_generation_runs "
-                "WHERE run_date LIKE ?",
-                (f"{run_date}:%",),
-            ).fetchall()
-        }
-    for user_id in owners:
-        run = runs.get(f"{run_date}:{user_id}")
-        if run and run["status"] == "complete":
-            continue
-        if run and run["status"] == "failed" and str(run.get("error") or "").startswith("permanent:"):
-            continue
-        _autopilot_for_user(user_id)
+    """Retained for compatibility; background generation recovery is disabled."""
+    return None
 
 
 def _autopilot_for_user(user_id):
@@ -3399,7 +3354,7 @@ def publish_due():
     current = now()
     # 15-minute stale-lock window: Render Free restarts can take 2–4 min,
     # and we need enough headroom to avoid flipping a post to 'failed' mid-publish.
-    stale_before = (current - timedelta(minutes=15)).isoformat()
+    stale_before = (current - timedelta(minutes=10)).isoformat()
 
     with connect() as c:
         c.execute(
@@ -3435,12 +3390,12 @@ def publish_due():
               AND scheduled_at IS NOT NULL
               AND (publish_next_attempt_at IS NULL OR publish_next_attempt_at<=?)
               AND approved_at IS NOT NULL AND rejected_at IS NULL
-              AND explicitly_scheduled=1
+              AND (explicitly_scheduled=1 OR ?=1)
               AND owner_user_id IS NOT NULL
               AND (instagram_id IS NULL OR TRIM(instagram_id)='')
             ORDER BY scheduled_at ASC
             """,
-            (current.isoformat(),),
+            (current.isoformat(), int(bool(AUTO_PUBLISH))),
         ).fetchall()
 
     for row in rows:
@@ -3480,7 +3435,7 @@ def publish_due():
                     WHERE id=? AND owner_user_id=?
                       AND status IN ('approved','scheduled')
                       AND approved_at IS NOT NULL AND rejected_at IS NULL
-                      AND explicitly_scheduled=1
+                      AND (explicitly_scheduled=1 OR ?=1)
                       AND (publish_next_attempt_at IS NULL OR publish_next_attempt_at<=?)
                       AND (instagram_id IS NULL OR TRIM(instagram_id)='')
                     """,
@@ -3488,6 +3443,7 @@ def publish_due():
                         current.isoformat(),
                         row["id"],
                         row["owner_user_id"],
+                        int(bool(AUTO_PUBLISH)),
                         current.isoformat(),
                     )
                 )
@@ -3683,6 +3639,105 @@ def post_json(row, preserve_content=False):
     return d
 
 
+def _stored_media_key(value):
+    """Resolve a database media reference to its path under OUTPUTS."""
+    value = str(value or "").strip()
+    if not value or value.startswith(("http://", "https://")):
+        return None
+    if value.startswith("/media/"):
+        name = value[len("/media/"):]
+        return name if name and Path(name).name == name else None
+    candidate = Path(value)
+    if not candidate.is_absolute() and candidate.name == value and value not in (".", ".."):
+        return value
+    try:
+        return candidate.resolve().relative_to(OUTPUTS.resolve()).as_posix()
+    except (OSError, ValueError):
+        return None
+
+
+def cleanup_expired_media(retention=timedelta(hours=24)):
+    """Remove expired local/blob media only after checking every durable reference."""
+    cutoff = now() - retention
+    referenced = set()
+    with connect() as c:
+        for row in c.execute(
+            "SELECT image_path,status FROM posts WHERE image_path IS NOT NULL"
+        ).fetchall():
+            # A rejected draft is intentionally allowed to expire. All other post
+            # states, including approval and publishing states, retain their media.
+            if str(row["status"] or "").casefold() != "rejected":
+                key = _stored_media_key(row["image_path"])
+                if key:
+                    referenced.add(key)
+        for row in c.execute(
+            "SELECT image_path,status FROM suggested_posts WHERE image_path IS NOT NULL"
+        ).fetchall():
+            if str(row["status"] or "").casefold() != "rejected":
+                key = _stored_media_key(row["image_path"])
+                if key:
+                    referenced.add(key)
+        reel_rows = c.execute(
+            """SELECT status,video_path,voiceover_path,subtitles_path,final_video_path,
+                      thumbnail_path,scenes_json FROM reel_suggestions"""
+        ).fetchall()
+        protected_reel_states = {
+            "processing", "awaiting_video", "ready_for_review", "approved",
+            "scheduled", "publishing", "published", "pending_publishing",
+        }
+        for row in reel_rows:
+            if str(row["status"] or "").casefold() not in protected_reel_states:
+                continue
+            for field in ("video_path", "voiceover_path", "subtitles_path",
+                          "final_video_path", "thumbnail_path"):
+                key = _stored_media_key(row[field])
+                if key:
+                    referenced.add(key)
+            try:
+                scenes = json.loads(row["scenes_json"] or "[]")
+            except (TypeError, ValueError):
+                scenes = []
+            for scene in scenes if isinstance(scenes, list) else []:
+                if isinstance(scene, dict):
+                    key = _stored_media_key(scene.get("image_path"))
+                    if key:
+                        referenced.add(key)
+
+    expired_keys = []
+    if media_storage.enabled():
+        # Preserve legacy local files only when a live database row still points
+        # to them. Unreferenced cache files never get copied into PostgreSQL.
+        for key in referenced:
+            path = OUTPUTS / key
+            if path.is_file():
+                media_storage.store_file(path, OUTPUTS)
+        with connect() as c:
+            rows = c.execute(
+                "SELECT key,updated_at FROM media_blobs WHERE updated_at<?",
+                (cutoff.astimezone(timezone.utc).isoformat(),),
+            ).fetchall()
+        for row in rows:
+            key = str(row["key"] or "")
+            if key and key not in referenced:
+                expired_keys.append(key)
+    deleted_blobs = media_storage.delete_keys(expired_keys)
+
+    deleted_files = 0
+    if OUTPUTS.exists():
+        for path in OUTPUTS.rglob("*"):
+            if not path.is_file():
+                continue
+            try:
+                key = path.resolve().relative_to(OUTPUTS.resolve()).as_posix()
+                modified = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+                if key not in referenced and modified < cutoff.astimezone(timezone.utc):
+                    path.unlink()
+                    deleted_files += 1
+            except (OSError, ValueError):
+                logger.exception("Could not clean expired media file %s", path)
+    return {"blobs_deleted": deleted_blobs, "files_deleted": deleted_files}
+
+
 # --------------------------------------------------
 # STARTUP AND SHUTDOWN
 # --------------------------------------------------
@@ -3690,40 +3745,13 @@ def post_json(row, preserve_content=False):
 @app.on_event("startup")
 def startup():
     init_db()
-    if USE_POSTGRES:
-        stored, errors = media_storage.sync_tree(OUTPUTS, OUTPUTS)
-        if stored:
-            logger.info("Migrated %s local media file(s) into PostgreSQL.", stored)
-        if errors:
-            logger.error("Could not migrate %s local media file(s) into PostgreSQL.", len(errors))
-    recovered_reels = recover_interrupted_reel_jobs()
-    if recovered_reels:
-        log("reel_recovery_summary", f"Recovered {recovered_reels} interrupted Reel job(s).")
-
+    try:
+        cleanup_result = cleanup_expired_media()
+        if cleanup_result["blobs_deleted"] or cleanup_result["files_deleted"]:
+            logger.info("Expired media cleanup: %s", cleanup_result)
+    except Exception:
+        logger.exception("Expired media cleanup failed; startup will continue safely.")
     if SCHEDULER_ENABLED and not scheduler.running:
-        scheduler.add_job(
-            autopilot,
-            "cron",
-            hour=DAILY_GENERATION_HOUR,
-            minute=DAILY_GENERATION_MINUTE,
-            id="daily_autopilot",
-            replace_existing=True,
-            max_instances=1,
-            coalesce=True,
-            misfire_grace_time=3600
-        )
-
-        scheduler.add_job(
-            recover_technology_generation,
-            "interval",
-            minutes=max(15, TREND_DISCOVERY_INTERVAL_MINUTES),
-            id="technology_generation_recovery",
-            replace_existing=True,
-            max_instances=1,
-            coalesce=True,
-            next_run_time=now() + timedelta(minutes=1),
-        )
-
         scheduler.add_job(
             discover_and_store,
             "interval",
@@ -3736,24 +3764,14 @@ def startup():
         )
 
         scheduler.add_job(
-            generate_daily_reel_suggestions,
+            cleanup_expired_media,
             "interval",
-            minutes=max(5, TREND_DISCOVERY_INTERVAL_MINUTES),
-            id="automatic_reel_generation",
+            hours=1,
+            id="expired_media_cleanup",
             replace_existing=True,
             max_instances=1,
             coalesce=True,
-            next_run_time=now(),
-        )
-
-        scheduler.add_job(
-            recover_interrupted_reel_jobs,
-            "interval",
-            minutes=5,
-            id="reel_worker_recovery",
-            replace_existing=True,
-            max_instances=1,
-            coalesce=True,
+            next_run_time=now() + timedelta(hours=1),
         )
 
         scheduler.add_job(
@@ -3796,7 +3814,7 @@ def startup():
     if SCHEDULER_ENABLED:
         log(
             "scheduler_started",
-            f"Daily draft generation configured for {DAILY_GENERATION_TIME} {TZ}; target={DAILY_TARGET}. "
+            f"Trend refresh and publishing jobs are active. Content generation starts on user request. "
             f"Keep-alive ping {'enabled' if HEALTH_PING_ENABLED else 'disabled'} "
             f"(PUBLIC_BASE_URL={os.getenv('PUBLIC_BASE_URL', 'not set')})."
         )
@@ -3808,20 +3826,6 @@ def startup():
     # does not block the HTTP server from accepting the first request.
     if SCHEDULER_ENABLED:
         threading.Thread(target=publish_due, daemon=True, name="startup_publish_recovery").start()
-
-    run_date = now().date().isoformat()
-    scheduled_time = now().replace(
-        hour=DAILY_GENERATION_HOUR,
-        minute=DAILY_GENERATION_MINUTE,
-        second=0,
-        microsecond=0,
-    )
-    if SCHEDULER_ENABLED and now() >= scheduled_time:
-        threading.Thread(
-            target=autopilot,
-            daemon=True
-        ).start()
-
 
 @app.on_event("shutdown")
 def shutdown():
@@ -4264,8 +4268,11 @@ def _recover_interrupted_reel_jobs_once():
                 "UPDATE reel_image_generation_usage SET reserved_count=("
                 "SELECT COALESCE(SUM(reserved_images),0) FROM reel_suggestions "
                 "WHERE reservation_owner=? AND reservation_date=?),updated_at=? "
-                "WHERE owner_user_id=? AND run_date=?",
+                "WHERE owner_user_id=? AND run_date=? AND reserved_count!=("
+                "SELECT COALESCE(SUM(reserved_images),0) FROM reel_suggestions "
+                "WHERE reservation_owner=? AND reservation_date=?)",
                 (usage["owner_user_id"], usage["run_date"], timestamp,
+                 usage["owner_user_id"], usage["run_date"],
                  usage["owner_user_id"], usage["run_date"]),
             )
         # Queue failed generation records from older app versions, which had no
@@ -4290,6 +4297,11 @@ def _reel_generation_status() -> tuple[bool, str]:
         return False, "Install FFmpeg and FFprobe or configure FFMPEG_PATH to generate Reel videos."
     if not reel_tools.offline_voiceover_available():
         return False, "Install local Windows speech support or an FFmpeg build with the Flite voice filter."
+    try:
+        if shutil.disk_usage(OUTPUTS).free < 1024 * 1024 * 1024:
+            return False, "At least 1 GB of local free storage is required before starting a Reel."
+    except OSError:
+        return False, "Local storage capacity could not be checked."
     return True, "Local Reel rendering is ready. It animates exactly four FLUX images with FFmpeg and adds offline narration, subtitles, and audio; it does not generate AI video frames."
 
 
@@ -4653,9 +4665,6 @@ def _start_reel_worker(user_id: str, trend: dict, reel_id: int):
         finally:
             with _reel_job_lock:
                 _reel_jobs.discard(job)
-            if not quota_exhausted and _reel_auto_enabled():
-                threading.Thread(target=generate_daily_reel_suggestions,
-                                 name="reel-generation-continuation", daemon=True).start()
 
     try:
         threading.Thread(target=worker, name=f"reel-generation-{reel_id}", daemon=True).start()
@@ -4678,65 +4687,114 @@ def _start_reel_worker(user_id: str, trend: dict, reel_id: int):
 
 
 def generate_daily_reel_suggestions():
-    """Fill the Reel queue from distinct trends until provider quota is exhausted."""
-    if not _reel_auto_enabled():
+    """Create up to the configured daily Reel target for authenticated workspaces."""
+    if not _reel_auto_enabled() or REEL_DAILY_TARGET <= 0:
         return
+
+    available, message = _reel_generation_status()
+    if not available:
+        logger.info("Daily Reel generation skipped: %s", message)
+        return
+
+    # Only workspaces with a live authenticated Meta session and a usable
+    # Instagram token are eligible. Suggestions remain workspace-shared.
     try:
-        recover_interrupted_reel_jobs()
-        available, message = _reel_generation_status()
-        if not available:
-            log("reel_generation_unavailable", message)
-            return
-        with connect() as c:
-            retry_rows = [dict(row) for row in c.execute(
-                "SELECT id,owner_user_id,topic,source_url FROM reel_suggestions "
-                "WHERE status='failed' AND next_retry_at IS NOT NULL AND next_retry_at<=? "
-                "AND generation_attempts<? ORDER BY next_retry_at,id",
-                (now().isoformat(), REEL_MAX_GENERATION_ATTEMPTS),
-            ).fetchall()]
-        for row in retry_rows:
-            _start_reel_worker(row["owner_user_id"],
-                               {"topic": row["topic"], "source": row.get("source_url") or "Automatic retry"},
-                               int(row["id"]))
-            if _reel_jobs:
-                return
+        workspace_ids = authenticated_account_user_ids()
+    except Exception:
+        logger.exception("Could not determine authenticated workspaces for Reel generation")
+        return
+    if not workspace_ids:
+        return
+
+    try:
         discover_and_store()
+    except Exception:
+        # A failed refresh should not discard already-discovered, usable trends.
+        logger.exception("Daily Reel trend refresh failed; using stored trends")
+
+    try:
         with connect() as c:
-            users = authenticated_account_user_ids()
-            trends = diversify_topics([dict(row) for row in c.execute(
+            rows = c.execute(
                 "SELECT * FROM trends ORDER BY discovered_at DESC,id DESC LIMIT 300"
-            ).fetchall()], limit=100)
-        for user_id in users:
-            count = _reels_created_today(user_id)
-            if count >= REEL_DAILY_TARGET:
+            ).fetchall()
+        # Convert sqlite3.Row / database rows before trend helpers use .get().
+        trend_rows = [dict(row) for row in rows]
+        eligible_trends = filter_software_it_topics(trend_rows)
+        # Some clearly technology-labelled stories (for example satellite
+        # launches carrying climate-monitoring instruments) are rejected by
+        # the text-only filter despite having an explicit Technology category.
+        # Preserve those category-confirmed rows only when the text filter
+        # found no candidates; this keeps the normal strict filter in control
+        # whenever it returns usable results.
+        if not eligible_trends:
+            technology_categories = {
+                "technology", "tech", "software", "it",
+                "information technology", "artificial intelligence",
+                "cybersecurity", "cloud computing", "gadgets",
+                "programming", "startups",
+            }
+            eligible_trends = [
+                trend for trend in trend_rows
+                if str(trend.get("category") or "").strip().lower()
+                in technology_categories
+            ]
+        trends = diversify_topics(eligible_trends, limit=100)
+        trends = [dict(trend) for trend in trends if isinstance(trend, dict)]
+    except Exception:
+        logger.exception("Could not prepare trends for daily Reel generation")
+        return
+
+    if not trends:
+        logger.info("Daily Reel generation skipped: no eligible technology trends")
+        return
+
+    for workspace_id in workspace_ids:
+        user_id = str(workspace_id or "").strip()
+        if not user_id:
+            continue
+
+        try:
+            created_today = _reels_created_today(user_id)
+            remaining = max(0, REEL_DAILY_TARGET - created_today)
+            if not remaining:
                 continue
-            with connect() as c:
-                existing = [dict(row) for row in c.execute(
-                    "SELECT topic_key,topic FROM reel_suggestions WHERE owner_user_id=?",
-                    (user_id,),
-                ).fetchall()]
+
+            created_topics = set()
             for trend in trends:
+                if remaining <= 0:
+                    break
+
+                topic = str(trend.get("topic") or "").strip()
+                if not topic:
+                    continue
+                key = topic_key(topic)
+                if key in created_topics or _reel_topic_exists(user_id, topic):
+                    continue
+
+                source_url = str(trend.get("url") or "").strip()
+                if source_url and not valid_article_url(source_url):
+                    continue
+
+                # Recheck the quota while holding the same lock used by the
+                # manual-generation endpoint, preventing a scheduler/manual
+                # race from exceeding three Reels per workspace per day.
                 with _reel_quota_lock:
-                    count = _reels_created_today(user_id)
-                    if count >= REEL_DAILY_TARGET:
+                    if _reels_created_today(user_id) >= REEL_DAILY_TARGET:
                         break
-                    if any(row["topic_key"] == topic_key(trend["topic"])
-                           or _topics_are_similar(trend["topic"], row["topic"])
-                           for row in existing):
-                        continue
-                    selected = dict(trend)
-                    reel_id = _create_reel_prompt(user_id, selected)
-                    if reel_id and _start_reel_worker(user_id, selected, reel_id):
-                        existing.append({"topic_key": topic_key(trend["topic"]), "topic": trend["topic"]})
-                        count += 1
-                        # The worker continues the queue when it finishes. Keep each scan bounded.
-                        if len(_reel_jobs) >= 2:
-                            break
-                    elif reel_id:
-                        # Another process may be handling a durable job; leave it queued.
-                        break
-    except Exception as exc:
-        log("reel_daily_generation_error", str(exc))
+                    reel_id = _create_reel_prompt(user_id, trend)
+                if not reel_id:
+                    continue
+
+                created_topics.add(key)
+                remaining -= 1
+                if not _start_reel_worker(user_id, trend, reel_id):
+                    logger.warning(
+                        "Daily Reel %s was saved but its worker did not start",
+                        reel_id,
+                    )
+        except Exception:
+            logger.exception("Daily Reel generation failed for workspace %s", user_id)
+
 
 
 @app.get("/api/reel-suggestions")
@@ -5551,15 +5609,18 @@ def _dashboard_trends():
         if (_dashboard_trends_cache["database_key"] == database_key and
                 time.monotonic() < _dashboard_trends_cache["expires_at"]):
             return [dict(item) for item in _dashboard_trends_cache["trends"]]
-        with connect() as c:
-            rows = c.execute(
-                "SELECT * FROM trends ORDER BY discovered_at DESC,id DESC"
-            ).fetchall()
-        trends = diversify_topics(filter_software_it_topics(rows), limit=30)
-        _dashboard_trends_cache["trends"] = [dict(item) for item in trends]
+    # Do database access and processing outside the lock.
+    with connect() as c:
+        rows = c.execute(
+            "SELECT * FROM trends ORDER BY discovered_at DESC,id DESC"
+        ).fetchall()
+    trends = diversify_topics(filter_software_it_topics(rows), limit=30)
+    result = [dict(item) for item in trends]
+    with _dashboard_trends_cache_lock:
+        _dashboard_trends_cache["trends"] = result
         _dashboard_trends_cache["database_key"] = database_key
         _dashboard_trends_cache["expires_at"] = time.monotonic() + 60
-        return [dict(item) for item in _dashboard_trends_cache["trends"]]
+    return [dict(item) for item in result]
 
 def _account_post_filter(current_owner: str, active_id: str) -> tuple:
     """Return (WHERE-clause-fragment, params-tuple) that scopes posts to the
@@ -7369,19 +7430,6 @@ def list_suggested_posts(user=Depends(require_user)):
             (current_owner, run_date),
         ).fetchone()
 
-    if run and run["status"] in ("failed", "incomplete") and run["error"] == STALE_SUGGESTION_ERROR:
-        _start_suggestion_generation(current_owner)
-        with connect() as c:
-            run = c.execute(
-                """
-                SELECT status,started_at,updated_at,completed_at,
-                       generated_count,error
-                FROM suggestion_generation_runs
-                WHERE owner_user_id=? AND run_date=?
-                """,
-                (current_owner, run_date),
-            ).fetchone()
-
     suggestions = []
     for row in rows:
         if not _suggestion_image_exists(row["image_path"]):
@@ -7656,11 +7704,34 @@ def generate_extra_post_worker(user_id):
 @app.post("/api/posts/generate-extra")
 def generate_extra_post(user=Depends(require_user)):
     current_owner = owner_id(user)
-    threading.Thread(
-        target=generate_extra_post_worker,
-        args=(current_owner,),
-        daemon=True
-    ).start()
+    usage = daily_image_generation_status(current_owner)
+    if not usage.get("configured"):
+        raise HTTPException(503, "Configure the existing Cloudflare Workers AI FLUX credentials before generating posts.")
+    if int(usage.get("remaining", 0)) < 1:
+        raise HTTPException(429, "Daily image generation limit reached. Try again after the daily reset.")
+    try:
+        if shutil.disk_usage(OUTPUTS).free < 100 * 1024 * 1024:
+            raise HTTPException(507, "At least 100 MB of local free storage is required before generating a post.")
+    except OSError as exc:
+        raise HTTPException(503, "Local storage capacity could not be checked.") from exc
+    with _manual_post_jobs_lock:
+        if current_owner in _manual_post_jobs:
+            raise HTTPException(409, "Post generation is already running for this account.")
+        _manual_post_jobs.add(current_owner)
+
+    def run_manual_post():
+        try:
+            generate_extra_post_worker(current_owner)
+        finally:
+            with _manual_post_jobs_lock:
+                _manual_post_jobs.discard(current_owner)
+
+    try:
+        threading.Thread(target=run_manual_post, daemon=True).start()
+    except Exception as exc:
+        with _manual_post_jobs_lock:
+            _manual_post_jobs.discard(current_owner)
+        raise HTTPException(503, "Post generation could not start. Please retry.") from exc
     return {
         "started": True,
         "message": "Generating one extra post."

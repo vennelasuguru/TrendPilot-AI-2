@@ -119,6 +119,21 @@ def delete_trees(folders, root: str | Path) -> None:
             )
 
 
+def delete_keys(keys) -> int:
+    """Delete exact media keys after the caller has verified database references."""
+    if not enabled():
+        return 0
+    keys = tuple(dict.fromkeys(str(key) for key in keys if key))
+    if not keys:
+        return 0
+    deleted = 0
+    with _connect() as connection:
+        for key in keys:
+            result = connection.execute("DELETE FROM media_blobs WHERE key=?", (key,))
+            deleted += max(0, int(result.rowcount or 0))
+    return deleted
+
+
 def sync_tree(folder: str | Path, root: str | Path, *, replace_existing: bool = False) -> tuple[int, list[str]]:
     """Copy a tree into PostgreSQL; return stored count and failed relative keys."""
     folder, root = Path(folder), Path(root)
