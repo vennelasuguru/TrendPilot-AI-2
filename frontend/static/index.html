@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css?v=button-purple-20261226">
+  <link rel="stylesheet" href="/static/style.css?v=connect-modal-20261227">
 </head>
 <body class="auth-pending">
   <section id="auth-loading" class="auth-loading" role="status">
@@ -31,69 +31,165 @@
         <span aria-hidden="true">◎</span> Continue with Instagram
       </button>
       <div class="login-help-dropdown">
-  <button type="button"
-          class="login-help-toggle"
-          onclick="window.toggleLoginInstructions()">
-    <span>ⓘ</span>
-    Before You Connect
-    <span class="login-help-arrow">⌄</span>
-  </button>
-
-  <div class="login-help-content" id="loginInstructions" hidden>
-    <h3>Instagram Login Instructions</h3>
-    <p>Follow these steps to connect your account.</p>
-
-    <div class="login-help-step">
-      <b>01</b>
-      <div>
-        <strong>Professional Account</strong>
-        <p>Use an eligible Instagram Business or Creator account.</p>
+        <button id="login-help-toggle"
+                type="button"
+                class="login-help-toggle"
+                aria-haspopup="dialog"
+                aria-controls="loginInstructions"
+                aria-expanded="false"
+                onclick="window.toggleLoginInstructions()">
+          <span>ⓘ</span>
+          Before You Connect
+          <span class="login-help-arrow">⌄</span>
+        </button>
       </div>
-    </div>
-
-    <div class="login-help-step">
-      <b>02</b>
-      <div>
-        <strong>Instagram Login</strong>
-        <p>Sign in through the official Instagram/Meta authorization page.</p>
-      </div>
-    </div>
-
-    <div class="login-help-step">
-      <b>03</b>
-      <div>
-        <strong>Grant Permissions</strong>
-        <p>Review and approve the requested Metapermissions.</p>
-      </div>
-    </div>
-
-    <div class="login-help-step">
-      <b>04</b>
-      <div>
-        <strong>Connect Account</strong>
-        <p>Return to TrendPilot AI after authorization.</p>
-      </div>
-    </div>
-
-    <div class="login-help-step">
-      <b>05</b>
-      <div>
-        <strong>Access Dashboard</strong>
-        <p>Start Automating captions, managing posts and viewing available analytics.</p>
-      </div>
-    </div>
-
-    <div class="login-help-security">
-      🛡️ Your Instagram password is entered on Instagram/Meta, not directly in TrendPilot AI.
-    </div>
-  </div>
-</div>
       <p id="auth-error" class="auth-error" role="alert" hidden></p>
       
       <p class="auth-privacy">You’ll authorize securely through Meta. TrendPilot never asks for your Instagram password.</p>
       <small class="auth-terms">Your account connection is private and can be revoked at any time. See our <a href="/privacy-policy">Privacy Policy</a>.</small>
     </div>
   </section>
+  <div id="loginInstructions"
+       class="connect-guide-overlay"
+       role="dialog"
+       aria-modal="true"
+       aria-labelledby="connect-guide-title"
+       hidden>
+    <div class="connect-guide-modal" role="document">
+      <div class="connect-guide-topbar">
+        <button type="button"
+                class="connect-guide-back"
+                onclick="window.closeLoginInstructions()">
+          <span aria-hidden="true">←</span> Back
+        </button>
+        <button type="button"
+                class="connect-guide-close"
+                aria-label="Close instructions"
+                onclick="window.closeLoginInstructions()">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <div class="connect-guide-header">
+        <div class="connect-guide-ig-badge" aria-hidden="true">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <rect x="3" y="3" width="18" height="18" rx="5.5" stroke="#FFFFFF" stroke-width="2.2"/>
+            <circle cx="12" cy="12" r="4.2" stroke="#FFFFFF" stroke-width="2.2"/>
+            <circle cx="17.5" cy="6.6" r="1.3" fill="#FFFFFF"/>
+          </svg>
+        </div>
+        <h2 id="connect-guide-title">Before You Connect</h2>
+        <p>Make sure you meet the following requirements to link your Instagram account with TrendPilot AI.</p>
+      </div>
+
+      <div class="connect-guide-steps">
+        <div class="connect-guide-step">
+          <span class="connect-guide-num">01</span>
+          <span class="connect-guide-icon" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 28 28" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <circle cx="14" cy="14" r="13" fill="#1877F2"/>
+              <path d="M18.1 17.9l.58-3.78h-3.63v-2.45c0-1.03.51-2.04 2.13-2.04h1.65V6.41s-1.5-.26-2.93-.26c-2.99 0-4.95 1.81-4.95 5.1v2.87H7.63v3.78h3.32V27a13.1 13.1 0 004.1 0v-9.1h3.05z" fill="#FFFFFF"/>
+            </svg>
+          </span>
+          <div class="connect-guide-copy">
+            <strong>Facebook/Meta Account</strong>
+            <p>You need a valid Facebook account to authorize TrendPilot AI through Meta.</p>
+          </div>
+        </div>
+
+        <div class="connect-guide-step">
+          <span class="connect-guide-num">02</span>
+          <span class="connect-guide-icon" aria-hidden="true">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <path d="M5 3v18" stroke="#1D4ED8" stroke-width="2.4" stroke-linecap="round"/>
+              <path d="M5 4h11l-1.8 4.2L16 12.5H5V4z" fill="#2563EB" stroke="#2563EB" stroke-width="1.2" stroke-linejoin="round"/>
+            </svg>
+          </span>
+          <div class="connect-guide-copy">
+            <strong>Facebook Page</strong>
+            <p>Your Instagram Professional account must be linked to a Facebook Page that you can manage.</p>
+          </div>
+        </div>
+
+        <div class="connect-guide-step">
+          <span class="connect-guide-num">03</span>
+          <span class="connect-guide-icon" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 28 28" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <defs>
+                <linearGradient id="cgIgGrad" x1="2" y1="26" x2="26" y2="2" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#F58529"/>
+                  <stop offset="35%" stop-color="#DD2A7B"/>
+                  <stop offset="70%" stop-color="#8134AF"/>
+                  <stop offset="100%" stop-color="#515BD4"/>
+                </linearGradient>
+              </defs>
+              <rect x="2" y="2" width="24" height="24" rx="7" fill="url(#cgIgGrad)"/>
+              <rect x="6.5" y="6.5" width="15" height="15" rx="4.5" stroke="#FFFFFF" stroke-width="1.9"/>
+              <circle cx="14" cy="14" r="3.4" stroke="#FFFFFF" stroke-width="1.9"/>
+              <circle cx="18.5" cy="9.6" r="1.05" fill="#FFFFFF"/>
+            </svg>
+          </span>
+          <div class="connect-guide-copy">
+            <strong>Instagram Professional Account</strong>
+            <p>Use an eligible Instagram Business or Creator account linked to that Facebook Page.</p>
+          </div>
+        </div>
+
+        <div class="connect-guide-step">
+          <span class="connect-guide-num">04</span>
+          <span class="connect-guide-icon" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <path d="M12 2.2L4.5 5.4v5.7c0 4.9 3.2 9.4 7.5 10.7 4.3-1.3 7.5-5.8 7.5-10.7V5.4L12 2.2z" fill="#2563EB"/>
+              <path d="M8.8 12.1l2.2 2.2 4.3-4.6" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+          <div class="connect-guide-copy">
+            <strong>Grant Permissions</strong>
+            <p>Sign in through Meta's official authorization page and approve the requested permissions.</p>
+          </div>
+        </div>
+
+        <div class="connect-guide-step">
+          <span class="connect-guide-num">05</span>
+          <span class="connect-guide-icon" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <defs>
+                <linearGradient id="cgDashGrad" x1="2" y1="22" x2="22" y2="2" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#4338CA"/>
+                  <stop offset="100%" stop-color="#C026D3"/>
+                </linearGradient>
+              </defs>
+              <rect x="4" y="14" width="3.2" height="6.5" rx="1" fill="url(#cgDashGrad)"/>
+              <rect x="10.4" y="11" width="3.2" height="9.5" rx="1" fill="url(#cgDashGrad)"/>
+              <rect x="16.8" y="7.5" width="3.2" height="13" rx="1" fill="url(#cgDashGrad)"/>
+              <path d="M4.5 11.5L10.5 7l4 2.6L20 3.8" stroke="#7C3AED" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M16.6 3.8H20v3.4" stroke="#7C3AED" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+          <div class="connect-guide-copy">
+            <strong>Connect &amp; Access Dashboard</strong>
+            <p>Select your available Instagram account, complete authorization, and return to TrendPilot AI to manage posts, generate content and view analytics.</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="connect-guide-security">
+        <span class="connect-guide-security-icon" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path d="M12 2.2L4.5 5.4v5.7c0 4.9 3.2 9.4 7.5 10.7 4.3-1.3 7.5-5.8 7.5-10.7V5.4L12 2.2z" fill="#6D28D9"/>
+            <path d="M8.8 12.1l2.2 2.2 4.3-4.6" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </span>
+        <div>
+          <strong>Your Instagram password is entered only on Meta's official authorization page.</strong>
+          <span>TrendPilot AI never collects or stores your Instagram password.</span>
+        </div>
+      </div>
+    </div>
+  </div>
   <aside class="sidebar">
     <a class="brand" href="#dashboard" aria-label="TrendPilot AI Dashboard">
       <span class="brand-icon">➤</span>
@@ -144,6 +240,6 @@
     <div id="app-content"></div>
   </main>
   <script src="/static/post-status.js?v=posts-status-20261216"></script>
-  <script src="/static/app.js?v=dashboard-performance-20261224"></script>
+  <script src="/static/app.js?v=connect-modal-20261227"></script>
 </body>
 </html>

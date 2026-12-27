@@ -61,11 +61,22 @@
       z-index: 20;
       display: inline-flex;
       align-items: center;
+      gap: 12px;
       margin-bottom: 26px;
-      padding: 10px 14px 12px 2px;
-      border-bottom: 1px solid #efecf6;
-      background: rgb(255 255 255 / 94%);
-      backdrop-filter: blur(8px);
+      padding: 12px 18px;
+      border: 1px solid #e2e8f0;
+      border-radius: 14px;
+      background: #ffffff;
+      box-shadow: 0 4px 14px rgba(15, 23, 42, 0.06);
+      text-decoration: none;
+    }
+    body.privacy-page .auth-brand b {
+      color: #1e1b4b;
+      font-weight: 800;
+    }
+    body.privacy-page .auth-brand small {
+      color: #475569;
+      font-weight: 500;
     }
     .privacy-body h2 {
       margin: 30px 0 10px;
@@ -99,18 +110,36 @@
       font-size: 12px;
       line-height: 1.65;
     }
+    .privacy-body a.privacy-back,
     .privacy-back {
       display: inline-flex;
       align-items: center;
       gap: 8px;
       margin-top: 26px;
-      padding: 10px 16px;
+      padding: 11px 18px;
       border: 0;
-      border-radius: 9px;
-      background: linear-gradient(110deg,#7139ee,#5c2fe0);
-      color: #fff;
+      border-radius: 10px;
+      background: linear-gradient(110deg, #5b21b6, #4338ca);
+      color: #FFFFFF;
       font: 700 13px Inter, Arial, sans-serif;
       text-decoration: none;
+      box-shadow: 0 4px 12px rgba(67, 56, 202, 0.28);
+      transition: background 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
+    }
+    .privacy-body a.privacy-back:hover,
+    .privacy-back:hover {
+      background: linear-gradient(110deg, #4c1d95, #3730a3);
+      color: #FFFFFF;
+      box-shadow: 0 6px 16px rgba(55, 48, 163, 0.36);
+      transform: translateY(-1px);
+    }
+    .privacy-body a.privacy-back:focus-visible,
+    .privacy-back:focus-visible {
+      background: linear-gradient(110deg, #4c1d95, #3730a3);
+      color: #FFFFFF;
+      outline: 3px solid rgba(99, 102, 241, 0.45);
+      outline-offset: 2px;
+      box-shadow: 0 6px 16px rgba(55, 48, 163, 0.36);
     }
     .privacy-updated {
       display: block;
@@ -300,7 +329,7 @@
         published here with an updated date.
       </p>
 
-      <a class="privacy-back" href="/">← Back to TrendPilot AI</a>
+      <a class="privacy-back" href="/">← Back to Login</a>
       <small class="privacy-updated">Last updated: December 2026</small>
     </div>
   </section>

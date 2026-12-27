@@ -207,19 +207,55 @@ async function runManualGeneration(kind, button) {
 }
 window.generatePostsManually = button => runManualGeneration("posts", button);
 window.generateReelsManually = button => runManualGeneration("reels", button);
-window.toggleLoginInstructions = function () {
-    const content = document.getElementById("loginInstructions");
-    const dropdown = document.querySelector(".login-help-dropdown");
-
-    if (!content || !dropdown) {
-        console.error("Login instructions panel not found");
-        return;
-    }
-
-    content.hidden = !content.hidden;
-
-    dropdown.classList.toggle("active", !content.hidden);
+window.openLoginInstructions = function () {
+  const modal = document.getElementById("loginInstructions");
+  const toggle = document.getElementById("login-help-toggle");
+  const dropdown = document.querySelector(".login-help-dropdown");
+  if (!modal) {
+    console.error("Login instructions modal not found");
+    return;
+  }
+  modal.hidden = false;
+  if (dropdown) dropdown.classList.add("active");
+  if (toggle) toggle.setAttribute("aria-expanded", "true");
+  document.body.classList.add("connect-guide-open");
+  const backButton = modal.querySelector(".connect-guide-back");
+  if (backButton) backButton.focus({ preventScroll: true });
 };
+window.closeLoginInstructions = function () {
+  const modal = document.getElementById("loginInstructions");
+  const toggle = document.getElementById("login-help-toggle");
+  const dropdown = document.querySelector(".login-help-dropdown");
+  if (!modal) return;
+  modal.hidden = true;
+  if (dropdown) dropdown.classList.remove("active");
+  if (toggle) {
+    toggle.setAttribute("aria-expanded", "false");
+    toggle.focus({ preventScroll: true });
+  }
+  document.body.classList.remove("connect-guide-open");
+};
+window.toggleLoginInstructions = function () {
+  const modal = document.getElementById("loginInstructions");
+  if (!modal) {
+    console.error("Login instructions modal not found");
+    return;
+  }
+  if (modal.hidden) window.openLoginInstructions();
+  else window.closeLoginInstructions();
+};
+document.addEventListener("click", event => {
+  const modal = document.getElementById("loginInstructions");
+  if (modal && !modal.hidden && event.target === modal) {
+    window.closeLoginInstructions();
+  }
+});
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape") {
+    const modal = document.getElementById("loginInstructions");
+    if (modal && !modal.hidden) window.closeLoginInstructions();
+  }
+});
 function showLogin(message = "") {
   state.authenticated = false;
   state.csrfToken = "";
@@ -2223,15 +2259,3 @@ setInterval(() => {
     loadReelSuggestions();
   }
 }, 5000);
-
-function toggleLoginInstructions() {
-  const dropdown = document.querySelector(".login-help-dropdown");
-  const content = document.getElementById("loginInstructions");
-
-  if (!dropdown || !content) return;
-
-  const isOpening = content.hidden;
-
-  content.hidden = !isOpening;
-  dropdown.classList.toggle("active", isOpening);
-}
