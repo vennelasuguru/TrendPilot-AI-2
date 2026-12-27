@@ -216,6 +216,8 @@ window.openLoginInstructions = function () {
     return;
   }
   modal.hidden = false;
+  modal.classList.add("is-open");
+  modal.style.display = "flex";
   if (dropdown) dropdown.classList.add("active");
   if (toggle) toggle.setAttribute("aria-expanded", "true");
   document.body.classList.add("connect-guide-open");
@@ -228,6 +230,8 @@ window.closeLoginInstructions = function () {
   const dropdown = document.querySelector(".login-help-dropdown");
   if (!modal) return;
   modal.hidden = true;
+  modal.classList.remove("is-open");
+  modal.style.display = "none";
   if (dropdown) dropdown.classList.remove("active");
   if (toggle) {
     toggle.setAttribute("aria-expanded", "false");
