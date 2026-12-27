@@ -35,6 +35,13 @@ REEL_HEIGHT = 1920
 FPS = 24
 MIN_REEL_SCENES = 3
 MAX_REEL_SCENES = 4
+DEFAULT_TTS_VOICE = "en-US-AndrewMultilingualNeural"
+FALLBACK_TTS_VOICES = ("en-US-AndrewNeural", "en-US-BrianMultilingualNeural", "en-US-BrianNeural")
+DEFAULT_TTS_RATE = "-4%"
+DEFAULT_TTS_PITCH = "-2Hz"
+DEFAULT_REEL_CRF = 23
+DEFAULT_REEL_PRESET = "slow"
+DEFAULT_REEL_AUDIO_BITRATE = "128k"
 try:
     FFMPEG_RENDER_TIMEOUT = max(60, int(os.getenv("REEL_FFMPEG_RENDER_TIMEOUT", "600")))
 except ValueError:
@@ -243,8 +250,19 @@ def probe_video_duration(path: str | Path) -> float:
     return duration
 
 
+def _neural_tts_available() -> bool:
+    """Return True when the edge-tts neural voice package is importable."""
+    try:
+        import edge_tts  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
 def offline_voiceover_available() -> bool:
-    """Check that either local SAPI or FFmpeg's Flite filter can synthesize speech."""
+    """Check that neural TTS, local SAPI, or FFmpeg's Flite filter can synthesize speech."""
+    if _neural_tts_available():
+        return True
     if os.name == "nt" and (shutil.which("powershell.exe") or shutil.which("powershell")):
         return True
     try:
@@ -324,19 +342,224 @@ def create_thumbnail(video_path: str | Path, output_path: str | Path) -> Path:
     return output
 
 
+
+def _normalize_narration_for_speech(text: str) -> str:
+    """Clean narration text so neural TTS reads complete sentences and tech terms smoothly."""
+    cleaned = str(text or "")
+    cleaned = cleaned.replace("\u2018", "'").replace("\u2019", "'")
+    cleaned = cleaned.replace("\u201c", '"').replace("\u201d", '"')
+    cleaned = cleaned.replace("\u2014", ", ").replace("\u2013", ", ").replace("...", ".")
+    cleaned = re.sub(r"[*_`#]+", "", cleaned)
+    # Normalize abbreviations and tech shorthand that some TTS models read awkwardly.
+    pronunciation_map = (
+        (r"\bCI/CD\b", "C I, C D"),
+        (r"\be\.g\.\s*", "for example, "),
+        (r"\bi\.e\.\s*", "that is, "),
+        (r"\bvs\.\s*", "versus "),
+        (r"\betc\.", "et cetera"),
+        (r"\bK8s\b", "Kubernetes"),
+        (r"\bA\.I\.(?=\s|$|[,;:])", "AI"),
+    )
+    for pattern, replacement in pronunciation_map:
+        cleaned = re.sub(pattern, replacement, cleaned)
+    cleaned = re.sub(r"\s*([,;:.!?])\s*", r"\1 ", cleaned)
+    cleaned = re.sub(r"([.!?])\s*[.!?]+", r"\1", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def _edge_tts_config() -> tuple[str, str, str]:
+    voice = (os.getenv("REEL_TTS_VOICE") or DEFAULT_TTS_VOICE).strip() or DEFAULT_TTS_VOICE
+    rate = (os.getenv("REEL_TTS_RATE") or DEFAULT_TTS_RATE).strip() or DEFAULT_TTS_RATE
+    pitch = (os.getenv("REEL_TTS_PITCH") or DEFAULT_TTS_PITCH).strip() or DEFAULT_TTS_PITCH
+    return voice, rate, pitch
+
+
+def _run_edge_tts_stream(text: str, mp3_path: Path, voice: str, rate: str, pitch: str) -> list[dict]:
+    import asyncio
+    import edge_tts
+
+    async def _synthesize(boundary: str) -> list[dict]:
+        comm = edge_tts.Communicate(
+            text,
+            voice=voice,
+            rate=rate,
+            pitch=pitch,
+            boundary=boundary,
+        )
+        timings: list[dict] = []
+        audio_chunks = 0
+        with mp3_path.open("wb") as stream:
+            async for chunk in comm.stream():
+                kind = chunk.get("type")
+                if kind == "audio":
+                    data = chunk.get("data") or b""
+                    if data:
+                        stream.write(data)
+                        audio_chunks += len(data)
+                elif kind in ("WordBoundary", "SentenceBoundary"):
+                    chunk_text = str(chunk.get("text") or "").strip()
+                    if not chunk_text:
+                        continue
+                    offset_s = float(chunk.get("offset") or 0) / 10_000_000.0
+                    duration_s = float(chunk.get("duration") or 0) / 10_000_000.0
+                    timings.append({
+                        "type": kind,
+                        "start": max(0.0, offset_s),
+                        "end": max(0.0, offset_s + max(0.0, duration_s)),
+                        "text": chunk_text,
+                    })
+        if audio_chunks < 256:
+            raise RuntimeError("Neural TTS returned empty or truncated audio.")
+        return timings
+
+    async def _run_with_fallback() -> list[dict]:
+        try:
+            timings = await _synthesize("WordBoundary")
+            if timings:
+                return timings
+            # Some multilingual voices emit SentenceBoundary reliably; retry if no timings arrived.
+            return await _synthesize("SentenceBoundary")
+        except TypeError:
+            # Older edge-tts builds may not accept boundary= keyword.
+            comm = edge_tts.Communicate(text, voice=voice, rate=rate, pitch=pitch)
+            timings: list[dict] = []
+            with mp3_path.open("wb") as stream:
+                async for chunk in comm.stream():
+                    if chunk.get("type") == "audio":
+                        stream.write(chunk.get("data") or b"")
+                    elif chunk.get("type") in ("WordBoundary", "SentenceBoundary"):
+                        offset_s = float(chunk.get("offset") or 0) / 10_000_000.0
+                        duration_s = float(chunk.get("duration") or 0) / 10_000_000.0
+                        timings.append({
+                            "type": chunk["type"],
+                            "start": max(0.0, offset_s),
+                            "end": max(0.0, offset_s + max(0.0, duration_s)),
+                            "text": str(chunk.get("text") or "").strip(),
+                        })
+            return timings
+
+    try:
+        asyncio.get_running_loop()
+        loop_running = True
+    except RuntimeError:
+        loop_running = False
+
+    if not loop_running:
+        return asyncio.run(_run_with_fallback())
+
+    result_box: dict = {}
+    error_box: dict = {}
+
+    def _runner():
+        try:
+            result_box["timings"] = asyncio.run(_run_with_fallback())
+        except Exception as exc:  # pragma: no cover - defensive cross-thread propagation
+            error_box["error"] = exc
+
+    worker = threading.Thread(target=_runner, daemon=True)
+    worker.start()
+    worker.join(timeout=90)
+    if worker.is_alive():
+        raise TimeoutError("Neural TTS synthesis timed out.")
+    if "error" in error_box:
+        raise error_box["error"]
+    return result_box.get("timings", [])
+
+
+def _synthesize_neural_voiceover(text: str, output: Path) -> bool:
+    """Synthesize smooth American male neural narration via edge-tts and convert to 44.1 kHz WAV."""
+    if not _neural_tts_available():
+        return False
+    voice, rate, pitch = _edge_tts_config()
+    ffmpeg, _ = ffmpeg_tools()
+    with tempfile.TemporaryDirectory(prefix="trendpilot_tts_") as tmpdir:
+        mp3_path = Path(tmpdir) / "voiceover.mp3"
+        timings: list[dict] = []
+        last_error: Exception | None = None
+        candidates = list(dict.fromkeys([voice, *FALLBACK_TTS_VOICES]))
+        selected_voice = voice
+        for candidate_index, candidate in enumerate(candidates):
+            max_attempts = 3 if candidate_index == 0 else 2
+            for attempt in range(max_attempts):
+                try:
+                    timings = _run_edge_tts_stream(text, mp3_path, candidate, rate, pitch)
+                    if mp3_path.is_file() and mp3_path.stat().st_size >= 256:
+                        selected_voice = candidate
+                        last_error = None
+                        break
+                except Exception as exc:
+                    last_error = exc
+                    logger.warning(
+                        "reel_neural_tts_retry attempt=%s voice=%s error=%s",
+                        attempt + 1, candidate, str(exc)[:240],
+                    )
+                    mp3_path.unlink(missing_ok=True)
+                    time.sleep(0.6 * (attempt + 1))
+            if last_error is None and mp3_path.is_file() and mp3_path.stat().st_size >= 256:
+                break
+        if last_error is not None or not mp3_path.is_file() or mp3_path.stat().st_size < 256:
+            logger.warning("reel_neural_tts_fallback voice=%s error=%s", voice, str(last_error)[:240])
+            return False
+        voice = selected_voice
+
+        # Convert MP3 cleanly to uncompressed 44.1 kHz stereo PCM WAV with gentle warmth shaping
+        # and no harsh chopping or unnatural silence trimming.
+        result = subprocess.run(
+            [
+                ffmpeg, "-y", "-i", str(mp3_path),
+                "-af", "aresample=44100,highpass=f=65,lowpass=f=14000",
+                "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le",
+                str(output),
+            ],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        if result.returncode or not output.is_file() or output.stat().st_size < 512:
+            logger.warning("reel_neural_tts_convert_failed stderr=%s", (result.stderr or "")[-400:])
+            output.unlink(missing_ok=True)
+            return False
+
+        timings_path = output.with_suffix(".timings.json")
+        if timings:
+            try:
+                timings_path.write_text(json.dumps({
+                    "voice": voice,
+                    "rate": rate,
+                    "pitch": pitch,
+                    "boundaries": timings,
+                }, ensure_ascii=False), encoding="utf-8")
+            except OSError:
+                pass
+        else:
+            timings_path.unlink(missing_ok=True)
+        logger.info("reel_neural_tts_ok voice=%s rate=%s pitch=%s bytes=%s timings=%s",
+                    voice, rate, pitch, output.stat().st_size, len(timings))
+        return True
+
+
 def generate_voiceover(text: str, output_path: str | Path) -> Path:
-    """Synthesize English narration locally; never use a paid cloud TTS service."""
-    text = str(text or "").strip()
+    """Synthesize natural conversational American male narration, falling back offline if needed."""
+    text = _normalize_narration_for_speech(text)
     if not text:
         raise ValueError("Voiceover narration cannot be empty.")
     output = Path(output_path).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
+
+    provider = (os.getenv("REEL_TTS_PROVIDER") or "neural").strip().lower()
+    if provider not in ("offline", "sapi", "flite"):
+        if _synthesize_neural_voiceover(text, output):
+            return output
+
+
+    # Clear any stale timing sidecar when using offline fallback TTS.
+    output.with_suffix(".timings.json").unlink(missing_ok=True)
+
     sentences = re.split(r"(?<=[.!?])\s+", text)
     ssml = (
         '<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="en-US">'
-        '<prosody rate="-25%">'
+        '<prosody rate="0%">'
         +
-        '<break time="220ms"/>'.join(html.escape(sentence) for sentence in sentences)
+        '<break time="180ms"/>'.join(html.escape(sentence) for sentence in sentences)
         +
         '</prosody></speak>'
     )
@@ -346,7 +569,9 @@ def generate_voiceover(text: str, output_path: str | Path) -> Path:
     if powershell:
         script = (
             "$v = New-Object -ComObject SAPI.SpVoice; "
-            "$en = $v.GetVoices('Language=409').Item(0); if($en){$v.Voice=$en}; "
+            "$male = $v.GetVoices('Language=409;Gender=Male'); "
+            "if($male.Count -gt 0){$v.Voice=$male.Item(0)} "
+            "else { $en = $v.GetVoices('Language=409'); if($en.Count -gt 0){$v.Voice=$en.Item(0)} }; "
             "$v.Rate = 0; $v.Volume = 100; "
             "$f = New-Object -ComObject SAPI.SpFileStream; "
             f"$f.Open('{escaped_path}',3,$false); $v.AudioOutputStream=$f; "
@@ -361,6 +586,7 @@ def generate_voiceover(text: str, output_path: str | Path) -> Path:
             )
             if not result.returncode and output.is_file() and output.stat().st_size >= 128:
                 return output
+
         except (OSError, subprocess.SubprocessError):
             pass
         output.unlink(missing_ok=True)
@@ -372,13 +598,14 @@ def generate_voiceover(text: str, output_path: str | Path) -> Path:
     filter_path = str(text_file.resolve()).replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
     result = subprocess.run(
         [ffmpeg, "-y", "-f", "lavfi", "-i", f"flite=textfile='{filter_path}':voice=kal",
-         "-af", "atempo=0.75",
+         "-af", "atempo=0.88",
          "-c:a", "pcm_s16le", str(output)],
         capture_output=True, text=True, timeout=60, check=False,
     )
     if result.returncode or not output.is_file() or output.stat().st_size < 128:
-        raise RuntimeError("Offline English voice synthesis failed. " + (result.stderr or "").strip()[-500:])
+        raise RuntimeError("English voice synthesis failed. " + (result.stderr or "").strip()[-500:])
     return output
+
 
 
 def wav_duration(path: str | Path) -> float:
@@ -386,11 +613,132 @@ def wav_duration(path: str | Path) -> float:
         return audio.getnframes() / float(audio.getframerate())
 
 
-def write_subtitles(text: str, output_path: str | Path, duration: float = DEFAULT_REEL_SECONDS) -> Path:
-    """Time compact subtitle cues to estimated spoken syllables and punctuation pauses."""
+def _load_tts_timings(path: str | Path | None) -> list[dict]:
+    if not path:
+        return []
+    timings_file = Path(path)
+    if not timings_file.is_file():
+        return []
+    try:
+        payload = json.loads(timings_file.read_text(encoding="utf-8"))
+        rows = payload.get("boundaries") if isinstance(payload, dict) else payload
+        if not isinstance(rows, list):
+            return []
+        cleaned = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            token = str(row.get("text") or "").strip()
+            if not token:
+                continue
+            start = max(0.0, float(row.get("start") or 0.0))
+            end = max(start, float(row.get("end") or start))
+            cleaned.append({"type": str(row.get("type") or ""), "start": start, "end": end, "text": token})
+        return cleaned
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def _restore_caption_punctuation(tokens: list[dict], source_text: str) -> list[dict]:
+    """Re-attach trailing punctuation from the original narration to WordBoundary tokens."""
+    if not source_text:
+        return tokens
+    src_words = source_text.split()
+    src_idx = 0
+    restored = []
+    for item in tokens:
+        token = item["text"].strip()
+        if not token:
+            continue
+        bare = re.sub(r"[^A-Za-z0-9]", "", token).casefold()
+        if not token.endswith((".", "!", "?", ",", ";", ":")) and bare:
+            # Look ahead slightly to stay resilient to minor TTS tokenization differences.
+            for probe in range(src_idx, min(len(src_words), src_idx + 4)):
+                cand = src_words[probe]
+                if re.sub(r"[^A-Za-z0-9]", "", cand).casefold() == bare:
+                    match = re.search(r"([.!? ,;:]+)$", cand)
+                    if match:
+                        token = token + match.group(1).strip()
+                    src_idx = probe + 1
+                    break
+        restored.append({**item, "text": token})
+    return restored
+
+
+def _subtitles_from_timings(boundaries: list[dict], duration: float, source_text: str = "") -> list[str]:
+    groups: list[tuple[float, float, str]] = []
+    # Split SentenceBoundary chunks into compact readable cues weighted by spoken syllables.
+    expanded: list[dict] = []
+    for item in boundaries:
+        words = item["text"].split()
+        if item["type"] == "SentenceBoundary" and len(words) > 4:
+            span = max(0.2, item["end"] - item["start"])
+            weights = [max(1, len(re.findall(r"[aeiouy]+", re.sub(r"[^A-Za-z]", "", w).casefold()))) for w in words]
+            total = sum(weights) or 1.0
+            cursor = item["start"]
+            for word, weight in zip(words, weights):
+                w_end = cursor + span * (weight / total)
+                expanded.append({"start": cursor, "end": w_end, "text": word})
+                cursor = w_end
+        else:
+            expanded.append(item)
+
+    if not expanded:
+        return []
+
+    expanded = _restore_caption_punctuation(expanded, source_text)
+
+    max_end = max(item["end"] for item in expanded) or duration
+    scale = (duration / max_end) if duration > 0 and max_end > duration * 1.02 else 1.0
+
+    current_words: list[str] = []
+    cue_start = 0.0
+    cue_end = 0.0
+    for item in expanded:
+        token = item["text"].strip()
+        if not token:
+            continue
+        start = max(0.0, min(duration, item["start"] * scale))
+        end = max(start, min(duration, item["end"] * scale))
+        candidate = " ".join((*current_words, token))
+        if current_words and (len(current_words) >= 4 or len(candidate) > 32):
+            groups.append((cue_start, max(cue_start + 0.12, cue_end), " ".join(current_words)))
+            current_words = [token]
+            cue_start = start
+            cue_end = end
+        else:
+            if not current_words:
+                cue_start = start
+            current_words.append(token)
+            cue_end = end
+        if token.endswith((".", "!", "?", ",", ";", ":")):
+            groups.append((cue_start, max(cue_start + 0.12, cue_end), " ".join(current_words)))
+            current_words = []
+    if current_words:
+        groups.append((cue_start, min(duration, max(cue_start + 0.12, cue_end)), " ".join(current_words)))
+
+    rows = []
+    for index, (start, end, group_text) in enumerate(groups, start=1):
+        end = min(duration, max(start + 0.05, end))
+        rows.append(f"{index}\n{_srt_time(start)} --> {_srt_time(end)}\n{textwrap.fill(group_text, width=32)}")
+    return rows
+
+
+def write_subtitles(text: str, output_path: str | Path, duration: float = DEFAULT_REEL_SECONDS,
+                    timings_path: str | Path | None = None) -> Path:
+    """Time compact subtitle cues to real neural TTS word timings, or estimated spoken syllables."""
     words = text.split()
     if not words:
         raise ValueError("Narration is empty; subtitles cannot be generated.")
+    path = Path(output_path)
+    candidate_timings = timings_path or path.with_suffix(".timings.json")
+    boundaries = _load_tts_timings(candidate_timings)
+    if boundaries:
+        rows = _subtitles_from_timings(boundaries, duration, source_text=text)
+        if rows:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("\n\n".join(rows) + "\n", encoding="utf-8-sig")
+            return path
     groups = []
     line = []
     for word in words:
@@ -425,7 +773,6 @@ def write_subtitles(text: str, output_path: str | Path, duration: float = DEFAUL
         cursor += duration * weight / total_weight
         end = min(duration, cursor)
         rows.append(f"{index}\n{_srt_time(start)} --> {_srt_time(end)}\n{textwrap.fill(group, width=32)}")
-    path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n\n".join(rows) + "\n", encoding="utf-8-sig")
     return path
@@ -550,6 +897,7 @@ def create_motion_video(topic: str, scenes: list[dict], output_path: str | Path,
     return output
 
 
+
 def generate_background_music(output_path: str | Path, duration: float = DEFAULT_REEL_SECONDS) -> Path:
     """Create an original royalty-free ambient music bed locally as PCM WAV."""
     sample_rate = 22050
@@ -576,6 +924,7 @@ def generate_background_music(output_path: str | Path, duration: float = DEFAULT
     return output
 
 
+
 def process_video(video_path: str | Path, voice_path: str | Path, subtitle_path: str | Path,
                   output_path: str | Path, background_music_path: str | Path | None = None) -> Path:
     ffmpeg, _ = ffmpeg_tools()
@@ -600,11 +949,13 @@ def process_video(video_path: str | Path, voice_path: str | Path, subtitle_path:
     )
     command = [ffmpeg, "-y", "-filter_complex_threads", "1", "-i", str(video_path), "-i", str(voice_path), "-i", str(background_music_path),
          "-filter_complex", f"[0:v]tpad=stop_mode=clone:stop_duration={duration_text},trim=duration={duration_text},{subtitle_filter}[video];"
-         f"[1:a]loudnorm=I=-16:TP=-1.5:LRA=11,apad,atrim=0:{duration_text}[voice];"
-         f"[2:a]volume=0.10,apad,atrim=0:{duration_text}[music];[voice][music]amix=inputs=2:duration=longest:"
-         "dropout_transition=0,alimiter=limit=0.95[audio]",
+         f"[1:a]aresample=44100,loudnorm=I=-16:TP=-1.5:LRA=9,apad,atrim=0:{duration_text}[voice];"
+         f"[2:a]aresample=44100,lowpass=f=1800,volume=0.06,apad,atrim=0:{duration_text}[music];"
+         "[voice][music]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+         "alimiter=limit=0.95[audio]",
          "-map", "[video]", "-map", "[audio]", "-t", duration_text, "-c:v", "libx264", "-crf", "18",
-         "-preset", "ultrafast", "-threads", "2", "-r", str(FPS), "-c:a", "aac", "-b:a", "128k",
+         "-preset", "ultrafast", "-threads", "2", "-r", str(FPS), "-c:a", "aac", "-b:a", "192k",
+         "-ar", "44100", "-ac", "2",
          "-movflags", "+faststart", str(output)]
     try:
         result = subprocess.run(command, capture_output=True, text=True,
@@ -621,3 +972,87 @@ def process_video(video_path: str | Path, voice_path: str | Path, subtitle_path:
             f"complete_stderr={result.stderr or '<empty>'}"
         )
     return output
+
+def _compression_config(crf: int | None = None, preset: str | None = None,
+                        audio_bitrate: str | None = None) -> tuple[int, str, str]:
+    raw_crf = crf if crf is not None else os.getenv("REEL_COMPRESS_CRF", str(DEFAULT_REEL_CRF))
+    try:
+        resolved_crf = max(18, min(28, int(raw_crf)))
+    except (TypeError, ValueError):
+        resolved_crf = DEFAULT_REEL_CRF
+    resolved_preset = (preset or os.getenv("REEL_COMPRESS_PRESET") or DEFAULT_REEL_PRESET).strip().lower()
+    if resolved_preset not in ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"):
+        resolved_preset = DEFAULT_REEL_PRESET
+    resolved_audio_bitrate = (audio_bitrate or os.getenv("REEL_COMPRESS_AUDIO_BITRATE") or DEFAULT_REEL_AUDIO_BITRATE).strip()
+    if not re.fullmatch(r"\d{2,3}k", resolved_audio_bitrate):
+        resolved_audio_bitrate = DEFAULT_REEL_AUDIO_BITRATE
+    return resolved_crf, resolved_preset, resolved_audio_bitrate
+
+
+def compress_video(input_path: str | Path, output_path: str | Path | None = None,
+                   crf: int | None = None, preset: str | None = None,
+                   audio_bitrate: str | None = None) -> Path:
+    """Compress a rendered 1080x1920 H.264/AAC MP4; retain the original if compression fails or grows."""
+    source = Path(input_path)
+    target = Path(output_path) if output_path is not None else source
+    if not source.is_file() or source.stat().st_size < 1024:
+        raise ValueError("Cannot compress a missing or invalid MP4 file.")
+    enabled = (os.getenv("REEL_COMPRESS_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off"))
+    if not enabled:
+        if target != source:
+            shutil.copy2(source, target)
+        return target
+
+    ffmpeg, _ = ffmpeg_tools()
+    resolved_crf, resolved_preset, resolved_audio_bitrate = _compression_config(crf, preset, audio_bitrate)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_output = target.with_name(f".{target.stem}.compress-{os.getpid()}-{int(time.monotonic() * 1000)}.mp4")
+    original_size = source.stat().st_size
+
+    command = [
+        ffmpeg, "-y", "-i", str(source),
+        "-c:v", "libx264", "-preset", resolved_preset, "-crf", str(resolved_crf),
+        "-profile:v", "high", "-level", "4.1", "-pix_fmt", "yuv420p",
+        "-vf", f"scale={REEL_WIDTH}:{REEL_HEIGHT}:flags=lanczos,setsar=1",
+        "-r", str(FPS),
+        "-c:a", "aac", "-b:a", resolved_audio_bitrate, "-ar", "44100", "-ac", "2",
+        "-threads", "2", "-movflags", "+faststart",
+        str(tmp_output),
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True,
+                                timeout=FFMPEG_RENDER_TIMEOUT, check=False)
+        if result.returncode or not tmp_output.is_file() or tmp_output.stat().st_size < 1024:
+            logger.warning(
+                "reel_compress_failed exit=%s crf=%s preset=%s stderr=%s; retaining original",
+                result.returncode, resolved_crf, resolved_preset, (result.stderr or "")[-400:],
+            )
+            tmp_output.unlink(missing_ok=True)
+            if target != source:
+                shutil.copy2(source, target)
+            return target
+        validate_video(tmp_output, require_audio=True)
+        compressed_size = tmp_output.stat().st_size
+        if compressed_size >= original_size:
+            logger.info(
+                "reel_compress_skipped original_bytes=%s compressed_bytes=%s crf=%s preset=%s",
+                original_size, compressed_size, resolved_crf, resolved_preset,
+            )
+            tmp_output.unlink(missing_ok=True)
+            if target != source:
+                shutil.copy2(source, target)
+            return target
+        os.replace(tmp_output, target)
+        reduction_pct = (1.0 - compressed_size / original_size) * 100.0
+        logger.info(
+            "reel_compress_ok original_bytes=%s compressed_bytes=%s reduction_pct=%.1f crf=%s preset=%s audio=%s",
+            original_size, compressed_size, reduction_pct, resolved_crf, resolved_preset, resolved_audio_bitrate,
+        )
+        return target
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        tmp_output.unlink(missing_ok=True)
+        logger.warning("reel_compress_error crf=%s preset=%s error=%s; retaining original",
+                       resolved_crf, resolved_preset, str(exc)[:300])
+        if target != source:
+            shutil.copy2(source, target)
+        return target

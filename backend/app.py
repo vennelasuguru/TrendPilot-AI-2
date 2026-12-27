@@ -5680,8 +5680,12 @@ def _process_reel_files(user_id: str, reel_id: int, voice_path: str | Path | Non
             reel_tools.validate_video(source_path)
         voice = Path(voice_path) if voice_path else reel_tools.generate_voiceover(reel["narration"], folder / "voiceover.wav")
         narration_duration = reel_tools.wav_duration(voice)
-        subtitles = reel_tools.write_subtitles(reel["narration"], folder / "subtitles.srt",
-                                               duration=narration_duration)
+        subtitles = reel_tools.write_subtitles(
+            reel["narration"],
+            folder / "subtitles.srt",
+            duration=narration_duration,
+            timings_path=voice.with_suffix(".timings.json"),
+        )
         final = Path(reel.get("final_video_path") or folder / "final.mp4")
         if not final.is_file():
             media_storage.ensure_local(final, OUTPUTS)
@@ -5691,6 +5695,8 @@ def _process_reel_files(user_id: str, reel_id: int, voice_path: str | Path | Non
             reel_tools.validate_video(final, require_audio=True)
         except (OSError, RuntimeError, ValueError):
             final = reel_tools.process_video(source_path, voice, subtitles, folder / "final.mp4")
+            reel_tools.validate_video(final, require_audio=True)
+            final = reel_tools.compress_video(final)
             reel_tools.validate_video(final, require_audio=True)
         thumbnail = folder / "thumbnail.jpg"
         if not thumbnail.is_file() or thumbnail.stat().st_size < 128:
@@ -5750,9 +5756,14 @@ def regenerate_reel_voiceover(reel_id: int, user=Depends(require_user)):
             if not source.is_file():
                 media_storage.ensure_local(source, OUTPUTS)
             voice = reel_tools.generate_voiceover(reel["narration"], folder / "voiceover.wav")
-            subtitles = reel_tools.write_subtitles(reel["narration"], folder / "subtitles.srt",
-                                                   duration=reel_tools.wav_duration(voice))
+            subtitles = reel_tools.write_subtitles(
+                reel["narration"],
+                folder / "subtitles.srt",
+                duration=reel_tools.wav_duration(voice),
+                timings_path=voice.with_suffix(".timings.json"),
+            )
             final = reel_tools.process_video(source, voice, subtitles, folder / "final.mp4")
+            final = reel_tools.compress_video(final)
             _, storage_errors = media_storage.sync_tree(folder, OUTPUTS, replace_existing=True)
             if storage_errors:
                 raise RuntimeError(f"Could not persist {len(storage_errors)} Reel media file(s) to PostgreSQL.")

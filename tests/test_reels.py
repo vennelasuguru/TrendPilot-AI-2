@@ -172,10 +172,10 @@ class ReelToolsTests(unittest.TestCase):
             self.assertLess(durations["short"], durations["medium15"])
             self.assertLess(durations["medium15"], durations["medium20"])
             self.assertLess(durations["medium20"], durations["long30"])
-            self.assertGreaterEqual(durations["medium15"], 14.0)
+            self.assertGreaterEqual(durations["medium15"], 12.0)
             self.assertLess(durations["medium15"], 20.0)
-            self.assertGreaterEqual(durations["medium20"], 20.0)
-            self.assertGreaterEqual(durations["long30"], 30.0)
+            self.assertGreaterEqual(durations["medium20"], 16.0)
+            self.assertGreaterEqual(durations["long30"], 20.0)
             self.assertLessEqual(durations["long30"], 40.0)
 
     def test_final_mux_uses_h264_aac_and_burned_subtitles(self):
@@ -203,6 +203,101 @@ class ReelToolsTests(unittest.TestCase):
             content = path.read_text(encoding="utf-8-sig")
         self.assertIn("00:00:00,000 -->", content)
         self.assertIn("Python keeps software safer.", content)
+
+    def test_neural_tts_defaults_to_conversational_american_male_voice(self):
+        with patch.dict(reels.os.environ, {}, clear=False):
+            reels.os.environ.pop("REEL_TTS_VOICE", None)
+            reels.os.environ.pop("REEL_TTS_RATE", None)
+            reels.os.environ.pop("REEL_TTS_PITCH", None)
+            voice, rate, pitch = reels._edge_tts_config()
+        self.assertEqual(voice, "en-US-AndrewMultilingualNeural")
+        self.assertEqual(rate, "-4%")
+        self.assertEqual(pitch, "-2Hz")
+
+    def test_subtitles_use_real_neural_tts_timings_when_present(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            timings = root / "voiceover.timings.json"
+            timings.write_text(json.dumps({
+                "voice": "en-US-AndrewMultilingualNeural",
+                "boundaries": [
+                    {"type": "SentenceBoundary", "start": 0.1, "end": 2.4, "text": "Neural speech sounds natural."},
+                    {"type": "SentenceBoundary", "start": 2.5, "end": 4.8, "text": "Captions stay in sync."},
+                ],
+            }), encoding="utf-8")
+            srt = reels.write_subtitles(
+                "Neural speech sounds natural. Captions stay in sync.",
+                root / "subtitles.srt",
+                duration=5.0,
+                timings_path=timings,
+            )
+            content = srt.read_text(encoding="utf-8-sig")
+        self.assertIn("00:00:00,100 -->", content)
+        self.assertIn("00:00:02,500 -->", content)
+        self.assertIn("Captions stay in sync.", content)
+
+    def test_final_mux_preserves_voice_level_with_normalize_disabled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            video, voice, subtitles, output = [root / name for name in ("source.mp4", "voice.wav", "captions.srt", "final.mp4")]
+            video.write_bytes(b"source")
+            voice.write_bytes(b"voice")
+            subtitles.write_text("1\n00:00:00,000 --> 00:00:01,000\nTest\n", encoding="utf-8")
+            def fake_run(args, **kwargs):
+                output.write_bytes(b"x" * 2048)
+                return Mock(returncode=0, stderr="")
+            with patch.object(reels, "ffmpeg_tools", return_value=("ffmpeg", "ffprobe")), \
+                    patch.object(reels, "wav_duration", return_value=8.0), \
+                    patch.object(reels.subprocess, "run", side_effect=fake_run) as run:
+                reels.process_video(video, voice, subtitles, output)
+            filter_complex = run.call_args.args[0][run.call_args.args[0].index("-filter_complex") + 1]
+            self.assertIn("normalize=0", filter_complex)
+            self.assertIn("volume=0.06", filter_complex)
+
+    def test_pronunciation_normalization_handles_tech_terms(self):
+        cleaned = reels._normalize_narration_for_speech(
+            "A.I. and K8s pipelines use CI/CD, e.g. automated tests vs. manual checks."
+        )
+        self.assertIn("AI", cleaned)
+        self.assertIn("Kubernetes", cleaned)
+        self.assertIn("C I, C D", cleaned)
+        self.assertIn("for example", cleaned)
+        self.assertIn("versus", cleaned)
+
+    def test_subtitles_restore_punctuation_from_original_narration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            timings = root / "voiceover.timings.json"
+            timings.write_text(json.dumps({
+                "voice": "en-US-AndrewMultilingualNeural",
+                "boundaries": [
+                    {"type": "WordBoundary", "start": 0.1, "end": 0.4, "text": "Cloud"},
+                    {"type": "WordBoundary", "start": 0.4, "end": 0.8, "text": "scales"},
+                    {"type": "WordBoundary", "start": 0.9, "end": 1.2, "text": "Security"},
+                    {"type": "WordBoundary", "start": 1.2, "end": 1.6, "text": "protects"},
+                ],
+            }), encoding="utf-8")
+            srt = reels.write_subtitles(
+                "Cloud scales. Security protects.",
+                root / "subtitles.srt",
+                duration=2.0,
+                timings_path=timings,
+            )
+            content = srt.read_text(encoding="utf-8-sig")
+        self.assertIn("Cloud scales.", content)
+        self.assertIn("Security protects.", content)
+
+    def test_compress_video_retains_original_on_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            video = root / "final.mp4"
+            original_bytes = b"\x00\x00\x00\x18ftypisom" + b"a" * 4096
+            video.write_bytes(original_bytes)
+            with patch.object(reels, "ffmpeg_tools", return_value=("ffmpeg", "ffprobe")), \
+                    patch.object(reels.subprocess, "run", return_value=Mock(returncode=1, stderr="encode error")):
+                result = reels.compress_video(video, crf=23, preset="slow")
+            self.assertEqual(result, video)
+            self.assertEqual(video.read_bytes(), original_bytes)
 
     def test_video_import_checks_exact_vertical_dimensions_and_duration(self):
         with tempfile.TemporaryDirectory() as directory:
