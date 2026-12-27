@@ -81,8 +81,8 @@ def test_startup_scheduler_keeps_publishing_without_generation_jobs():
         app.startup()
 
     assert scheduler.running
-    assert {job_id for _, job_id in scheduled} >= {"publisher", "approved_post_scheduler"}
+    assert {job_id for _, job_id in scheduled} >= {"publisher", "approved_post_scheduler", "reel_worker_recovery"}
     assert not any(name in {"autopilot", "generate_daily_reel_suggestions", "recover_technology_generation"}
                    or "generation" in str(job_id) for name, job_id in scheduled)
-    assert threading.Thread.call_count == 1
-    assert threading.Thread.call_args.kwargs["name"] == "startup_publish_recovery"
+    thread_names = {call.kwargs["name"] for call in threading.Thread.call_args_list}
+    assert thread_names == {"startup_publish_recovery", "startup_reel_recovery"}

@@ -200,6 +200,66 @@ class ReelSceneContractTests(unittest.TestCase):
                 imagegen.cloudflare_flux_image("scene", "topic")
         self.assertEqual(post.call_count, 3)
 
+    def test_neural_voice_never_silently_falls_back_when_missing_or_failed(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "voiceover.wav"
+            with patch.dict(os.environ, {"REEL_TTS_PROVIDER": "neural"}), \
+                 patch.object(reels, "_neural_tts_available", return_value=False):
+                with self.assertRaisesRegex(RuntimeError, "edge-tts"):
+                    reels.generate_voiceover("Hello technology world.", output)
+            with patch.dict(os.environ, {"REEL_TTS_PROVIDER": "neural"}), \
+                 patch.object(reels, "_neural_tts_available", return_value=True), \
+                 patch.object(reels, "_synthesize_neural_voiceover", return_value=False):
+                with self.assertRaisesRegex(RuntimeError, "No fallback voice was used"):
+                    reels.generate_voiceover("Hello technology world.", output)
+
+    def test_preserves_new_andrew_multilingual_voice_defaults(self):
+        self.assertEqual(reels.DEFAULT_TTS_VOICE, "en-US-AndrewMultilingualNeural")
+        self.assertEqual(reels.DEFAULT_TTS_RATE, "-4%")
+        self.assertEqual(reels.DEFAULT_TTS_PITCH, "-2Hz")
+        self.assertIn("en-US-AndrewNeural", reels.FALLBACK_TTS_VOICES)
+
+    def test_process_video_uses_single_pass_high_profile_fast_preset(self):
+        self.assertEqual(reels.DEFAULT_PROCESS_PRESET, "veryfast")
+        self.assertEqual(reels.DEFAULT_REEL_PRESET, "veryfast")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            video = root / "source.mp4"
+            voice = root / "voice.wav"
+            srt = root / "subtitles.srt"
+            bg = root / "background.wav"
+            out = root / "final.mp4"
+            video.write_bytes(b"v" * 2048)
+            srt.write_text("1\n00:00:00,000 --> 00:00:01,000\nHello\n", encoding="utf-8")
+            bg.write_bytes(b"b" * 2048)
+            with wave.open(str(voice), "wb") as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(22050)
+                audio.writeframes(b"\0\0" * 22050)
+
+            def fake_run(cmd, **kwargs):
+                out.write_bytes(b"f" * 2048)
+                return SimpleNamespace(returncode=0, stderr="")
+
+            with patch.object(reels, "ffmpeg_tools", return_value=("ffmpeg", "ffprobe")), \
+                 patch.object(reels.subprocess, "run", side_effect=fake_run) as run, \
+                 patch.object(reels, "validate_video") as validate:
+                reels.process_video(video, voice, srt, out, bg)
+            command = run.call_args.args[0]
+            self.assertEqual(command[command.index("-preset") + 1], "veryfast")
+            self.assertEqual(command[command.index("-profile:v") + 1], "high")
+            self.assertIn("+faststart", command)
+            validate.assert_called_once_with(out, require_audio=True)
+
+            # Invalid final output must be removed and raise RuntimeError for safe retry.
+            with patch.object(reels, "ffmpeg_tools", return_value=("ffmpeg", "ffprobe")), \
+                 patch.object(reels.subprocess, "run", side_effect=fake_run), \
+                 patch.object(reels, "validate_video", side_effect=ValueError("no audio stream")):
+                with self.assertRaisesRegex(RuntimeError, "Final Reel validation failed; partial output removed"):
+                    reels.process_video(video, voice, srt, out, bg)
+            self.assertFalse(out.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

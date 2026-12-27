@@ -87,13 +87,14 @@ def test_clear_all_failed_reels_preserves_other_owners_and_linked_reels(reel_api
     linked_media = create_media(OWNER, linked_id)
     other_id = insert_reel(owner=OTHER_OWNER)
     other_media = create_media(OTHER_OWNER, other_id)
-    assert app._reels_created_today(OWNER) == 3
+    # Failed Reels do not consume the daily completed/active Reel target.
+    assert app._reels_created_today(OWNER) == 0
 
     response = reel_api().delete("/api/reel-suggestions/failed")
 
     assert response.status_code == 200
     assert response.json() == {"ok": True, "deleted": 2}
-    assert app._reels_created_today(OWNER) == 3
+    assert app._reels_created_today(OWNER) == 0
     for reel_id, (media_file, media_key) in zip(failed_ids, failed_media):
         assert not reel_exists(reel_id)
         assert not media_file.exists()

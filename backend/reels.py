@@ -40,7 +40,8 @@ FALLBACK_TTS_VOICES = ("en-US-AndrewNeural", "en-US-BrianMultilingualNeural", "e
 DEFAULT_TTS_RATE = "-4%"
 DEFAULT_TTS_PITCH = "-2Hz"
 DEFAULT_REEL_CRF = 23
-DEFAULT_REEL_PRESET = "slow"
+DEFAULT_REEL_PRESET = "veryfast"
+DEFAULT_PROCESS_PRESET = "veryfast"
 DEFAULT_REEL_AUDIO_BITRATE = "128k"
 try:
     FFMPEG_RENDER_TIMEOUT = max(60, int(os.getenv("REEL_FFMPEG_RENDER_TIMEOUT", "600")))
@@ -260,9 +261,10 @@ def _neural_tts_available() -> bool:
 
 
 def offline_voiceover_available() -> bool:
-    """Check that neural TTS, local SAPI, or FFmpeg's Flite filter can synthesize speech."""
-    if _neural_tts_available():
-        return True
+    """Check that the configured TTS provider (neural edge-tts by default, or explicit offline fallback) is available."""
+    provider = (os.getenv("REEL_TTS_PROVIDER") or "neural").strip().lower()
+    if provider not in ("offline", "sapi", "flite"):
+        return _neural_tts_available()
     if os.name == "nt" and (shutil.which("powershell.exe") or shutil.which("powershell")):
         return True
     try:
@@ -473,6 +475,7 @@ def _synthesize_neural_voiceover(text: str, output: Path) -> bool:
         return False
     voice, rate, pitch = _edge_tts_config()
     ffmpeg, _ = ffmpeg_tools()
+    logger.info("reel_neural_tts_start provider=edge-tts voice=%s rate=%s pitch=%s", voice, rate, pitch)
     with tempfile.TemporaryDirectory(prefix="trendpilot_tts_") as tmpdir:
         mp3_path = Path(tmpdir) / "voiceover.mp3"
         timings: list[dict] = []
@@ -547,8 +550,18 @@ def generate_voiceover(text: str, output_path: str | Path) -> Path:
 
     provider = (os.getenv("REEL_TTS_PROVIDER") or "neural").strip().lower()
     if provider not in ("offline", "sapi", "flite"):
+        if not _neural_tts_available():
+            raise RuntimeError(
+                "Configured neural TTS provider 'edge-tts' is not installed. "
+                "Install edge-tts>=7.0 or explicitly set REEL_TTS_PROVIDER=offline."
+            )
+        voice, rate, pitch = _edge_tts_config()
         if _synthesize_neural_voiceover(text, output):
             return output
+        raise RuntimeError(
+            f"Configured neural voice synthesis failed (provider=edge-tts, voice={voice}, rate={rate}, pitch={pitch}). "
+            "No fallback voice was used; the job will retry."
+        )
 
 
     # Clear any stale timing sidecar when using offline fallback TTS.
@@ -879,20 +892,30 @@ def create_motion_video(topic: str, scenes: list[dict], output_path: str | Path,
          "-map", "[outv]", "-an", "-t", f"{duration:.6f}", "-c:v", "libx264",
          "-crf", "21", "-preset", "ultrafast", "-threads", "2", "-pix_fmt", "yuv420p",
          "-r", str(FPS), "-movflags", "+faststart", str(output)]
+    logger.info("reel_ffmpeg_stage_start stage=source scenes=%s duration=%.2f preset=ultrafast crf=21",
+                len(scenes), duration)
+    stage_started = time.monotonic()
     try:
         result = subprocess.run(command, capture_output=True, text=True,
                                 timeout=FFMPEG_RENDER_TIMEOUT, check=False)
     except subprocess.TimeoutExpired as exc:
         output.unlink(missing_ok=True)
-        logger.error("reel_ffmpeg_timeout stage=source timeout_seconds=%s", FFMPEG_RENDER_TIMEOUT)
+        logger.error("reel_ffmpeg_timeout stage=source timeout_seconds=%s elapsed=%.1f",
+                     FFMPEG_RENDER_TIMEOUT, time.monotonic() - stage_started)
         raise RuntimeError(f"FFmpeg source render exceeded {FFMPEG_RENDER_TIMEOUT} seconds; partial output removed for safe retry.") from exc
+    elapsed = time.monotonic() - stage_started
     if result.returncode or not output.is_file() or output.stat().st_size < 1024:
         output_state = f"exists={output.is_file()}, size={output.stat().st_size if output.is_file() else 0}"
+        output.unlink(missing_ok=True)
+        logger.error("reel_ffmpeg_stage_failed stage=source exit_code=%s elapsed=%.1f stderr=%s",
+                     result.returncode, elapsed, (result.stderr or "<empty>")[-600:])
         raise RuntimeError(
             f"FFmpeg animated Reel command failed: exit_code={result.returncode}; "
             f"output=({output_state}); inputs={[str(path) for path in images]}; "
             f"complete_stderr={result.stderr or '<empty>'}"
         )
+    logger.info("reel_ffmpeg_stage_ok stage=source exit_code=0 elapsed=%.1f bytes=%s",
+                elapsed, output.stat().st_size)
     validate_video(output)
     return output
 
@@ -947,30 +970,54 @@ def process_video(video_path: str | Path, voice_path: str | Path, subtitle_path:
         "PrimaryColour=&H00FFFFFF,BackColour=&H80000000,BorderStyle=3,"
         "Outline=0,Shadow=0,Alignment=2,MarginV=24,MarginL=24,MarginR=24'"
     )
+    resolved_crf, resolved_preset, resolved_audio_bitrate = _compression_config(
+        preset=os.getenv("REEL_PROCESS_PRESET") or DEFAULT_PROCESS_PRESET
+    )
     command = [ffmpeg, "-y", "-filter_complex_threads", "1", "-i", str(video_path), "-i", str(voice_path), "-i", str(background_music_path),
          "-filter_complex", f"[0:v]tpad=stop_mode=clone:stop_duration={duration_text},trim=duration={duration_text},{subtitle_filter}[video];"
          f"[1:a]aresample=44100,loudnorm=I=-16:TP=-1.5:LRA=9,apad,atrim=0:{duration_text}[voice];"
          f"[2:a]aresample=44100,lowpass=f=1800,volume=0.06,apad,atrim=0:{duration_text}[music];"
          "[voice][music]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
          "alimiter=limit=0.95[audio]",
-         "-map", "[video]", "-map", "[audio]", "-t", duration_text, "-c:v", "libx264", "-crf", "18",
-         "-preset", "ultrafast", "-threads", "2", "-r", str(FPS), "-c:a", "aac", "-b:a", "192k",
+         "-map", "[video]", "-map", "[audio]", "-t", duration_text,
+         "-c:v", "libx264", "-crf", str(resolved_crf), "-preset", resolved_preset,
+         "-profile:v", "high", "-level", "4.1", "-pix_fmt", "yuv420p",
+         "-threads", "2", "-r", str(FPS),
+         "-c:a", "aac", "-b:a", resolved_audio_bitrate,
          "-ar", "44100", "-ac", "2",
          "-movflags", "+faststart", str(output)]
+    logger.info("reel_ffmpeg_stage_start stage=final duration=%.2f preset=%s crf=%s audio=%s",
+                duration, resolved_preset, resolved_crf, resolved_audio_bitrate)
+    stage_started = time.monotonic()
     try:
         result = subprocess.run(command, capture_output=True, text=True,
                                 timeout=FFMPEG_RENDER_TIMEOUT, check=False)
     except subprocess.TimeoutExpired as exc:
         output.unlink(missing_ok=True)
-        logger.error("reel_ffmpeg_timeout stage=final timeout_seconds=%s", FFMPEG_RENDER_TIMEOUT)
+        logger.error("reel_ffmpeg_timeout stage=final timeout_seconds=%s elapsed=%.1f",
+                     FFMPEG_RENDER_TIMEOUT, time.monotonic() - stage_started)
         raise RuntimeError(f"FFmpeg final render exceeded {FFMPEG_RENDER_TIMEOUT} seconds; partial output removed for safe retry.") from exc
+    elapsed = time.monotonic() - stage_started
     if result.returncode or not output.is_file() or output.stat().st_size < 1024:
         output_state = f"exists={output.is_file()}, size={output.stat().st_size if output.is_file() else 0}"
+        output.unlink(missing_ok=True)
+        logger.error("reel_ffmpeg_stage_failed stage=final exit_code=%s elapsed=%.1f stderr=%s",
+                     result.returncode, elapsed, (result.stderr or "<empty>")[-600:])
         raise RuntimeError(
             f"FFmpeg final Reel command failed: exit_code={result.returncode}; "
             f"output=({output_state}); inputs={[str(path) for path in required_inputs]}; "
             f"complete_stderr={result.stderr or '<empty>'}"
         )
+    logger.info("reel_ffmpeg_stage_ok stage=final exit_code=0 elapsed=%.1f bytes=%s",
+                elapsed, output.stat().st_size)
+    try:
+        validate_video(output, require_audio=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        output.unlink(missing_ok=True)
+        logger.error("reel_ffmpeg_validation_failed stage=final error=%s", str(exc)[:400])
+        raise RuntimeError(
+            f"Final Reel validation failed; partial output removed for safe retry: {exc}"
+        ) from exc
     return output
 
 def _compression_config(crf: int | None = None, preset: str | None = None,

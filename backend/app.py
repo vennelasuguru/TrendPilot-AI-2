@@ -3953,23 +3953,34 @@ def startup():
             next_run_time=now(),
         )
 
+        scheduler.add_job(
+            _recover_and_retry_reel_jobs,
+            "interval",
+            minutes=5,
+            id="reel_worker_recovery",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=300,
+        )
+
         scheduler.start()
 
     if SCHEDULER_ENABLED:
         log(
             "scheduler_started",
-            f"Trend refresh and publishing jobs are active. Content generation starts on user request. "
+            f"Trend refresh, publishing, and Reel recovery jobs are active. Content generation starts on user request. "
             f"Keep-alive ping {'enabled' if HEALTH_PING_ENABLED else 'disabled'} "
             f"(PUBLIC_BASE_URL={os.getenv('PUBLIC_BASE_URL', 'not set')})."
         )
     else:
         log("scheduler_disabled", "Background jobs are disabled by SCHEDULER_ENABLED.")
 
-    # Run publish_due() immediately on startup to recover any posts that were
-    # due while the dyno was sleeping.  This runs in a daemon thread so it
-    # does not block the HTTP server from accepting the first request.
+    # Run publish_due() and Reel recovery immediately on startup to recover
+    # jobs interrupted while the dyno was sleeping or restarting.
     if SCHEDULER_ENABLED:
         threading.Thread(target=publish_due, daemon=True, name="startup_publish_recovery").start()
+        threading.Thread(target=_recover_and_retry_reel_jobs, daemon=True, name="startup_reel_recovery").start()
 
 @app.on_event("shutdown")
 def shutdown():
@@ -4367,12 +4378,70 @@ def recover_interrupted_reel_jobs():
     return len(recovered)
 
 
+_REEL_RECOVERY_LOCK_ID = 781249031
+
+
+def _recover_and_retry_reel_jobs() -> int:
+    """Recover stale Reel jobs and start at most one due retry using saved assets."""
+    try:
+        recovered = recover_interrupted_reel_jobs()
+    except Exception:
+        logger.exception("reel_worker_recovery_failed")
+        return 0
+    if recovered:
+        log("reel_recovery_summary", f"Recovered {recovered} interrupted Reel job(s).")
+
+    available, message = _reel_generation_status()
+    if not available:
+        logger.debug("reel_retry_skipped_unavailable: %s", message)
+        return recovered
+
+    try:
+        with connect() as c:
+            retry_rows = [dict(row) for row in c.execute(
+                "SELECT id,owner_user_id,topic,source_url,source_context "
+                "FROM reel_suggestions "
+                "WHERE status='failed' AND linked_post_id IS NULL "
+                "AND next_retry_at IS NOT NULL AND next_retry_at<=? "
+                "AND generation_attempts<? "
+                "ORDER BY next_retry_at,id LIMIT 5",
+                (now().isoformat(), REEL_MAX_GENERATION_ATTEMPTS),
+            ).fetchall()]
+    except Exception:
+        logger.exception("reel_retry_query_failed")
+        return recovered
+
+    for row in retry_rows:
+        started = _start_reel_worker(
+            row["owner_user_id"],
+            {
+                "topic": row["topic"],
+                "url": row.get("source_url") or "",
+                "summary": row.get("source_context") or "",
+            },
+            int(row["id"]),
+        )
+        if started:
+            logger.info("reel_auto_retry_started reel_id=%s owner_id=%s", row["id"], row["owner_user_id"])
+            break
+    return recovered
+
+
 def _recover_interrupted_reel_jobs_once():
     stale_before = (now() - REEL_STALE_AFTER).isoformat()
     timestamp = now().isoformat()
     account = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip() or "shared-cloudflare-account"
     recovered = []
     with connect() as c:
+        if USE_POSTGRES:
+            lock_row = c.execute(
+                "SELECT pg_try_advisory_xact_lock(?) AS locked",
+                (_REEL_RECOVERY_LOCK_ID,),
+            ).fetchone()
+            locked = lock_row["locked"] if isinstance(lock_row, dict) else lock_row[0]
+            if not locked:
+                logger.debug("reel_recovery_skipped_lock_held")
+                return []
         stale = c.execute(
             "SELECT id,owner_user_id,updated_at,reservation_owner,reservation_date,"
             "reserved_images,generated_images FROM reel_suggestions "
@@ -4440,13 +4509,16 @@ def _reel_generation_status() -> tuple[bool, str]:
     if not _reel_ffmpeg_available():
         return False, "Install FFmpeg and FFprobe or configure FFMPEG_PATH to generate Reel videos."
     if not reel_tools.offline_voiceover_available():
+        provider_mode = (os.getenv("REEL_TTS_PROVIDER") or "neural").strip().lower()
+        if provider_mode not in ("offline", "sapi", "flite"):
+            return False, "Install edge-tts>=7.0 for the configured neural Reel voice (or set REEL_TTS_PROVIDER=offline)."
         return False, "Install local Windows speech support or an FFmpeg build with the Flite voice filter."
     try:
         if shutil.disk_usage(OUTPUTS).free < 1024 * 1024 * 1024:
             return False, "At least 1 GB of local free storage is required before starting a Reel."
     except OSError:
         return False, "Local storage capacity could not be checked."
-    return True, "Local Reel rendering is ready. It animates exactly four FLUX images with FFmpeg and adds offline narration, subtitles, and audio; it does not generate AI video frames."
+    return True, "Local Reel rendering is ready. It animates four FLUX images with FFmpeg and adds the configured neural voiceover, synchronized subtitles, and audio."
 
 
 def _reel_provider_is_renderable(provider: str | None) -> bool:
@@ -4464,21 +4536,32 @@ def _reel_record(reel_id: int, user_id: str):
     return dict(row)
 
 
+REEL_COMPLETED_STATUSES = ("ready_for_review", "approved", "scheduled", "publishing", "published")
+REEL_ACTIVE_STATUSES = ("trend_discovered", "processing", "awaiting_video")
+
+
 def _reels_created_today(user_id: str) -> int:
-    current_day = now().date()
+    """Count completed Reels and live (non-stale) in-progress jobs created today.
+
+    Failed, rejected, and stale abandoned processing rows do not permanently
+    consume the daily target so retries and fresh generations stay unblocked.
+    """
+    current_time = now()
+    current_day = current_time.date()
     today = current_day.isoformat()
     tomorrow = (current_day + timedelta(days=1)).isoformat()
+    stale_before = (current_time - REEL_STALE_AFTER).isoformat()
     with connect() as c:
         row = c.execute(
             "SELECT COUNT(*) AS n FROM reel_suggestions "
-            "WHERE owner_user_id=? AND created_at>=? AND created_at<?",
-            (user_id, today, tomorrow),
+            "WHERE owner_user_id=? AND created_at>=? AND created_at<? "
+            "AND ("
+            "  status IN ('ready_for_review','approved','scheduled','publishing','published') "
+            "  OR (status IN ('trend_discovered','processing','awaiting_video') AND updated_at>=?)"
+            ")",
+            (user_id, today, tomorrow, stale_before),
         ).fetchone()
-        deleted = c.execute(
-            "SELECT value FROM automation_state WHERE key=?",
-            (f"reel_deleted_usage:{user_id}:{today}",),
-        ).fetchone()
-    return int(row["n"] or 0) + (int(deleted["value"] or 0) if deleted else 0)
+    return int(row["n"] or 0)
 
 
 def _preserve_deleted_reel_daily_usage(c, user_id: str, created_at: str | None) -> None:
@@ -4670,6 +4753,9 @@ def _generate_reel_artifacts(user_id: str, reel_id: int, topic: str, source_cont
                 except (OSError, RuntimeError, ValueError, wave.Error):
                     voice_is_valid = False
             if not voice_is_valid:
+                with connect() as c:
+                    c.execute("UPDATE reel_suggestions SET updated_at=? WHERE id=? AND owner_user_id=? AND status='processing'",
+                              (now().isoformat(), reel_id, user_id))
                 voice = reel_tools.generate_voiceover(assets["narration"], folder / "voiceover.wav")
             media_storage.store_file(voice, OUTPUTS)
             narration_duration = reel_tools.wav_duration(voice)
@@ -4680,13 +4766,16 @@ def _generate_reel_artifacts(user_id: str, reel_id: int, topic: str, source_cont
             except (OSError, RuntimeError, ValueError):
                 source_path.unlink(missing_ok=True)
         if not source_path.is_file():
+            with connect() as c:
+                c.execute("UPDATE reel_suggestions SET updated_at=? WHERE id=? AND owner_user_id=? AND status='processing'",
+                          (now().isoformat(), reel_id, user_id))
             source_path = reel_tools.create_motion_video(
                 topic, scenes, source_path, duration=narration_duration,
             )
             media_storage.store_file(source_path, OUTPUTS)
             with connect() as c:
-                c.execute("UPDATE reel_suggestions SET video_path=?,updated_at=? WHERE id=? AND owner_user_id=? AND status='processing'",
-                          (str(source_path), now().isoformat(), reel_id, user_id))
+                c.execute("UPDATE reel_suggestions SET video_path=?,voiceover_path=?,updated_at=? WHERE id=? AND owner_user_id=? AND status='processing'",
+                          (str(source_path), str(voice), now().isoformat(), reel_id, user_id))
             _process_reel_files(user_id, reel_id, voice_path=voice, source_validated=True)
     finally:
         with connect() as c:
@@ -5694,13 +5783,20 @@ def _process_reel_files(user_id: str, reel_id: int, voice_path: str | Path | Non
                 raise ValueError("Existing final Reel file is missing.")
             reel_tools.validate_video(final, require_audio=True)
         except (OSError, RuntimeError, ValueError):
+            with connect() as c:
+                c.execute("UPDATE reel_suggestions SET updated_at=? WHERE id=? AND owner_user_id=? AND status='processing'",
+                          (now().isoformat(), reel_id, user_id))
             final = reel_tools.process_video(source_path, voice, subtitles, folder / "final.mp4")
             reel_tools.validate_video(final, require_audio=True)
-            final = reel_tools.compress_video(final)
-            reel_tools.validate_video(final, require_audio=True)
+            if os.getenv("REEL_COMPRESS_SECOND_PASS", "0").strip().lower() in ("1", "true", "yes", "on"):
+                final = reel_tools.compress_video(final)
+                reel_tools.validate_video(final, require_audio=True)
         thumbnail = folder / "thumbnail.jpg"
         if not thumbnail.is_file() or thumbnail.stat().st_size < 128:
             thumbnail = reel_tools.create_thumbnail(final, thumbnail)
+        with connect() as c:
+            c.execute("UPDATE reel_suggestions SET updated_at=? WHERE id=? AND owner_user_id=? AND status='processing'",
+                      (now().isoformat(), reel_id, user_id))
         _, storage_errors = media_storage.sync_tree(folder, OUTPUTS, replace_existing=True)
         if storage_errors:
             raise RuntimeError(f"Could not persist {len(storage_errors)} Reel media file(s) to PostgreSQL.")
@@ -5708,10 +5804,13 @@ def _process_reel_files(user_id: str, reel_id: int, voice_path: str | Path | Non
             stored_final = media_storage.read_file(final, OUTPUTS)
             if not stored_final or hashlib.sha256(stored_final).digest() != hashlib.sha256(final.read_bytes()).digest():
                 raise RuntimeError("The validated final MP4 could not be verified in PostgreSQL media storage.")
+            stored_thumb = media_storage.read_file(thumbnail, OUTPUTS)
+            if not stored_thumb or len(stored_thumb) < 128:
+                raise RuntimeError("The Reel thumbnail could not be verified in PostgreSQL media storage.")
         with connect() as c:
             updated = c.execute(
                 """UPDATE reel_suggestions SET voiceover_path=?,subtitles_path=?,final_video_path=?,thumbnail_path=?,
-                   status='ready_for_review',error=NULL,updated_at=? WHERE id=? AND owner_user_id=?
+                   status='ready_for_review',error=NULL,next_retry_at=NULL,updated_at=? WHERE id=? AND owner_user_id=?
                    AND status='processing'""",
                 (str(voice), str(subtitles), str(final), str(thumbnail), now().isoformat(), reel_id, user_id),
             )
@@ -5720,9 +5819,13 @@ def _process_reel_files(user_id: str, reel_id: int, voice_path: str | Path | Non
         _remove_ephemeral_reel_files(folder)
         log("reel_processed", f"Reel #{reel_id} is ready for human review.", user_id)
     except Exception as exc:
+        retry_at = (now() + timedelta(seconds=120)).isoformat()
         with connect() as c:
-            c.execute("UPDATE reel_suggestions SET status='failed',error=?,updated_at=? WHERE id=? AND owner_user_id=? AND status='processing'",
-                      (str(exc), now().isoformat(), reel_id, user_id))
+            c.execute(
+                "UPDATE reel_suggestions SET status='failed',error=?,next_retry_at=?,updated_at=? "
+                "WHERE id=? AND owner_user_id=? AND status='processing'",
+                (str(exc), retry_at, now().isoformat(), reel_id, user_id),
+            )
         log("reel_processing_error", f"Reel #{reel_id}: {exc}", user_id)
         raise
 
@@ -5763,13 +5866,15 @@ def regenerate_reel_voiceover(reel_id: int, user=Depends(require_user)):
                 timings_path=voice.with_suffix(".timings.json"),
             )
             final = reel_tools.process_video(source, voice, subtitles, folder / "final.mp4")
-            final = reel_tools.compress_video(final)
+            if os.getenv("REEL_COMPRESS_SECOND_PASS", "0").strip().lower() in ("1", "true", "yes", "on"):
+                final = reel_tools.compress_video(final)
             _, storage_errors = media_storage.sync_tree(folder, OUTPUTS, replace_existing=True)
             if storage_errors:
                 raise RuntimeError(f"Could not persist {len(storage_errors)} Reel media file(s) to PostgreSQL.")
             with connect() as c:
                 c.execute("UPDATE reel_suggestions SET voiceover_path=?,subtitles_path=?,final_video_path=?,status='ready_for_review',error=NULL,updated_at=? WHERE id=? AND owner_user_id=?",
                           (str(voice), str(subtitles), str(final), now().isoformat(), reel_id, current_owner))
+            _remove_ephemeral_reel_files(folder)
         except Exception as exc:
             with connect() as c:
                 c.execute("UPDATE reel_suggestions SET status='failed',error=?,updated_at=? WHERE id=? AND owner_user_id=?",

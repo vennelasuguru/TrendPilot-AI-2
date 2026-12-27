@@ -12,13 +12,19 @@ from typing import Callable
 _connect: Callable | None = None
 _enabled = False
 EPHEMERAL_FILENAMES = frozenset({"source.mp4"})
-EPHEMERAL_SUFFIXES = frozenset({".wav"})
+EPHEMERAL_SUFFIXES = frozenset({".wav", ".mp3", ".txt"})
 
 
 def is_ephemeral_media(path: str | Path) -> bool:
-    """Return True for intermediate render/audio files that must not be stored in PostgreSQL."""
+    """Return True for intermediate render/audio/TTS files that must not be stored in PostgreSQL."""
     name = Path(path).name.casefold()
-    return name in EPHEMERAL_FILENAMES or Path(name).suffix in EPHEMERAL_SUFFIXES
+    if name in EPHEMERAL_FILENAMES or Path(name).suffix in EPHEMERAL_SUFFIXES:
+        return True
+    if name.endswith(".timings.json"):
+        return True
+    if ".compress-" in name and name.endswith(".mp4"):
+        return True
+    return False
 
 
 def configure(connect: Callable, enabled: bool) -> None:

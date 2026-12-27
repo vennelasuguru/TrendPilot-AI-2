@@ -500,6 +500,119 @@ class ReelWorkerLifecycleTests(unittest.TestCase):
         frontend = (Path(__file__).resolve().parents[2] / "frontend" / "static" / "app.js").read_text(encoding="utf-8")
         self.assertIn('ready_for_review:"Pending Approval"', frontend)
 
+    def test_recover_and_retry_starts_single_due_failed_reel(self):
+        due_row = {
+            "id": 62,
+            "owner_user_id": "owner-1",
+            "topic": "Saved topic",
+            "source_url": "",
+            "source_context": "Saved facts.",
+        }
+        connection = FakeConnection(lambda sql, params: FakeCursor(rows=[due_row]))
+        with patch.object(app, "recover_interrupted_reel_jobs", return_value=1), \
+             patch.object(app, "_reel_generation_status", return_value=(True, "ready")), \
+             patch.object(app, "connect", return_value=connection), \
+             patch.object(app, "log"), \
+             patch.object(app, "_start_reel_worker", return_value=True) as start_worker:
+            recovered = app._recover_and_retry_reel_jobs()
+        self.assertEqual(recovered, 1)
+        start_worker.assert_called_once_with(
+            "owner-1",
+            {"topic": "Saved topic", "url": "", "summary": "Saved facts."},
+            62,
+        )
+
+    def test_recovery_uses_postgres_advisory_lock_and_skips_when_held(self):
+        connection = FakeConnection(lambda sql, params: FakeCursor(row={"locked": False}))
+        with patch.object(app, "USE_POSTGRES", True), \
+             patch.object(app, "connect", return_value=connection):
+            self.assertEqual(app._recover_interrupted_reel_jobs_once(), [])
+        self.assertTrue(any("pg_try_advisory_xact_lock" in sql for sql, _ in connection.calls))
+
+    def test_reels_created_today_excludes_failed_and_stale_processing_rows(self):
+        captured = {}
+
+        def handler(sql, params):
+            captured["sql"] = sql
+            captured["params"] = params
+            return FakeCursor(row={"n": 1})
+
+        with patch.object(app, "connect", return_value=FakeConnection(handler)):
+            self.assertEqual(app._reels_created_today("owner-1"), 1)
+        self.assertIn("ready_for_review", captured["sql"])
+        self.assertIn("published", captured["sql"])
+        self.assertIn("updated_at>=?", captured["sql"])
+        self.assertNotIn("'failed'", captured["sql"])
+
+    def test_process_reel_files_verifies_thumbnail_in_storage_before_ready(self):
+        outputs_dir = self._tmp_path / "outputs"
+        outputs_dir.mkdir(parents=True, exist_ok=True)
+        source = outputs_dir / "source.mp4"
+        final = outputs_dir / "final.mp4"
+        voice = outputs_dir / "voiceover.wav"
+        thumb = outputs_dir / "thumbnail.jpg"
+        source.write_bytes(b"source")
+        final.write_bytes(b"final mp4 bytes")
+        voice.write_bytes(b"voice")
+        thumb.write_bytes(b"x" * 256)
+        reel = {"id": 62, "video_path": str(source), "final_video_path": str(final),
+                "narration": "Stored narration", "voiceover_path": str(voice)}
+        connection = FakeConnection(lambda sql, params: FakeCursor(rowcount=1))
+
+        def fake_read(path, root):
+            return Path(path).read_bytes() if Path(path).name == "final.mp4" else None
+
+        with patch.object(app, "OUTPUTS", outputs_dir), \
+             patch.object(app, "_reel_record", return_value=reel), \
+             patch.object(app, "_reel_folder", return_value=outputs_dir), \
+             patch.object(app, "connect", return_value=connection), \
+             patch.object(app.reel_tools, "wav_duration", return_value=8.0), \
+             patch.object(app.reel_tools, "write_subtitles", return_value=outputs_dir / "subtitles.srt"), \
+             patch.object(app.reel_tools, "validate_video"), \
+             patch.object(app.reel_tools, "create_thumbnail", return_value=thumb), \
+             patch.object(app.media_storage, "sync_tree", return_value=(2, [])), \
+             patch.object(app.media_storage, "enabled", return_value=True), \
+             patch.object(app.media_storage, "read_file", side_effect=fake_read), \
+             patch.object(app, "log"):
+            with self.assertRaisesRegex(RuntimeError, "thumbnail"):
+                app._process_reel_files("owner-1", 62, voice_path=voice, source_validated=True)
+        self.assertFalse(any("status='ready_for_review'" in sql for sql, _ in connection.calls))
+        self.assertTrue(any("next_retry_at=?" in sql for sql, _ in connection.calls))
+
+    def test_startup_registers_reel_worker_recovery_job(self):
+        added_jobs = {}
+
+        class FakeScheduler:
+            running = False
+
+            def add_job(self, func, trigger, **kwargs):
+                added_jobs[kwargs["id"]] = (func, trigger, kwargs)
+
+            def start(self):
+                self.running = True
+
+        fake_scheduler = FakeScheduler()
+        spawned_names = []
+
+        class FakeThread:
+            def __init__(self, target, name=None, daemon=None):
+                spawned_names.append(name)
+
+            def start(self):
+                pass
+
+        with patch.object(app, "init_db"), \
+             patch.object(app, "cleanup_expired_media", return_value={"blobs_deleted": 0, "files_deleted": 0}), \
+             patch.object(app, "SCHEDULER_ENABLED", True), \
+             patch.object(app, "scheduler", fake_scheduler), \
+             patch.object(app, "log"), \
+             patch.object(app.threading, "Thread", FakeThread):
+            app.startup()
+        self.assertIn("reel_worker_recovery", added_jobs)
+        self.assertEqual(added_jobs["reel_worker_recovery"][2]["minutes"], 5)
+        self.assertEqual(added_jobs["reel_worker_recovery"][2]["max_instances"], 1)
+        self.assertIn("startup_reel_recovery", spawned_names)
+
 
 if __name__ == "__main__":
     unittest.main()

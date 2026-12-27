@@ -125,7 +125,8 @@ class ReelToolsTests(unittest.TestCase):
                 scenes.append({"image_path": str(image), "on_screen_text": "FFmpeg playback verification"})
             narration = "Here is a local TrendPilot Reel playback test. Follow for the next update."
             source = reels.create_motion_video("FFmpeg playback verification", scenes, root / "source.mp4")
-            voice = reels.generate_voiceover(narration, root / "voice.wav")
+            with patch.dict(reels.os.environ, {"REEL_TTS_PROVIDER": "offline"}):
+                voice = reels.generate_voiceover(narration, root / "voice.wav")
             narration_duration = reels.wav_duration(voice)
             subtitles = reels.write_subtitles(narration, root / "captions.srt", narration_duration)
             final = reels.process_video(source, voice, subtitles, root / "final.mp4")
@@ -156,7 +157,8 @@ class ReelToolsTests(unittest.TestCase):
             )
             durations = {}
             for label, narration in examples:
-                voice = reels.generate_voiceover(narration, root / f"{label}-voice.wav")
+                with patch.dict(reels.os.environ, {"REEL_TTS_PROVIDER": "offline"}):
+                    voice = reels.generate_voiceover(narration, root / f"{label}-voice.wav")
                 voice_duration = reels.wav_duration(voice)
                 subtitles = reels.write_subtitles(narration, root / f"{label}.srt", voice_duration)
                 source = reels.create_motion_video(
