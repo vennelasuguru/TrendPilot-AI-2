@@ -43,6 +43,7 @@ DEFAULT_REEL_CRF = 23
 DEFAULT_REEL_PRESET = "veryfast"
 DEFAULT_PROCESS_PRESET = "veryfast"
 DEFAULT_REEL_AUDIO_BITRATE = "128k"
+_ffmpeg_render_lock = threading.Lock()
 try:
     FFMPEG_RENDER_TIMEOUT = max(60, int(os.getenv("REEL_FFMPEG_RENDER_TIMEOUT", "600")))
 except ValueError:
@@ -890,19 +891,21 @@ def create_motion_video(topic: str, scenes: list[dict], output_path: str | Path,
     filters.append(f"[{last}]trim=duration={duration:.6f},setpts=PTS-STARTPTS[outv]")
     command = [ffmpeg, "-y", "-filter_complex_threads", "1", *inputs, "-filter_complex", ";".join(filters),
          "-map", "[outv]", "-an", "-t", f"{duration:.6f}", "-c:v", "libx264",
-         "-crf", "21", "-preset", "ultrafast", "-threads", "2", "-pix_fmt", "yuv420p",
-         "-r", str(FPS), "-movflags", "+faststart", str(output)]
-    logger.info("reel_ffmpeg_stage_start stage=source scenes=%s duration=%.2f preset=ultrafast crf=21",
+         "-crf", "21", "-preset", "ultrafast", "-threads", "1",
+         "-x264-params", "rc-lookahead=10:ref=1:bframes=0",
+         "-pix_fmt", "yuv420p", "-r", str(FPS), "-movflags", "+faststart", str(output)]
+    logger.info("reel_ffmpeg_stage_start stage=source scenes=%s duration=%.2f preset=ultrafast crf=21 threads=1",
                 len(scenes), duration)
     stage_started = time.monotonic()
-    try:
-        result = subprocess.run(command, capture_output=True, text=True,
-                                timeout=FFMPEG_RENDER_TIMEOUT, check=False)
-    except subprocess.TimeoutExpired as exc:
-        output.unlink(missing_ok=True)
-        logger.error("reel_ffmpeg_timeout stage=source timeout_seconds=%s elapsed=%.1f",
-                     FFMPEG_RENDER_TIMEOUT, time.monotonic() - stage_started)
-        raise RuntimeError(f"FFmpeg source render exceeded {FFMPEG_RENDER_TIMEOUT} seconds; partial output removed for safe retry.") from exc
+    with _ffmpeg_render_lock:
+        try:
+            result = subprocess.run(command, capture_output=True, text=True,
+                                    timeout=FFMPEG_RENDER_TIMEOUT, check=False)
+        except subprocess.TimeoutExpired as exc:
+            output.unlink(missing_ok=True)
+            logger.error("reel_ffmpeg_timeout stage=source timeout_seconds=%s elapsed=%.1f",
+                         FFMPEG_RENDER_TIMEOUT, time.monotonic() - stage_started)
+            raise RuntimeError(f"FFmpeg source render exceeded {FFMPEG_RENDER_TIMEOUT} seconds; partial output removed for safe retry.") from exc
     elapsed = time.monotonic() - stage_started
     if result.returncode or not output.is_file() or output.stat().st_size < 1024:
         output_state = f"exists={output.is_file()}, size={output.stat().st_size if output.is_file() else 0}"
@@ -982,21 +985,25 @@ def process_video(video_path: str | Path, voice_path: str | Path, subtitle_path:
          "-map", "[video]", "-map", "[audio]", "-t", duration_text,
          "-c:v", "libx264", "-crf", str(resolved_crf), "-preset", resolved_preset,
          "-profile:v", "high", "-level", "4.1", "-pix_fmt", "yuv420p",
-         "-threads", "2", "-r", str(FPS),
+         "-x264-params", "rc-lookahead=10:ref=1:bframes=0:me=dia:subme=1",
+         "-maxrate", "3M", "-bufsize", "2M",
+         "-max_muxing_queue_size", "1024",
+         "-threads", "1", "-r", str(FPS),
          "-c:a", "aac", "-b:a", resolved_audio_bitrate,
          "-ar", "44100", "-ac", "2",
          "-movflags", "+faststart", str(output)]
-    logger.info("reel_ffmpeg_stage_start stage=final duration=%.2f preset=%s crf=%s audio=%s",
+    logger.info("reel_ffmpeg_stage_start stage=final duration=%.2f preset=%s crf=%s audio=%s threads=1",
                 duration, resolved_preset, resolved_crf, resolved_audio_bitrate)
     stage_started = time.monotonic()
-    try:
-        result = subprocess.run(command, capture_output=True, text=True,
-                                timeout=FFMPEG_RENDER_TIMEOUT, check=False)
-    except subprocess.TimeoutExpired as exc:
-        output.unlink(missing_ok=True)
-        logger.error("reel_ffmpeg_timeout stage=final timeout_seconds=%s elapsed=%.1f",
-                     FFMPEG_RENDER_TIMEOUT, time.monotonic() - stage_started)
-        raise RuntimeError(f"FFmpeg final render exceeded {FFMPEG_RENDER_TIMEOUT} seconds; partial output removed for safe retry.") from exc
+    with _ffmpeg_render_lock:
+        try:
+            result = subprocess.run(command, capture_output=True, text=True,
+                                    timeout=FFMPEG_RENDER_TIMEOUT, check=False)
+        except subprocess.TimeoutExpired as exc:
+            output.unlink(missing_ok=True)
+            logger.error("reel_ffmpeg_timeout stage=final timeout_seconds=%s elapsed=%.1f",
+                         FFMPEG_RENDER_TIMEOUT, time.monotonic() - stage_started)
+            raise RuntimeError(f"FFmpeg final render exceeded {FFMPEG_RENDER_TIMEOUT} seconds; partial output removed for safe retry.") from exc
     elapsed = time.monotonic() - stage_started
     if result.returncode or not output.is_file() or output.stat().st_size < 1024:
         output_state = f"exists={output.is_file()}, size={output.stat().st_size if output.is_file() else 0}"

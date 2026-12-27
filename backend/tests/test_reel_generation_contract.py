@@ -249,6 +249,8 @@ class ReelSceneContractTests(unittest.TestCase):
             command = run.call_args.args[0]
             self.assertEqual(command[command.index("-preset") + 1], "veryfast")
             self.assertEqual(command[command.index("-profile:v") + 1], "high")
+            self.assertEqual(command[command.index("-threads") + 1], "1")
+            self.assertIn("-x264-params", command)
             self.assertIn("+faststart", command)
             validate.assert_called_once_with(out, require_audio=True)
 

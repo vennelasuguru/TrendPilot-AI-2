@@ -3336,6 +3336,13 @@ def keep_alive_ping():
     if not base.startswith("https://"):
         logger.debug("keep_alive_ping: PUBLIC_BASE_URL not configured, skipping.")
         return
+    if "vercel.app" in base.casefold():
+        logger.warning(
+            "keep_alive_ping: PUBLIC_BASE_URL=%s appears to be a frontend URL; "
+            "set it to the backend URL (https://trendpilot-ai-2-gexk.onrender.com).",
+            base,
+        )
+        return
 
     url = f"{base}/api/health"
     try:
