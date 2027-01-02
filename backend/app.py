@@ -5982,7 +5982,7 @@ def get_reel_video(reel_id: int, kind: str = "final", user=Depends(require_user)
     return FileResponse(path, media_type=media_type, headers={"Cache-Control": "private, no-store"})
 
 
-@app.get("/reel-media/{reel_id}")
+@app.api_route("/reel-media/{reel_id}", methods=["GET", "HEAD"])
 def public_reel_media(reel_id: int, owner: str, expires: str, signature: str):
     filename = f"reel-{int(reel_id)}-final.mp4"
     if not authentication.valid_media_signature(owner, filename, expires, signature):
@@ -6001,7 +6001,14 @@ def public_reel_media(reel_id: int, owner: str, expires: str, signature: str):
             raise HTTPException(503, "Media storage is temporarily unavailable.") from exc
     if path.parent != _reel_folder(owner, reel_id).resolve() or not path.is_file():
         raise HTTPException(404)
-    return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "private, no-store"})
+    return FileResponse(
+        path,
+        media_type="video/mp4",
+        headers={
+            "Cache-Control": "public, max-age=300",
+            "Accept-Ranges": "bytes",
+        },
+    )
 
 
 def signed_reel_url(user_id: str, reel_id: int) -> str:
@@ -6011,7 +6018,8 @@ def signed_reel_url(user_id: str, reel_id: int) -> str:
     filename = f"reel-{int(reel_id)}-final.mp4"
     expires = str(int(authentication.utc_now().timestamp() + authentication.MEDIA_SIGNATURE_TTL.total_seconds()))
     signature = authentication.media_signature(user_id, filename, expires)
-    return f"{base}/reel-media/{int(reel_id)}?owner={user_id}&expires={expires}&signature={signature}"
+    query = urlencode({"owner": user_id, "expires": expires, "signature": signature})
+    return f"{base}/reel-media/{int(reel_id)}?{query}"
 
 
 # --------------------------------------------------
@@ -9445,6 +9453,12 @@ def publish_now_immediately(post_id: int, user=Depends(require_user)):
                                      (post_data["reel_id"], current_owner)).fetchone()
             if not approval or not _reel_provider_is_renderable(approval["provider"]) or approval["status"] != "publishing" or int(approval["linked_post_id"] or 0) != int(post_id):
                 raise RuntimeError("Reel approval is no longer active; publishing was stopped.")
+            final_path = Path(stored_image_path)
+            if not final_path.is_file() and stored_image_path:
+                try:
+                    media_storage.ensure_local(final_path, OUTPUTS)
+                except Exception:
+                    logger.exception("Could not pre-restore Reel #%s MP4 before publishing", post_data["reel_id"])
             image_url = signed_reel_url(current_owner, int(post_data["reel_id"]))
         elif stored_image_path.startswith("https://"):
             image_url = stored_image_path
